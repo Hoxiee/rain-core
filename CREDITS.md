@@ -32,7 +32,10 @@ kept wherever the source had them.
 - [Nemu-x/SlothClash](https://github.com/Nemu-x/SlothClash) — GPL-3.0. Origin of the desync patch
   family (not included) and of the transfer diagnostics (ClashFest 0024–0025) included here.
 - [XTLS/Xray-core](https://github.com/XTLS/Xray-core) — MPL-2.0. The XDRIVE transport files carry
-  their original MPL-2.0 headers; keep them when redistributing.
+  their original MPL-2.0 headers; keep them when redistributing. Its `protocol` routing matcher
+  and `common/protocol/bittorrent` detector define the behavior of `xray/0059`–`0060`.
+- [SagerNet/sing-box](https://github.com/SagerNet/sing-box) — GPL-3.0. The BitTorrent uTP and UDP
+  tracker detection in `xray/0060` is ported from `common/sniff/bittorrent.go` (commit `df1b8e62`).
 
 ## Core diagnostics
 
