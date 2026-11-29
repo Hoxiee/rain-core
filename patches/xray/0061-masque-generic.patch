@@ -1,5 +1,5 @@
 diff --git a/adapter/outbound/masque.go b/adapter/outbound/masque.go
-index 47448c7..9dc4b26 100644
+index 47448c74..0a9d7f45 100644
 --- a/adapter/outbound/masque.go
 +++ b/adapter/outbound/masque.go
 @@ -10,6 +10,7 @@ import (
@@ -87,7 +87,7 @@ index 47448c7..9dc4b26 100644
  
  	CongestionController string `proxy:"congestion-controller,omitempty"`
  	CWND                 int    `proxy:"cwnd,omitempty"`
-@@ -101,12 +108,48 @@ func (option MasqueOption) Prefixes() ([]netip.Prefix, error) {
+@@ -101,20 +108,96 @@ func (option MasqueOption) Prefixes() ([]netip.Prefix, error) {
  			return nil, fmt.Errorf("ipv6 address parse error: %w", err)
  		}
  	}
@@ -102,12 +102,23 @@ index 47448c7..9dc4b26 100644
 +		if !httpguts.ValidHeaderFieldName(name) || !httpguts.ValidHeaderFieldValue(value) {
 +			return fmt.Errorf("invalid MASQUE header %q", name)
 +		}
-+		switch strings.ToLower(name) {
-+		case "host", "capsule-protocol":
++		lower := strings.ToLower(name)
++		if strings.HasPrefix(lower, ":") || isReservedMasqueHeader(lower) {
 +			return fmt.Errorf("MASQUE header %q is reserved", name)
 +		}
 +	}
 +	return nil
++}
++
++func isReservedMasqueHeader(name string) bool {
++	switch name {
++	case "host", "capsule-protocol", "connection", "proxy-connection",
++		"keep-alive", "transfer-encoding", "upgrade", "te", "trailer",
++		"content-length":
++		return true
++	default:
++		return false
++	}
 +}
 +
 +func masqueRequestHeaders(headers map[string]string) http.Header {
@@ -126,20 +137,40 @@ index 47448c7..9dc4b26 100644
 +	if err != nil {
 +		return "", err
 +	}
-+	if parsed.Hostname() == "" {
-+		return "", errors.New("MASQUE URI has no host")
++	if parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil {
++		return "", errors.New("MASQUE URI must be an absolute https URL without user information")
 +	}
 +	return parsed.Hostname(), nil
 +}
 +
 +func defaultMasqueURI(server string, port int) string {
-+	return fmt.Sprintf("https://%s/", net.JoinHostPort(strings.Trim(server, "[]"), strconv.Itoa(port)))
++	host := strings.Trim(server, "[]")
++	if strings.Contains(host, ":") {
++		host = "[" + host + "]"
++	}
++	authority := host
++	if port != 443 {
++		authority = net.JoinHostPort(host, strconv.Itoa(port))
++	}
++	return fmt.Sprintf("https://%s/.well-known/masque/ip/%%2A/%%2A/", authority)
 +}
 +
  func NewMasque(option MasqueOption) (*Masque, error) {
  	if option.HandshakeTimeout < 0 {
  		return nil, errors.New("masque handshake timeout must be non-negative")
-@@ -115,6 +158,16 @@ func NewMasque(option MasqueOption) (*Masque, error) {
+ 	}
++	if option.Server == "" || option.Port < 1 || option.Port > 65535 {
++		return nil, errors.New("masque: server and port are required")
++	}
++	if option.MTU != 0 && (option.MTU < 1280 || option.MTU > 65535) {
++		return nil, errors.New("masque: MTU must be between 1280 and 65535")
++	}
++	switch option.Network {
++	case "", "h2", "h3-l4proxy":
++	default:
++		return nil, fmt.Errorf("masque: unsupported network %q", option.Network)
++	}
+ 	option.IPStack.normalize()
  	if err := option.IPStack.validate(); err != nil {
  		return nil, err
  	}
@@ -156,7 +187,7 @@ index 47448c7..9dc4b26 100644
  	outbound := &Masque{
  		Base: NewBase(BaseOption{
  			Name:         option.Name,
-@@ -135,77 +188,106 @@ func NewMasque(option MasqueOption) (*Masque, error) {
+@@ -135,77 +218,106 @@ func NewMasque(option MasqueOption) (*Masque, error) {
  	outbound.runCtx = ctx
  	outbound.runCancel = cancel
  
@@ -315,7 +346,15 @@ index 47448c7..9dc4b26 100644
  		}
  	}
  
-@@ -218,60 +300,134 @@ func NewMasque(option MasqueOption) (*Masque, error) {
+@@ -215,63 +327,200 @@ func NewMasque(option MasqueOption) (*Masque, error) {
+ 		KeepAlivePeriod:         30 * time.Second,
+ 		DisablePathMTUDiscovery: option.DisableMTUDiscovery,
+ 	}
++	if outbound.generic {
++		// RFC 9484 requires an IPv6 tunnel MTU of at least 1280. Xray uses
++		// 1350-byte QUIC packets for the same reason; WARP keeps its 1242.
++		outbound.quicConfig.InitialPacketSize = 1350
++	}
  
  	outbound.option = option
  
@@ -334,6 +373,8 @@ index 47448c7..9dc4b26 100644
 -		has6 = true // l4 proxy mode always has ipv6
 -	} else {
 -		prefixes, err := option.Prefixes()
+-		if err != nil {
+-			return nil, err
 +	}
 +
 +	return outbound, nil
@@ -362,7 +403,9 @@ index 47448c7..9dc4b26 100644
 +		if prefix.Addr().Unmap().Is6() {
 +			has6 = true
 +			break
-+		}
+ 		}
+-		if len(prefixes) == 0 {
+-			return nil, errors.New("missing local address")
 +	}
 +	w.resolver = dns.NewResolver(dns.Config{
 +		Main: nss,
@@ -371,17 +414,88 @@ index 47448c7..9dc4b26 100644
 +	return nil
 +}
 +
++func normalizeAssignedPrefixes(prefixes []netip.Prefix) []netip.Prefix {
++	normalized := make([]netip.Prefix, 0, len(prefixes))
++	seen := make(map[netip.Addr]struct{}, len(prefixes))
++	for _, prefix := range prefixes {
++		if !prefix.IsValid() || !prefix.Addr().IsValid() {
++			continue
+ 		}
+-		outbound.tunDevice, err = newIPStack(option.IPStack, prefixes, uint32(mtu))
+-		if err != nil {
+-			return nil, fmt.Errorf("create device: %w", err)
++		addr := prefix.Addr()
++		if addr.IsUnspecified() && prefix.Bits() == addr.BitLen() {
++			continue
++		}
++		if prefix.Bits() != addr.BitLen() {
++			addr = prefix.Masked().Addr().Next()
++		}
++		if !addr.IsValid() || addr.IsUnspecified() {
++			continue
+ 		}
++		if _, duplicate := seen[addr]; duplicate {
++			continue
++		}
++		seen[addr] = struct{}{}
++		normalized = append(normalized, netip.PrefixFrom(addr, addr.BitLen()))
++	}
++	return normalized
++}
+ 
+-		for _, address := range prefixes {
+-			if !address.Addr().Unmap().Is4() {
+-				has6 = true
+-				break
+-			}
++func samePrefixes(a, b []netip.Prefix) bool {
++	if len(a) != len(b) {
++		return false
++	}
++	seen := make(map[netip.Prefix]struct{}, len(a))
++	for _, prefix := range a {
++		seen[prefix] = struct{}{}
++	}
++	for _, prefix := range b {
++		if _, ok := seen[prefix]; !ok {
++			return false
++		}
++	}
++	return true
++}
++
++func (w *Masque) watchAddressChanges(ctx context.Context, conn masque.IpConn, expected []netip.Prefix, cancel context.CancelFunc) {
++	assigner, ok := conn.(interface {
++		LocalPrefixes(context.Context) ([]netip.Prefix, error)
++	})
++	if !ok {
++		return
++	}
++	for {
++		prefixes, err := assigner.LocalPrefixes(ctx)
++		if err != nil {
++			return
++		}
++		normalized := normalizeAssignedPrefixes(prefixes)
++		if !samePrefixes(normalized, expected) {
++			log.Warnln("[Masque](%s) server changed assigned addresses from %v to %v; reconnecting", w.name, expected, normalized)
++			cancel()
++			return
+ 		}
+ 	}
++}
+ 
+-	if option.RemoteDnsResolve && len(option.Dns) > 0 {
+-		nss, err := dns.ParseNameServer(option.Dns)
 +func (w *Masque) localPrefixes(ctx context.Context, conn masque.IpConn) ([]netip.Prefix, error) {
 +	if !w.generic {
 +		prefixes, err := w.option.Prefixes()
- 		if err != nil {
- 			return nil, err
- 		}
- 		if len(prefixes) == 0 {
--			return nil, errors.New("missing local address")
++		if err != nil {
++			return nil, err
++		}
++		if len(prefixes) == 0 {
 +			return nil, errors.New("masque: WARP requires ip or ipv6")
- 		}
--		outbound.tunDevice, err = newIPStack(option.IPStack, prefixes, uint32(mtu))
++		}
 +		return prefixes, nil
 +	}
 +	assigner, ok := conn.(interface {
@@ -390,38 +504,30 @@ index 47448c7..9dc4b26 100644
 +	if !ok {
 +		return nil, errors.New("masque: transport does not expose server-assigned addresses")
 +	}
++	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
++		var cancel context.CancelFunc
++		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
++		defer cancel()
++	}
 +	for {
 +		prefixes, err := assigner.LocalPrefixes(ctx)
  		if err != nil {
--			return nil, fmt.Errorf("create device: %w", err)
-+			return nil, err
+ 			return nil, err
  		}
--
--		for _, address := range prefixes {
--			if !address.Addr().Unmap().Is4() {
--				has6 = true
--				break
-+		normalized := make([]netip.Prefix, 0, len(prefixes))
-+		for _, prefix := range prefixes {
-+			if !prefix.IsValid() {
-+				continue
-+			}
-+			addr := prefix.Addr()
-+			if prefix.Bits() != addr.BitLen() {
-+				addr = prefix.Masked().Addr().Next()
- 			}
-+			normalized = append(normalized, netip.PrefixFrom(addr, addr.BitLen()))
-+		}
+-		for i := range nss {
+-			nss[i].ProxyAdapter = outbound
++		normalized := normalizeAssignedPrefixes(prefixes)
 +		if len(normalized) > 0 {
 +			return normalized, nil
  		}
+-		outbound.resolver = dns.NewResolver(dns.Config{
+-			Main: nss,
+-			IPv6: has6,
+-		})
  	}
 +}
  
--	if option.RemoteDnsResolve && len(option.Dns) > 0 {
--		nss, err := dns.ParseNameServer(option.Dns)
--		if err != nil {
--			return nil, err
+-	return outbound, nil
 +func (w *Masque) ensureDevice(prefixes []netip.Prefix) error {
 +	if w.tunDevice != nil && len(w.devicePrefixes) == len(prefixes) {
 +		equal := true
@@ -430,9 +536,7 @@ index 47448c7..9dc4b26 100644
 +				equal = false
 +				break
 +			}
- 		}
--		for i := range nss {
--			nss[i].ProxyAdapter = outbound
++		}
 +		if equal {
 +			if !w.runDevice.Load() {
 +				if err := w.tunDevice.Start(); err != nil {
@@ -441,14 +545,8 @@ index 47448c7..9dc4b26 100644
 +				w.runDevice.Store(true)
 +			}
 +			return nil
- 		}
--		outbound.resolver = dns.NewResolver(dns.Config{
--			Main: nss,
--			IPv6: has6,
--		})
- 	}
--
--	return outbound, nil
++		}
++	}
 +	if w.tunDevice != nil {
 +		_ = w.tunDevice.Close()
 +		w.tunDevice = nil
@@ -481,7 +579,7 @@ index 47448c7..9dc4b26 100644
  	if err != nil {
  		return nil, nil, err
  	}
-@@ -279,6 +435,19 @@ func (w *Masque) dialQuic(ctx context.Context) (net.PacketConn, *quic.Conn, erro
+@@ -279,6 +528,23 @@ func (w *Masque) dialQuic(ctx context.Context) (net.PacketConn, *quic.Conn, erro
  	return pc, quicConn, nil
  }
  
@@ -495,13 +593,17 @@ index 47448c7..9dc4b26 100644
 +		_ = conn.Close()
 +		return nil, err
 +	}
++	if negotiated := tlsConn.ConnectionState().NegotiatedProtocol; negotiated != "h2" {
++		_ = conn.Close()
++		return nil, fmt.Errorf("masque: server negotiated %q instead of h2", negotiated)
++	}
 +	return tlsConn, nil
 +}
 +
  func (w *Masque) run(ctx context.Context) error {
  	if w.running.Load() {
  		return nil
-@@ -334,23 +503,27 @@ func (w *Masque) run(ctx context.Context) error {
+@@ -334,37 +600,71 @@ func (w *Masque) run(ctx context.Context) error {
  }
  
  func (w *Masque) startLocked(ctx context.Context) error {
@@ -518,6 +620,7 @@ index 47448c7..9dc4b26 100644
  	}
  
  	var pc net.PacketConn
++	var quicConn *quic.Conn
  	var closer io.Closer
  	var ipConn masque.IpConn
  	var err error
@@ -535,9 +638,9 @@ index 47448c7..9dc4b26 100644
 +	} else if w.h2Transport != nil {
 +		closer, ipConn, err = masque.ConnectTunnelH2(ctx, w.h2Transport, w.uri, headers)
  	} else {
- 		var quicConn *quic.Conn
+-		var quicConn *quic.Conn
  		pc, quicConn, err = w.dialQuic(ctx)
-@@ -358,13 +531,40 @@ func (w *Masque) startLocked(ctx context.Context) error {
+ 		if err != nil {
  			return err
  		}
  
@@ -550,6 +653,9 @@ index 47448c7..9dc4b26 100644
 +		}
 +	}
 +	if err != nil {
++		if quicConn != nil {
++			_ = quicConn.CloseWithError(0, "")
++		}
 +		if pc != nil {
 +			_ = pc.Close()
 +		}
@@ -581,22 +687,37 @@ index 47448c7..9dc4b26 100644
  	w.running.Store(true)
  
  	runCtx, runCancel := context.WithCancel(w.runCtx)
+@@ -376,6 +676,9 @@ func (w *Masque) startLocked(ctx context.Context) error {
+ 			_ = pc.Close()
+ 		}
+ 	})
++	if w.generic {
++		go w.watchAddressChanges(runCtx, ipConn, prefixes, runCancel)
++	}
+ 
+ 	go func() {
+ 		defer runCancel()
 diff --git a/adapter/outbound/masque_generic_test.go b/adapter/outbound/masque_generic_test.go
 new file mode 100644
-index 0000000..67f0511
+index 00000000..cf2b7614
 --- /dev/null
 +++ b/adapter/outbound/masque_generic_test.go
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,154 @@
 +package outbound
 +
-+import "testing"
++import (
++	"context"
++	"net/netip"
++	"testing"
++	"time"
++)
 +
 +func TestMasqueGenericConfig(t *testing.T) {
 +	m, err := NewMasque(MasqueOption{
 +		Name:    "generic",
 +		Server:  "edge.example",
 +		Port:    443,
-+		URI:     "https://edge.example/.well-known/masque/ip/*/*/",
++		URI:     "https://edge.example/.well-known/masque/ip/%2A/%2A/",
 +		SNI:     "edge.example",
 +		Headers: map[string]string{"Authorization": "Basic dTpw"},
 +		Network: "h2",
@@ -614,6 +735,23 @@ index 0000000..67f0511
 +	if m.tlsConfig.ServerName != "edge.example" || m.tlsConfig.InsecureSkipVerify {
 +		t.Fatalf("unexpected generic TLS config: %+v", m.tlsConfig)
 +	}
++	if m.quicConfig.InitialPacketSize != 1350 {
++		t.Fatalf("generic QUIC initial packet size = %d, want 1350", m.quicConfig.InitialPacketSize)
++	}
++}
++
++func TestMasqueGenericDefaultURI(t *testing.T) {
++	m, err := NewMasque(MasqueOption{
++		Server: "edge.example",
++		Port:   443,
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer m.Close()
++	if m.uri != "https://edge.example/.well-known/masque/ip/%2A/%2A/" {
++		t.Fatalf("URI = %q", m.uri)
++	}
 +}
 +
 +func TestMasqueRejectsReservedHeaders(t *testing.T) {
@@ -621,6 +759,9 @@ index 0000000..67f0511
 +		{"Host": "edge.example"},
 +		{"Capsule-Protocol": "?1"},
 +		{"X Bad": "value"},
++		{":protocol": "connect-ip"},
++		{"Connection": "keep-alive"},
++		{"Content-Length": "0"},
 +	} {
 +		if _, err := NewMasque(MasqueOption{
 +			Server:  "edge.example",
@@ -631,8 +772,93 @@ index 0000000..67f0511
 +		}
 +	}
 +}
++
++func TestMasqueRejectsInvalidGenericOptions(t *testing.T) {
++	for _, option := range []MasqueOption{
++		{Server: "edge.example", Port: 443, Network: "h3"},
++		{Server: "edge.example", Port: 443, MTU: 64},
++		{Server: "", Port: 443},
++		{Server: "edge.example", Port: 70000},
++	} {
++		if _, err := NewMasque(option); err == nil {
++			t.Fatalf("invalid option was accepted: %+v", option)
++		}
++	}
++}
++
++func TestNormalizeAssignedPrefixes(t *testing.T) {
++	got := normalizeAssignedPrefixes([]netip.Prefix{
++		netip.MustParsePrefix("172.16.0.0/24"),
++		netip.MustParsePrefix("fd00:1234::/64"),
++		netip.MustParsePrefix("0.0.0.0/32"),
++		netip.MustParsePrefix("::/128"),
++		netip.MustParsePrefix("172.16.0.0/24"),
++	})
++	want := []netip.Prefix{
++		netip.MustParsePrefix("172.16.0.1/32"),
++		netip.MustParsePrefix("fd00:1234::1/128"),
++	}
++	if len(got) != len(want) {
++		t.Fatalf("prefixes = %v, want %v", got, want)
++	}
++	for i := range want {
++		if got[i] != want[i] {
++			t.Fatalf("prefix %d = %s, want %s", i, got[i], want[i])
++		}
++	}
++	if !samePrefixes(got, []netip.Prefix{want[1], want[0]}) {
++		t.Fatal("samePrefixes must ignore order")
++	}
++	if samePrefixes(got, want[:1]) {
++		t.Fatal("samePrefixes accepted a different count")
++	}
++}
++
++type fakeMasqueConn struct {
++	updates chan []netip.Prefix
++}
++
++func (f *fakeMasqueConn) ReadPacket() ([]byte, error)        { return nil, nil }
++func (f *fakeMasqueConn) WritePacket([]byte) ([]byte, error) { return nil, nil }
++func (f *fakeMasqueConn) Close() error                       { return nil }
++func (f *fakeMasqueConn) LocalPrefixes(ctx context.Context) ([]netip.Prefix, error) {
++	select {
++	case prefixes := <-f.updates:
++		return prefixes, nil
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	}
++}
++
++func TestWatchAddressChanges(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	conn := &fakeMasqueConn{updates: make(chan []netip.Prefix, 2)}
++	expected := []netip.Prefix{netip.MustParsePrefix("172.16.0.2/32")}
++	done := make(chan struct{})
++	go func() {
++		m := &Masque{Base: NewBase(BaseOption{Name: "test"})}
++		m.watchAddressChanges(ctx, conn, expected, cancel)
++		close(done)
++	}()
++
++	conn.updates <- expected
++	select {
++	case <-ctx.Done():
++		t.Fatal("same assignment cancelled the tunnel")
++	case <-time.After(10 * time.Millisecond):
++	}
++
++	conn.updates <- []netip.Prefix{netip.MustParsePrefix("172.16.0.3/32")}
++	select {
++	case <-ctx.Done():
++	case <-time.After(time.Second):
++		t.Fatal("changed assignment did not cancel the tunnel")
++	}
++	<-done
++}
 diff --git a/transport/masque/client_h2.go b/transport/masque/client_h2.go
-index fc72d9d..e750c49 100644
+index fc72d9d4..798e0914 100644
 --- a/transport/masque/client_h2.go
 +++ b/transport/masque/client_h2.go
 @@ -28,7 +28,7 @@ const (
@@ -656,12 +882,69 @@ index fc72d9d..e750c49 100644
  
  	cc, err := h2Transport.NewClientConn(ctx, "https", ":0")
  	if err != nil {
+@@ -176,8 +181,8 @@ func (c *h2IpConn) handleIncomingProxiedPacket(data []byte) error {
+ 	default:
+ 		return fmt.Errorf("connect-ip: unknown IP versions: %d", v)
+ 	case 4:
+-		if len(data) < ipv4HeaderLen {
+-			return fmt.Errorf("connect-ip: malformed datagram: too short")
++		if _, err := ipv4HeaderLength(data); err != nil {
++			return fmt.Errorf("connect-ip: malformed datagram: %w", err)
+ 		}
+ 	case 6:
+ 		if len(data) < ipv6HeaderLen {
+@@ -216,16 +221,17 @@ func (c *h2IpConn) composeDatagram(b []byte) ([]byte, error) {
+ 	default:
+ 		return nil, fmt.Errorf("connect-ip: unknown IP versions: %d", v)
+ 	case 4:
+-		if len(b) < ipv4HeaderLen {
+-			return nil, fmt.Errorf("connect-ip: IPv4 packet too short")
++		headerLen, err := ipv4HeaderLength(b)
++		if err != nil {
++			return nil, fmt.Errorf("connect-ip: IPv4 packet: %w", err)
+ 		}
+ 		ttl := b[8]
+ 		if ttl <= 1 {
+ 			return nil, fmt.Errorf("connect-ip: datagram TTL too small: %d", ttl)
+ 		}
+ 		b[8]-- // decrement TTL
+-		// recalculate the checksum
+-		binary.BigEndian.PutUint16(b[10:12], calculateIPv4Checksum(([ipv4HeaderLen]byte)(b[:ipv4HeaderLen])))
++		// Recalculate over the whole header; IHL may include options.
++		binary.BigEndian.PutUint16(b[10:12], calculateIPv4Checksum(b[:headerLen]))
+ 	case 6:
+ 		if len(b) < ipv6HeaderLen {
+ 			return nil, fmt.Errorf("connect-ip: IPv6 packet too short")
+@@ -252,7 +258,22 @@ func (c *h2IpConn) Close() error {
+ 
+ func ipVersion(b []byte) uint8 { return b[0] >> 4 }
+ 
+-func calculateIPv4Checksum(header [ipv4HeaderLen]byte) uint16 {
++func ipv4HeaderLength(packet []byte) (int, error) {
++	if len(packet) < ipv4HeaderLen {
++		return 0, errors.New("too short")
++	}
++	headerLen := int(packet[0]&0x0f) * 4
++	if headerLen < ipv4HeaderLen || headerLen > len(packet) {
++		return 0, fmt.Errorf("invalid IHL %d", headerLen)
++	}
++	totalLen := int(binary.BigEndian.Uint16(packet[2:4]))
++	if totalLen < headerLen || totalLen > len(packet) {
++		return 0, fmt.Errorf("invalid total length %d", totalLen)
++	}
++	return headerLen, nil
++}
++
++func calculateIPv4Checksum(header []byte) uint16 {
+ 	// add every 16-bit word in the header, skipping the checksum field (bytes 10 and 11)
+ 	var sum uint32
+ 	for i := 0; i < len(header); i += 2 {
 diff --git a/transport/masque/client_h2_generic.go b/transport/masque/client_h2_generic.go
 new file mode 100644
-index 0000000..9dbd188
+index 00000000..888be7f2
 --- /dev/null
 +++ b/transport/masque/client_h2_generic.go
-@@ -0,0 +1,368 @@
+@@ -0,0 +1,431 @@
 +package masque
 +
 +import (
@@ -687,14 +970,19 @@ index 0000000..9dbd188
 +)
 +
 +const (
-+	genericH2DatagramCapsuleType      uint64 = 0
-+	genericH2AddressAssignCapsuleType uint64 = 1
++	genericH2DatagramCapsuleType       uint64 = 0
++	genericH2AddressAssignCapsuleType  uint64 = 1
++	genericH2AddressRequestCapsuleType uint64 = 2
 +)
 +
 +// ConnectTunnelH2Generic uses RFC 9484 Extended CONNECT and server-assigned
 +// addresses. The http2 subpackage is required because net/http's bundled
 +// writer rejects :protocol.
 +func ConnectTunnelH2Generic(ctx context.Context, h2Transport *http2.Transport, conn net.Conn, connectUri string, headers http.Header) (*http2.ClientConn, IpConn, error) {
++	if err := validateGenericConnectURI(connectUri); err != nil {
++		_ = conn.Close()
++		return nil, nil, err
++	}
 +	cc, err := h2Transport.NewClientConn(conn)
 +	if err != nil {
 +		_ = conn.Close()
@@ -732,7 +1020,7 @@ index 0000000..9dbd188
 +		req.Header = make(http.Header)
 +	}
 +	req.Header[":protocol"] = []string{"connect-ip"}
-+	req.Header[http3.CapsuleProtocolHeader] = []string{"?1"}
++	req.Header[http3.CapsuleProtocolHeader] = []string{capsuleProtocolHeaderValue}
 +
 +	stop := contextutils.AfterFunc(ctx, cancel)
 +	rsp, err := cc.RoundTrip(req)
@@ -752,11 +1040,24 @@ index 0000000..9dbd188
 +		_ = cc.Close()
 +		return nil, nil, fmt.Errorf("connect-ip: server responded with %d", rsp.StatusCode)
 +	}
++	if !hasCapsuleProtocol(rsp.Header) {
++		cancel()
++		_ = pr.Close()
++		_ = pw.Close()
++		_ = rsp.Body.Close()
++		_ = cc.Close()
++		return nil, nil, errors.New("connect-ip: server did not negotiate the Capsule Protocol")
++	}
 +
 +	stream := &genericH2Stream{
 +		requestBody:  pw,
 +		responseBody: rsp.Body,
 +		cancel:       cancel,
++	}
++	if err := stream.SendAddressRequest(); err != nil {
++		_ = stream.Close()
++		_ = cc.Close()
++		return nil, nil, err
 +	}
 +	return cc, newGenericH2Conn(stream), nil
 +}
@@ -793,19 +1094,26 @@ index 0000000..9dbd188
 +	return capsuleType, payload, nil
 +}
 +
++func (s *genericH2Stream) SendAddressRequest() error {
++	return s.writeFrame(addressRequestFrame())
++}
++
++func (s *genericH2Stream) writeFrame(frame []byte) error {
++	s.writeMu.Lock()
++	defer s.writeMu.Unlock()
++	if _, err := s.requestBody.Write(frame); err != nil {
++		return fmt.Errorf("connect-ip: failed to write capsule: %w", err)
++	}
++	return nil
++}
++
 +func (s *genericH2Stream) SendDatagram(data []byte) error {
 +	payload := genericH2DatagramPayload(data)
 +	frame := make([]byte, 0, quicvarint.Len(genericH2DatagramCapsuleType)+quicvarint.Len(uint64(len(payload)))+len(payload))
 +	frame = quicvarint.Append(frame, genericH2DatagramCapsuleType)
 +	frame = quicvarint.Append(frame, uint64(len(payload)))
 +	frame = append(frame, payload...)
-+
-+	s.writeMu.Lock()
-+	defer s.writeMu.Unlock()
-+	if _, err := s.requestBody.Write(frame); err != nil {
-+		return fmt.Errorf("connect-ip: failed to send datagram capsule: %w", err)
-+	}
-+	return nil
++	return s.writeFrame(frame)
 +}
 +
 +func (s *genericH2Stream) Close() error {
@@ -873,6 +1181,10 @@ index 0000000..9dbd188
 +				log.Debugln("dropping proxied packet: %s", err)
 +				continue
 +			}
++			if !c.allowsDestination(payload) {
++				log.Debugln("dropping proxied packet with a destination outside the assigned prefixes")
++				continue
++			}
 +			select {
 +			case c.datagrams <- payload:
 +			case <-c.closeChan:
@@ -891,12 +1203,42 @@ index 0000000..9dbd188
 +
 +func (c *genericH2Conn) setLocalPrefixes(prefixes []netip.Prefix) {
 +	c.mu.Lock()
-+	c.localPrefixes = prefixes
++	c.localPrefixes = append([]netip.Prefix(nil), prefixes...)
 +	c.mu.Unlock()
 +	select {
 +	case c.prefixNotify <- struct{}{}:
 +	default:
 +	}
++}
++
++func (c *genericH2Conn) allowsDestination(data []byte) bool {
++	if len(data) == 0 {
++		return false
++	}
++	var dst netip.Addr
++	switch ipVersion(data) {
++	case 4:
++		if len(data) < ipv4HeaderLen {
++			return false
++		}
++		dst = netip.AddrFrom4([4]byte(data[16:20]))
++	case 6:
++		if len(data) < ipv6HeaderLen {
++			return false
++		}
++		dst = netip.AddrFrom16([16]byte(data[24:40]))
++	default:
++		return false
++	}
++
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	for _, prefix := range c.localPrefixes {
++		if prefix.Contains(dst) {
++			return true
++		}
++	}
++	return false
 +}
 +
 +func (c *genericH2Conn) fail(err error) {
@@ -942,14 +1284,15 @@ index 0000000..9dbd188
 +	default:
 +		return nil, fmt.Errorf("connect-ip: unknown IP version: %d", v)
 +	case 4:
-+		if len(b) < ipv4HeaderLen {
-+			return nil, errors.New("connect-ip: IPv4 packet too short")
++		headerLen, err := ipv4HeaderLength(b)
++		if err != nil {
++			return nil, fmt.Errorf("connect-ip: IPv4 packet: %w", err)
 +		}
 +		if b[8] <= 1 {
 +			return nil, fmt.Errorf("connect-ip: datagram TTL too small: %d", b[8])
 +		}
 +		b[8]--
-+		binary.BigEndian.PutUint16(b[10:12], calculateIPv4Checksum(([ipv4HeaderLen]byte)(b[:ipv4HeaderLen])))
++		binary.BigEndian.PutUint16(b[10:12], calculateIPv4Checksum(b[:headerLen]))
 +	case 6:
 +		if len(b) < ipv6HeaderLen {
 +			return nil, errors.New("connect-ip: IPv6 packet too short")
@@ -968,8 +1311,8 @@ index 0000000..9dbd188
 +	}
 +	switch ipVersion(data) {
 +	case 4:
-+		if len(data) < ipv4HeaderLen {
-+			return errors.New("connect-ip: malformed IPv4 datagram")
++		if _, err := ipv4HeaderLength(data); err != nil {
++			return fmt.Errorf("connect-ip: malformed IPv4 datagram: %w", err)
 +		}
 +	case 6:
 +		if len(data) < ipv6HeaderLen {
@@ -984,7 +1327,7 @@ index 0000000..9dbd188
 +func parseGenericH2AssignedPrefixes(data []byte) ([]netip.Prefix, error) {
 +	reader := bytes.NewReader(data)
 +	vr := quicvarint.NewReader(reader)
-+	var prefixes []netip.Prefix
++	prefixes := make([]netip.Prefix, 0, 2)
 +	for {
 +		if _, err := quicvarint.Read(vr); err != nil {
 +			if errors.Is(err, io.EOF) {
@@ -1017,52 +1360,62 @@ index 0000000..9dbd188
 +		if err != nil {
 +			return nil, fmt.Errorf("connect-ip: invalid ADDRESS_ASSIGN prefix length: %w", err)
 +		}
++		if int(bits) > addr.BitLen() {
++			return nil, fmt.Errorf("connect-ip: ADDRESS_ASSIGN prefix length %d exceeds address length %d", bits, addr.BitLen())
++		}
 +		prefix := netip.PrefixFrom(addr, int(bits))
 +		if prefix != prefix.Masked() {
 +			return nil, errors.New("connect-ip: ADDRESS_ASSIGN prefix has host bits set")
 +		}
-+		if prefix.Bits() != addr.BitLen() {
-+			addr = prefix.Masked().Addr().Next()
++		if addr.IsUnspecified() && int(bits) == addr.BitLen() {
++			continue
 +		}
-+		prefixes = append(prefixes, netip.PrefixFrom(addr, addr.BitLen()))
-+		if len(prefixes) > 2 {
++		prefixes = append(prefixes, prefix)
++		if len(prefixes) > 8 {
 +			return nil, errors.New("connect-ip: too many assigned addresses")
 +		}
 +	}
 +}
 diff --git a/transport/masque/client_h2_generic_test.go b/transport/masque/client_h2_generic_test.go
 new file mode 100644
-index 0000000..2eba318
+index 00000000..a3cac813
 --- /dev/null
 +++ b/transport/masque/client_h2_generic_test.go
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,268 @@
 +package masque
 +
 +import (
++	"bytes"
++	"encoding/binary"
 +	"net/netip"
 +	"testing"
 +
 +	"github.com/metacubex/quic-go/quicvarint"
 +)
 +
++func appendAssignedAddress(payload []byte, requestID uint64, addr netip.Addr, bits byte) []byte {
++	payload = quicvarint.Append(payload, requestID)
++	if addr.Is4() {
++		payload = append(payload, 4)
++	} else {
++		payload = append(payload, 6)
++	}
++	payload = append(payload, addr.AsSlice()...)
++	return append(payload, bits)
++}
++
 +func TestParseGenericH2AssignedPrefixes(t *testing.T) {
 +	var payload []byte
-+	payload = quicvarint.Append(payload, 1)
-+	payload = append(payload, 4)
-+	payload = append(payload, netip.MustParseAddr("172.16.0.0").AsSlice()...)
-+	payload = append(payload, 24)
-+	payload = quicvarint.Append(payload, 2)
-+	payload = append(payload, 6)
-+	payload = append(payload, netip.MustParseAddr("fd00:1234::").AsSlice()...)
-+	payload = append(payload, 64)
++	payload = appendAssignedAddress(payload, 1, netip.MustParseAddr("172.16.0.0"), 24)
++	payload = appendAssignedAddress(payload, 2, netip.MustParseAddr("fd00:1234::"), 64)
 +
 +	prefixes, err := parseGenericH2AssignedPrefixes(payload)
 +	if err != nil {
 +		t.Fatal(err)
 +	}
 +	want := []netip.Prefix{
-+		netip.MustParsePrefix("172.16.0.1/32"),
-+		netip.MustParsePrefix("fd00:1234::1/128"),
++		netip.MustParsePrefix("172.16.0.0/24"),
++		netip.MustParsePrefix("fd00:1234::/64"),
 +	}
 +	if len(prefixes) != len(want) {
 +		t.Fatalf("prefixes = %v, want %v", prefixes, want)
@@ -1074,6 +1427,103 @@ index 0000000..2eba318
 +	}
 +}
 +
++func TestParseGenericH2RejectsInvalidAssignment(t *testing.T) {
++	t.Run("rejection", func(t *testing.T) {
++		payload := appendAssignedAddress(nil, 1, netip.IPv4Unspecified(), 32)
++		payload = appendAssignedAddress(payload, 2, netip.IPv6Unspecified(), 128)
++		prefixes, err := parseGenericH2AssignedPrefixes(payload)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if len(prefixes) != 0 {
++			t.Fatalf("rejections became prefixes: %v", prefixes)
++		}
++	})
++
++	t.Run("prefix length", func(t *testing.T) {
++		payload := appendAssignedAddress(nil, 1, netip.MustParseAddr("172.16.0.0"), 33)
++		if _, err := parseGenericH2AssignedPrefixes(payload); err == nil {
++			t.Fatal("invalid prefix length was accepted")
++		}
++	})
++
++	t.Run("host bits", func(t *testing.T) {
++		payload := appendAssignedAddress(nil, 1, netip.MustParseAddr("172.16.0.1"), 24)
++		if _, err := parseGenericH2AssignedPrefixes(payload); err == nil {
++			t.Fatal("prefix with host bits was accepted")
++		}
++	})
++}
++
++func TestAddressRequestFrame(t *testing.T) {
++	frame := addressRequestFrame()
++	reader := bytes.NewReader(frame)
++	vr := quicvarint.NewReader(reader)
++	capsuleType, err := quicvarint.Read(vr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if capsuleType != genericH2AddressRequestCapsuleType {
++		t.Fatalf("capsule type = %d, want %d", capsuleType, genericH2AddressRequestCapsuleType)
++	}
++	length, err := quicvarint.Read(vr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	payload := make([]byte, length)
++	if _, err := reader.Read(payload); err != nil {
++		t.Fatal(err)
++	}
++	want := []netip.Prefix{
++		netip.MustParsePrefix("0.0.0.0/32"),
++		netip.MustParsePrefix("::/128"),
++	}
++	prefixes, err := parseGenericH2AssignedPrefixes(payload)
++	if err != nil {
++		t.Fatal(err)
++	}
++	// parseGenericH2AssignedPrefixes drops the all-zero rejection markers,
++	// so inspect the raw request IDs and prefixes instead.
++	if len(prefixes) != 0 {
++		t.Fatalf("request rejection markers were not parsed as all-zero: %v", prefixes)
++	}
++	raw := payload
++	for i, expected := range want {
++		requestID, err := quicvarint.Read(quicvarint.NewReader(bytes.NewReader(raw)))
++		if err != nil || requestID == 0 || requestID != uint64(i+1) {
++			t.Fatalf("request %d id = %d, err = %v", i, requestID, err)
++		}
++		prefix, err := parseH2AddressForTest(raw[quicvarint.Len(requestID):])
++		if err != nil {
++			t.Fatal(err)
++		}
++		if prefix != expected {
++			t.Fatalf("request %d = %s, want %s", i, prefix, expected)
++		}
++		raw = raw[quicvarint.Len(requestID)+1+prefix.Addr().BitLen()/8+1:]
++	}
++}
++
++func parseH2AddressForTest(data []byte) (netip.Prefix, error) {
++	version := data[0]
++	switch version {
++	case 4:
++		addr := netip.AddrFrom4([4]byte(data[1:5]))
++		return netip.PrefixFrom(addr, int(data[5])), nil
++	case 6:
++		addr := netip.AddrFrom16([16]byte(data[1:17]))
++		return netip.PrefixFrom(addr, int(data[17])), nil
++	default:
++		return netip.Prefix{}, errUnknownTestVersion
++	}
++}
++
++var errUnknownTestVersion = &testVersionError{}
++
++type testVersionError struct{}
++
++func (*testVersionError) Error() string { return "unknown test IP version" }
++
 +func TestGenericH2DatagramPayload(t *testing.T) {
 +	packet := []byte{0x45, 0, 0, 20}
 +	got := genericH2DatagramPayload(packet)
@@ -1081,11 +1531,202 @@ index 0000000..2eba318
 +		t.Fatalf("payload = %v, want context id 0 + packet", got)
 +	}
 +}
++
++func TestGenericH2DestinationValidation(t *testing.T) {
++	conn := &genericH2Conn{localPrefixes: []netip.Prefix{
++		netip.MustParsePrefix("172.16.0.0/24"),
++		netip.MustParsePrefix("fd00::/64"),
++	}}
++	inside4 := ipv4Packet("192.0.2.1", "172.16.0.7")
++	inside6 := ipv6Packet("2001:db8::1", "fd00::7")
++	outside := ipv4Packet("192.0.2.1", "192.0.2.7")
++	for name, test := range map[string]struct {
++		packet []byte
++		allow  bool
++	}{
++		"IPv4 inside":  {inside4, true},
++		"IPv6 inside":  {inside6, true},
++		"outside":      {outside, false},
++		"empty":        {nil, false},
++		"short header": {inside4[:10], false},
++	} {
++		if got := conn.allowsDestination(test.packet); got != test.allow {
++			t.Errorf("%s: allowsDestination = %v, want %v", name, got, test.allow)
++		}
++	}
++}
++
++func TestComposeH2PacketWithIPv4Options(t *testing.T) {
++	packet := ipv4OptionsPacket()
++	got, err := composeH2Packet(packet)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if got[8] != 63 {
++		t.Fatalf("TTL = %d, want 63", got[8])
++	}
++	if got[0] != 0x46 {
++		t.Fatalf("IHL = %d, want 6", got[0]&0x0f)
++	}
++	if calculateIPv4Checksum(got[:24]) != binary.BigEndian.Uint16(got[10:12]) {
++		t.Fatalf("checksum does not validate over the full header")
++	}
++	if err := validateH2Packet(got); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func ipv4Packet(src, dst string) []byte {
++	s, d := netip.MustParseAddr(src), netip.MustParseAddr(dst)
++	packet := make([]byte, 20)
++	packet[0] = 0x45
++	binary.BigEndian.PutUint16(packet[2:4], 20)
++	packet[8] = 64
++	packet[9] = 6
++	copy(packet[12:16], s.AsSlice())
++	copy(packet[16:20], d.AsSlice())
++	binary.BigEndian.PutUint16(packet[10:12], calculateIPv4Checksum(packet[:20]))
++	return packet
++}
++
++func ipv6Packet(src, dst string) []byte {
++	s, d := netip.MustParseAddr(src), netip.MustParseAddr(dst)
++	packet := make([]byte, 40)
++	packet[0] = 0x60
++	packet[6] = 59
++	packet[7] = 64
++	copy(packet[8:24], s.AsSlice())
++	copy(packet[24:40], d.AsSlice())
++	return packet
++}
++
++func ipv4OptionsPacket() []byte {
++	packet := ipv4Packet("192.0.2.1", "172.16.0.7")
++	packet[0] = 0x46
++	// One NOP option and one EOL option, padded to a 24-byte header.
++	packet = append(packet, 1, 0, 0, 0)
++	binary.BigEndian.PutUint16(packet[2:4], 24)
++	binary.BigEndian.PutUint16(packet[10:12], 0)
++	binary.BigEndian.PutUint16(packet[10:12], calculateIPv4Checksum(packet[:24]))
++	return packet
++}
++
++func TestComposeH3Datagram(t *testing.T) {
++	packet := ipv4OptionsPacket()
++	got, err := composeH3Datagram(packet)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(got) != 25 || got[0] != 0 {
++		t.Fatalf("datagram = %v, want context ID 0 + 24-byte packet", got)
++	}
++	if calculateIPv4Checksum(got[1:25]) != binary.BigEndian.Uint16(got[11:13]) {
++		t.Fatal("h3 datagram checksum does not cover IPv4 options")
++	}
++}
++
++func TestComposeH2PacketIPv6(t *testing.T) {
++	packet := ipv6Packet("2001:db8::1", "fd00::7")
++	got, err := composeH2Packet(packet)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if got[7] != 63 {
++		t.Fatalf("Hop Limit = %d, want 63", got[7])
++	}
++	if err := validateH2Packet(got); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestIPv4HasOptions(t *testing.T) {
++	if ipv4HasOptions(ipv4Packet("192.0.2.1", "192.0.2.2")) {
++		t.Fatal("plain IPv4 packet reported options")
++	}
++	if !ipv4HasOptions(ipv4OptionsPacket()) {
++		t.Fatal("IPv4 options were not detected")
++	}
++	if ipv4HasOptions(ipv6Packet("2001:db8::1", "2001:db8::2")) {
++		t.Fatal("IPv6 packet reported IPv4 options")
++	}
++}
+diff --git a/transport/masque/client_h3_generic.go b/transport/masque/client_h3_generic.go
+new file mode 100644
+index 00000000..2d2e438f
+--- /dev/null
++++ b/transport/masque/client_h3_generic.go
+@@ -0,0 +1,41 @@
++package masque
++
++import (
++	"fmt"
++
++	connectip "github.com/metacubex/connect-ip-go"
++	"github.com/metacubex/quic-go/http3"
++)
++
++// genericH3Conn keeps the library's capsule and address handling while owning
++// the outgoing datagram path, so IPv4 options use the full header checksum.
++type genericH3Conn struct {
++	*connectip.Conn
++	stream *http3.RequestStream
++}
++
++func (c *genericH3Conn) WritePacket(b []byte) ([]byte, error) {
++	if !ipv4HasOptions(b) {
++		return c.Conn.WritePacket(b)
++	}
++	data, err := composeH3Datagram(b)
++	if err != nil {
++		return nil, nil
++	}
++	if err := c.stream.SendDatagram(data); err != nil {
++		return nil, fmt.Errorf("connect-ip: failed to send datagram: %w", err)
++	}
++	return nil, nil
++}
++
++func ipv4HasOptions(b []byte) bool {
++	return len(b) >= ipv4HeaderLen && ipVersion(b) == 4 && int(b[0]&0x0f) > ipv4HeaderLen/4
++}
++
++func composeH3Datagram(b []byte) ([]byte, error) {
++	packet, err := composeH2Packet(b)
++	if err != nil {
++		return nil, err
++	}
++	return genericH2DatagramPayload(packet), nil
++}
 diff --git a/transport/masque/masque.go b/transport/masque/masque.go
-index a95f4dd..0865a04 100644
+index a95f4dd0..87f2d563 100644
 --- a/transport/masque/masque.go
 +++ b/transport/masque/masque.go
-@@ -90,6 +90,19 @@ func PrepareTlsConfig(privKey *ecdsa.PrivateKey, peerPubKey *ecdsa.PublicKey, sn
+@@ -9,19 +9,24 @@ import (
+ 	"crypto/x509"
+ 	"errors"
+ 	"fmt"
++	"io"
+ 	"math/big"
+ 	"net/netip"
+ 	"net/url"
++	"strings"
+ 	"time"
+ 
+ 	connectip "github.com/metacubex/connect-ip-go"
+ 	"github.com/metacubex/http"
+ 	"github.com/metacubex/quic-go"
+ 	"github.com/metacubex/quic-go/http3"
++	"github.com/metacubex/quic-go/quicvarint"
+ 	"github.com/metacubex/tls"
+ 	"github.com/yosida95/uritemplate/v3"
+ )
+ 
++const capsuleProtocolHeaderValue = "?1"
++
+ const (
+ 	ConnectSNI = "consumer-masque.cloudflareclient.com"
+ 	ConnectURI = "https://cloudflareaccess.com"
+@@ -90,6 +95,19 @@ func PrepareTlsConfig(privKey *ecdsa.PrivateKey, peerPubKey *ecdsa.PublicKey, sn
  	return tlsConfig, nil
  }
  
@@ -1105,7 +1746,76 @@ index a95f4dd..0865a04 100644
  func GenerateCert(privKey *ecdsa.PrivateKey) ([][]byte, error) {
  	cert, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
  		SerialNumber: big.NewInt(0),
-@@ -106,7 +119,7 @@ func GenerateCert(privKey *ecdsa.PrivateKey) ([][]byte, error) {
+@@ -103,10 +121,76 @@ func GenerateCert(privKey *ecdsa.PrivateKey) ([][]byte, error) {
+ 	return [][]byte{cert}, nil
+ }
+ 
++// validateGenericConnectURI enforces the RFC 9484 URI requirements that
++// distinguish a standard CONNECT-IP endpoint from the WARP compatibility URI.
++func validateGenericConnectURI(raw string) error {
++	u, err := url.Parse(raw)
++	if err != nil {
++		return fmt.Errorf("connect-ip: failed to parse URI: %w", err)
++	}
++	if u.Scheme != "https" {
++		return fmt.Errorf("connect-ip: URI scheme must be https, got %q", u.Scheme)
++	}
++	if u.Hostname() == "" {
++		return errors.New("connect-ip: URI has no host")
++	}
++	if u.User != nil {
++		return errors.New("connect-ip: URI must not contain user information")
++	}
++	if u.Fragment != "" {
++		return errors.New("connect-ip: URI must not contain a fragment")
++	}
++	if u.Path == "" || !strings.HasPrefix(u.Path, "/") {
++		return errors.New("connect-ip: URI path must start with a slash")
++	}
++	for i := 0; i < len(raw); i++ {
++		if raw[i] < 0x21 || raw[i] > 0x7e {
++			return fmt.Errorf("connect-ip: URI contains a non-printable or non-ASCII byte at %d", i)
++		}
++	}
++	return nil
++}
++
++// hasCapsuleProtocol reports whether the response explicitly negotiated the
++// Capsule Protocol. RFC 9297 requires this before capsules are trusted.
++func hasCapsuleProtocol(header http.Header) bool {
++	return strings.TrimSpace(header.Get(http3.CapsuleProtocolHeader)) == capsuleProtocolHeaderValue
++}
++
++// addressRequestFrame requests one IPv4 and one IPv6 address. The all-zero
++// address means "no preference"; the prefix length is only a preference.
++func addressRequestFrame() []byte {
++	var payload []byte
++	for requestID, prefix := range []netip.Prefix{
++		netip.PrefixFrom(netip.IPv4Unspecified(), 32),
++		netip.PrefixFrom(netip.IPv6Unspecified(), 128),
++	} {
++		payload = quicvarint.Append(payload, uint64(requestID+1))
++		if prefix.Addr().Is4() {
++			payload = append(payload, 4)
++		} else {
++			payload = append(payload, 6)
++		}
++		payload = append(payload, prefix.Addr().AsSlice()...)
++		payload = append(payload, byte(prefix.Bits()))
++	}
++
++	frame := quicvarint.Append(nil, 2)
++	frame = quicvarint.Append(frame, uint64(len(payload)))
++	return append(frame, payload...)
++}
++
++func writeAddressRequest(w io.Writer) error {
++	if _, err := w.Write(addressRequestFrame()); err != nil {
++		return fmt.Errorf("connect-ip: failed to send ADDRESS_REQUEST: %w", err)
++	}
++	return nil
++}
++
  // ConnectTunnel establishes a QUIC connection and sets up a Connect-IP tunnel with the provided endpoint.
  // Endpoint address is used to check whether the authentication/connection is successful or not.
  // Requires modified connect-ip-go for now to support Cloudflare's non RFC compliant implementation.
@@ -1114,7 +1824,7 @@ index a95f4dd..0865a04 100644
  	tr := &http3.Transport{
  		EnableDatagrams: true,
  		AdditionalSettings: map[uint64]uint64{
-@@ -124,6 +137,11 @@ func ConnectTunnel(ctx context.Context, quicConn *quic.Conn, connectUri string)
+@@ -124,9 +208,14 @@ func ConnectTunnel(ctx context.Context, quicConn *quic.Conn, connectUri string)
  	additionalHeaders := http.Header{
  		"User-Agent": []string{""},
  	}
@@ -1125,14 +1835,23 @@ index a95f4dd..0865a04 100644
 +	}
  
  	template := uritemplate.MustNew(connectUri)
- 	ipConn, rsp, err := dialEx(ctx, hconn, template, "cf-connect-ip", additionalHeaders, true)
-@@ -167,6 +185,27 @@ func ConnectTunnel(ctx context.Context, quicConn *quic.Conn, connectUri string)
+-	ipConn, rsp, err := dialEx(ctx, hconn, template, "cf-connect-ip", additionalHeaders, true)
++	ipConn, _, rsp, err := dialExStream(ctx, hconn, template, "cf-connect-ip", additionalHeaders, true, false, false)
+ 	if err != nil {
+ 		_ = tr.Close()
+ 		if err.Error() == "CRYPTO_ERROR 0x131 (remote): tls: access denied" {
+@@ -167,33 +256,57 @@ func ConnectTunnel(ctx context.Context, quicConn *quic.Conn, connectUri string)
  	return tr, ipConn, nil
  }
  
+-// dialEx dials a proxied connection to a target server.
+-func dialEx(ctx context.Context, conn *http3.ClientConn, template *uritemplate.Template, requestProtocol string, additionalHeaders http.Header, ignoreExtendedConnect bool) (*connectip.Conn, *http.Response, error) {
 +// ConnectTunnelGeneric establishes a standard RFC 9484 CONNECT-IP tunnel.
 +// The server, not the client configuration, assigns the local address.
-+func ConnectTunnelGeneric(ctx context.Context, quicConn *quic.Conn, connectUri string, headers http.Header) (*http3.Transport, *connectip.Conn, error) {
++func ConnectTunnelGeneric(ctx context.Context, quicConn *quic.Conn, connectUri string, headers http.Header) (*http3.Transport, IpConn, error) {
++	if err := validateGenericConnectURI(connectUri); err != nil {
++		return nil, nil, err
++	}
 +	tr := &http3.Transport{
 +		EnableDatagrams:    true,
 +		DisableCompression: true,
@@ -1143,14 +1862,142 @@ index a95f4dd..0865a04 100644
 +		_ = tr.Close()
 +		return nil, nil, fmt.Errorf("connect-ip: invalid URI template: %w", err)
 +	}
-+	ipConn, _, err := dialEx(ctx, hconn, template, "connect-ip", headers, false)
++	ipConn, rstr, _, err := dialExStream(ctx, hconn, template, "connect-ip", headers, false, true, true)
 +	if err != nil {
 +		_ = tr.Close()
 +		return nil, nil, err
 +	}
-+	return tr, ipConn, nil
++	return tr, &genericH3Conn{Conn: ipConn, stream: rstr}, nil
 +}
 +
- // dialEx dials a proxied connection to a target server.
- func dialEx(ctx context.Context, conn *http3.ClientConn, template *uritemplate.Template, requestProtocol string, additionalHeaders http.Header, ignoreExtendedConnect bool) (*connectip.Conn, *http.Response, error) {
++// dialExStream dials a proxied connection and also returns the request stream
++// so callers can send standard CONNECT-IP datagrams themselves.
++func dialExStream(ctx context.Context, conn *http3.ClientConn, template *uritemplate.Template, requestProtocol string, additionalHeaders http.Header, ignoreExtendedConnect bool, requestAddresses bool, requireCapsuleProtocol bool) (*connectip.Conn, *http3.RequestStream, *http.Response, error) {
  	if len(template.Varnames()) > 0 {
+-		return nil, nil, errors.New("connect-ip: IP flow forwarding not supported")
++		return nil, nil, nil, errors.New("connect-ip: IP flow forwarding not supported")
+ 	}
+ 
+ 	u, err := url.Parse(template.Raw())
+ 	if err != nil {
+-		return nil, nil, fmt.Errorf("connect-ip: failed to parse URI: %w", err)
++		return nil, nil, nil, fmt.Errorf("connect-ip: failed to parse URI: %w", err)
+ 	}
+ 
+ 	select {
+ 	case <-ctx.Done():
+-		return nil, nil, context.Cause(ctx)
++		return nil, nil, nil, context.Cause(ctx)
+ 	case <-conn.Context().Done():
+-		return nil, nil, context.Cause(conn.Context())
++		return nil, nil, nil, context.Cause(conn.Context())
+ 	case <-conn.ReceivedSettings():
+ 	}
+ 	settings := conn.Settings()
+ 	if !ignoreExtendedConnect && !settings.EnableExtendedConnect {
+-		return nil, nil, errors.New("connect-ip: server didn't enable Extended CONNECT")
++		return nil, nil, nil, errors.New("connect-ip: server didn't enable Extended CONNECT")
+ 	}
+ 	if !settings.EnableDatagrams {
+-		return nil, nil, errors.New("connect-ip: server didn't enable datagrams")
++		return nil, nil, nil, errors.New("connect-ip: server didn't enable datagrams")
+ 	}
+ 
+-	const capsuleProtocolHeaderValue = "?1"
+ 	headers := http.Header{http3.CapsuleProtocolHeader: []string{capsuleProtocolHeaderValue}}
+ 	for k, v := range additionalHeaders {
+ 		headers[k] = v
+@@ -201,7 +314,7 @@ func dialEx(ctx context.Context, conn *http3.ClientConn, template *uritemplate.T
+ 
+ 	rstr, err := conn.OpenRequestStream(ctx)
+ 	if err != nil {
+-		return nil, nil, fmt.Errorf("connect-ip: failed to open request stream: %w", err)
++		return nil, nil, nil, fmt.Errorf("connect-ip: failed to open request stream: %w", err)
+ 	}
+ 	if err := rstr.SendRequestHeader(&http.Request{
+ 		Method: http.MethodConnect,
+@@ -210,15 +323,28 @@ func dialEx(ctx context.Context, conn *http3.ClientConn, template *uritemplate.T
+ 		Header: headers,
+ 		URL:    u,
+ 	}); err != nil {
+-		return nil, nil, fmt.Errorf("connect-ip: failed to send request: %w", err)
++		_ = rstr.Close()
++		return nil, nil, nil, fmt.Errorf("connect-ip: failed to send request: %w", err)
+ 	}
+ 	// TODO: optimistically return the connection
+ 	rsp, err := rstr.ReadResponse()
+ 	if err != nil {
+-		return nil, nil, fmt.Errorf("connect-ip: failed to read response: %w", err)
++		_ = rstr.Close()
++		return nil, nil, nil, fmt.Errorf("connect-ip: failed to read response: %w", err)
+ 	}
+ 	if rsp.StatusCode < 200 || rsp.StatusCode > 299 {
+-		return nil, rsp, fmt.Errorf("connect-ip: server responded with %d", rsp.StatusCode)
++		_ = rstr.Close()
++		return nil, nil, rsp, fmt.Errorf("connect-ip: server responded with %d", rsp.StatusCode)
++	}
++	if requireCapsuleProtocol && !hasCapsuleProtocol(rsp.Header) {
++		_ = rstr.Close()
++		return nil, nil, rsp, errors.New("connect-ip: server did not negotiate the Capsule Protocol")
++	}
++	if requestAddresses {
++		if err := writeAddressRequest(rstr); err != nil {
++			_ = rstr.Close()
++			return nil, nil, rsp, err
++		}
+ 	}
+-	return connectip.NewProxiedConn(rstr), rsp, nil
++	return connectip.NewProxiedConn(rstr), rstr, rsp, nil
+ }
+diff --git a/transport/masque/masque_generic_test.go b/transport/masque/masque_generic_test.go
+new file mode 100644
+index 00000000..40b4f39a
+--- /dev/null
++++ b/transport/masque/masque_generic_test.go
+@@ -0,0 +1,46 @@
++package masque
++
++import (
++	"github.com/metacubex/http"
++	"testing"
++)
++
++func TestValidateGenericConnectURI(t *testing.T) {
++	for _, uri := range []string{
++		"https://edge.example/.well-known/masque/ip/%2A/%2A/",
++		"https://edge.example:8443/tunnel?scope=one",
++		"https://[fd00::1]/.well-known/masque/ip/%2A/%2A/",
++		"https://edge.example/",
++	} {
++		if err := validateGenericConnectURI(uri); err != nil {
++			t.Errorf("%s: %v", uri, err)
++		}
++	}
++	for _, uri := range []string{
++		"http://edge.example/tunnel",
++		"https://edge.example",
++		"https://edge.example#fragment",
++		"https://user@edge.example/tunnel",
++		"https://edge.example/tun nel",
++		"https://edge.example/tunnel\n",
++	} {
++		if err := validateGenericConnectURI(uri); err == nil {
++			t.Errorf("%q was accepted", uri)
++		}
++	}
++}
++
++func TestHasCapsuleProtocol(t *testing.T) {
++	header := http.Header{}
++	header.Set("Capsule-Protocol", "?1")
++	if !hasCapsuleProtocol(header) {
++		t.Fatal("valid Capsule-Protocol was rejected")
++	}
++	header.Set("Capsule-Protocol", "?0")
++	if hasCapsuleProtocol(header) {
++		t.Fatal("invalid Capsule-Protocol was accepted")
++	}
++	if hasCapsuleProtocol(http.Header{}) {
++		t.Fatal("missing Capsule-Protocol was accepted")
++	}
++}
