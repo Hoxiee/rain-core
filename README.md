@@ -219,7 +219,7 @@ The former `feat: support ReClash` commit is one concern per patch:
 | `0005-flow-evidence` | ingress/route/dial evidence for failed connections |
 | `0006-connection-progress` | connection admission and first-progress notification |
 | `0007-policy-hooks` | metadata policy and mode-change hooks |
-| `0008-site-lock` | the host claims a connection before mode or rules |
+| `0008-site-lock` | the host claims a connection before mode or rules and guards the actual outbound of a protected group |
 | `0009-direct-split` | an explicit DIRECT rule can use another proxy |
 | `0010-geo-digest` | skip a geo database body when the published digest matches |
 | `0011-listener-plumbing` | duplicate close removal and injectable TUN stack |
