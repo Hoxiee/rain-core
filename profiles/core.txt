@@ -46,6 +46,9 @@ xray/0055-muxcool-xray-interop.patch
 xray/0056-muxcool-expired-write-deadline.patch
 xray/0057-muxcool-soak-fault-injection.patch
 xray/0058-muxcool-dial-retry-contract.patch
+xray/0059-protocol-rule.patch
+xray/0060-bittorrent-sniffer.patch
+xray/0061-masque-generic.patch
 diagnostics/0001-probe-error-details.patch
 diagnostics/0002-proxy-transfer-test.patch
 diagnostics/0003-proxy-transfer-export.patch

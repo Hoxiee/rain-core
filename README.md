@@ -132,9 +132,9 @@ the documented errors, and the goroutine count must return to its pre-run baseli
 
 | Profile | Patches | Contents |
 |---|---:|---|
-| `core` | 50 | xray 47 + diagnostics 3 |
-| `flclash` | 52 | core + FlClash host 1 + feature.Android adaptation 1 |
-| `reclash` | 73 | flclash + ReClash 21 |
+| `core` | 53 | xray 50 + diagnostics 3 |
+| `flclash` | 55 | core + FlClash host 1 + feature.Android adaptation 1 |
+| `reclash` | 76 | flclash + ReClash 21 |
 
 `core` is independently usable by any mihomo host. `flclash` keeps the FlClash contract. `reclash`
 is what the ReClash application consumes.
@@ -248,6 +248,10 @@ The former `feat: support ReClash` commit is one concern per patch:
   uploads with an 8-seq window, and the HTTP/2 flow governor (`h2-flow` / `h2-flow-control`).
 - **mux.cool** — VLESS Mux.Cool and XUDP client with carrier limits; a draining carrier
   closes without re-entering its own close.
+- **protocol rules** — Xray's routing `protocol` matcher: `tls`, `http` and `quic` from the
+  domain sniffers, `bittorrent` from TCP handshake, uTP and UDP tracker detection. The sniffer
+  records the protocol before routing; the ReClash converter enables the sniffers a profile's
+  rules need.
 - **udp-443** — per-proxy and provider-override QUIC rejection.
 - **providers** — `fallback-urls` for HTTP proxy and rule providers.
 - **health checks** — `ping-config` with a destination check, sampling, and screen-aware scheduling.

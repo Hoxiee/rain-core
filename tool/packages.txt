@@ -3,10 +3,12 @@
 ./component/sniffer/
 ./component/updater/
 ./common/convert/
+./common/net/
 ./dns/
 ./tunnel/
 ./tunnel/statistic/
 ./transport/finalmask/...
+./transport/masque/
 ./transport/xdrive/
 ./transport/muxcool/
 ./transport/xhttp/
@@ -19,3 +21,4 @@
 ./hub/route/
 ./listener/
 ./listener/sing_tun/
+./rules/...
