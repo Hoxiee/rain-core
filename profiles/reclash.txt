@@ -22,3 +22,4 @@ reclash/0018-ping-config.patch
 reclash/0019-xhttp-session-bounds.patch
 reclash/0020-trusttunnel-quic.patch
 reclash/0021-ping-loop-safety.patch
+reclash/0022-freedom-metadata.patch

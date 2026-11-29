@@ -1,6 +1,7 @@
 ./component/tls/
 ./component/ca/
 ./component/sniffer/
+./component/sockopt/
 ./component/updater/
 ./common/convert/
 ./common/net/
@@ -8,6 +9,7 @@
 ./tunnel/
 ./tunnel/statistic/
 ./transport/finalmask/...
+./transport/fragment/
 ./transport/masque/
 ./transport/xdrive/
 ./transport/muxcool/

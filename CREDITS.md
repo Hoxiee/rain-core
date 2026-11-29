@@ -24,7 +24,8 @@ kept wherever the source had them.
   references.
 - [legiz-ru/Prizrak-Core](https://github.com/legiz-ru/Prizrak-Core) — GPL-3.0. Origin of the
   finalmask implementation, the compact xdns spelling, Firefox 156/160 fingerprints, the mux.cool
-  client, XDRIVE and the modern-first REALITY hello policy.
+  client, XDRIVE, the modern-first REALITY hello policy, and the freedom outbound with its
+  per-outbound sockopt and TLS-fragment transport.
 - [Rerowros/veles](https://github.com/Rerowros/veles) — GPL-3.0. Source of the graceful proxy
   options, Chrome 155, XHTTP packet-up work and several REALITY fixes as adapted by ClashFest.
 - [getmikan/Citrus](https://github.com/getmikan/Citrus) — GPL-3.0. Origin of the chain/REALITY
@@ -32,10 +33,12 @@ kept wherever the source had them.
 - [Nemu-x/SlothClash](https://github.com/Nemu-x/SlothClash) — GPL-3.0. Origin of the desync patch
   family (not included) and of the transfer diagnostics (ClashFest 0024–0025) included here.
 - [XTLS/Xray-core](https://github.com/XTLS/Xray-core) — MPL-2.0. The XDRIVE transport files carry
-  their original MPL-2.0 headers; keep them when redistributing. Its `protocol` routing matcher
-  and `common/protocol/bittorrent` detector define the behavior of `xray/0059`–`0060`.
+  their original MPL-2.0 headers; keep them when redistributing. Its `protocol` routing matcher,
+  `common/protocol/bittorrent` detector and `proxy/freedom` fragment/stream settings define the
+  behavior of `xray/0059`–`0060` and `xray/0070`.
 - [SagerNet/sing-box](https://github.com/SagerNet/sing-box) — GPL-3.0. The BitTorrent uTP and UDP
-  tracker detection in `xray/0060` is ported from `common/sniff/bittorrent.go` (commit `df1b8e62`).
+  tracker detection in `xray/0060` is ported from `common/sniff/bittorrent.go` (commit `df1b8e62`);
+  the server-name splitting and ACK wait of `xray/0070` follow `common/tlsfragment`.
 
 ## Core diagnostics
 

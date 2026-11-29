@@ -1,0 +1,1862 @@
+rain-core: xray/0070-freedom-outbound
+Source: Prizrak-Core 355d7467 adapter/outbound/freedom.go,
+component/sockopt and transport/fragment (GPL-3.0); Xray-core
+proxy/freedom and sing-box common/tlsfragment semantics.
+Add a client-side freedom outbound: DIRECT plus Xray fragment
+(packets/length/interval/max-split), optional split-at-SNI and wait-for-ACK
+modes from sing-box, and per-outbound TCP sockopt. UDP stays DIRECT.
+
+diff --git a/adapter/outbound/freedom.go b/adapter/outbound/freedom.go
+new file mode 100644
+index 0000000..6b55065
+--- /dev/null
++++ b/adapter/outbound/freedom.go
+@@ -0,0 +1,160 @@
++package outbound
++
++import (
++	"context"
++	"fmt"
++	"net"
++
++	"github.com/metacubex/mihomo/component/dialer"
++	legacyfragment "github.com/metacubex/mihomo/component/fragment"
++	"github.com/metacubex/mihomo/component/loopback"
++	"github.com/metacubex/mihomo/component/resolver"
++	"github.com/metacubex/mihomo/component/sockopt"
++	C "github.com/metacubex/mihomo/constant"
++	"github.com/metacubex/mihomo/transport/fragment"
++)
++
++// Freedom is DIRECT with the fragment and sockopt settings of Xray-core's
++// freedom outbound. UDP goes out as with DIRECT.
++//
++// Ported from Prizrak-Core 355d7467 adapter/outbound/freedom.go (GPL-3.0).
++type Freedom struct {
++	*Direct
++	fragment *fragment.Config
++	legacy   *legacyfragment.Config
++	sockopt  *sockopt.Options
++}
++
++type FreedomOption struct {
++	BasicOption
++	Name     string                 `proxy:"name"`
++	Fragment *FreedomFragmentOption `proxy:"fragment,omitempty"`
++	Sockopt  *FreedomSockoptOption  `proxy:"sockopt,omitempty"`
++}
++
++type FreedomFragmentOption struct {
++	Packets       string `proxy:"packets,omitempty"`
++	Length        string `proxy:"length,omitempty"`
++	Interval      string `proxy:"interval,omitempty"`
++	MaxSplit      string `proxy:"max-split,omitempty"`
++	Split         string `proxy:"split,omitempty"`
++	Wait          string `proxy:"wait,omitempty"`
++	FallbackDelay int    `proxy:"fallback-delay,omitempty"`
++}
++
++type FreedomSockoptOption struct {
++	TCPCongestion        string                 `proxy:"tcp-congestion,omitempty"`
++	TCPUserTimeout       int                    `proxy:"tcp-user-timeout,omitempty"`
++	TCPKeepAliveIdle     int                    `proxy:"tcp-keep-alive-idle,omitempty"`
++	TCPKeepAliveInterval int                    `proxy:"tcp-keep-alive-interval,omitempty"`
++	CustomSockopt        []FreedomCustomSockopt `proxy:"custom-sockopt,omitempty"`
++}
++
++type FreedomCustomSockopt struct {
++	System  string `proxy:"system,omitempty"`
++	Network string `proxy:"network,omitempty"`
++	Level   string `proxy:"level,omitempty"`
++	Opt     string `proxy:"opt"`
++	Type    string `proxy:"type,omitempty"`
++	Value   string `proxy:"value"`
++}
++
++// DialContext implements C.ProxyAdapter.
++func (f *Freedom) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
++	if err := f.loopBack.CheckConn(metadata); err != nil {
++		return nil, err
++	}
++	opts := f.DialOptions()
++	opts = append(opts, dialer.WithResolver(resolver.DirectHostResolver))
++	if f.sockopt != nil {
++		opts = append(opts, dialer.WithNetDialer(&net.Dialer{ControlContext: f.sockopt.Control}))
++	}
++	c, err := dialer.DialContext(ctx, "tcp", metadata.RemoteAddress(), opts...)
++	if err != nil {
++		return nil, err
++	}
++	if f.sockopt != nil {
++		f.sockopt.AfterDial(c)
++	}
++	if f.fragment != nil {
++		c = fragment.NewConn(c, f.fragment)
++	} else if f.legacy != nil {
++		c = legacyfragment.NewConn(c, f.legacy)
++	}
++	return f.loopBack.NewConn(NewConn(c, f)), nil
++}
++
++// ListenPacketContext implements C.ProxyAdapter.
++func (f *Freedom) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
++	if err := f.loopBack.CheckPacketConn(metadata); err != nil {
++		return nil, err
++	}
++	if err := f.ResolveUDP(ctx, metadata); err != nil {
++		return nil, err
++	}
++	pc, err := dialer.NewDialer(f.DialOptions()...).ListenPacket(ctx, "udp", "", metadata.AddrPort())
++	if err != nil {
++		return nil, err
++	}
++	return f.loopBack.NewPacketConn(NewPacketConn(pc, f)), nil
++}
++
++func NewFreedom(option FreedomOption) (*Freedom, error) {
++	f := &Freedom{
++		Direct: &Direct{
++			Base: NewBase(BaseOption{
++				Name:         option.Name,
++				Type:         C.Freedom,
++				ProviderName: option.ProviderName,
++				UDP:          true,
++				TFO:          option.TFO,
++				MPTCP:        option.MPTCP,
++				Interface:    option.Interface,
++				RoutingMark:  option.RoutingMark,
++				Prefer:       option.IPVersion,
++			}),
++			loopBack: loopback.NewDetector(),
++		},
++	}
++	if o := option.Fragment; o != nil {
++		cfg, err := fragment.NewConfig(fragment.Option{
++			Packets:       o.Packets,
++			Length:        o.Length,
++			Interval:      o.Interval,
++			MaxSplit:      o.MaxSplit,
++			Split:         o.Split,
++			Wait:          o.Wait,
++			FallbackDelay: o.FallbackDelay,
++		})
++		if err != nil {
++			return nil, fmt.Errorf("%s: %w", option.Name, err)
++		}
++		f.fragment = cfg
++	}
++	legacy, err := option.FragmentOpts.Parse()
++	if err != nil {
++		return nil, fmt.Errorf("%s: %w", option.Name, err)
++	}
++	if f.fragment != nil && legacy != nil {
++		return nil, fmt.Errorf("%s: fragment and fragment-opts are mutually exclusive", option.Name)
++	}
++	f.legacy = legacy
++	if o := option.Sockopt; o != nil {
++		so := &sockopt.Options{
++			Name:              option.Name,
++			TCPCongestion:     o.TCPCongestion,
++			TCPUserTimeout:    o.TCPUserTimeout,
++			KeepAliveIdle:     o.TCPKeepAliveIdle,
++			KeepAliveInterval: o.TCPKeepAliveInterval,
++		}
++		for _, c := range o.CustomSockopt {
++			custom, err := sockopt.ParseCustom(c.System, c.Network, c.Level, c.Opt, c.Type, c.Value)
++			if err != nil {
++				return nil, fmt.Errorf("%s: %w", option.Name, err)
++			}
++			so.Custom = append(so.Custom, custom)
++		}
++		f.sockopt = so
++	}
++	return f, nil
++}
+diff --git a/adapter/outbound/freedom_test.go b/adapter/outbound/freedom_test.go
+new file mode 100644
+index 0000000..89676a0
+--- /dev/null
++++ b/adapter/outbound/freedom_test.go
+@@ -0,0 +1,162 @@
++package outbound
++
++import (
++	"context"
++	"crypto/tls"
++	"io"
++	"net"
++	"net/netip"
++	"testing"
++	"time"
++
++	N "github.com/metacubex/mihomo/common/net"
++	legacyfragment "github.com/metacubex/mihomo/component/fragment"
++	C "github.com/metacubex/mihomo/constant"
++)
++
++// TestFreedomFragmentsClientHello dials a local TLS server through freedom
++// with Xray's tlshello settings: the server sees the ClientHello split into
++// one-byte records and the handshake still completes.
++// recordServer accepts one connection and reports in how many TLS records
++// the first handshake message arrived.
++func recordServer(t *testing.T) (*net.TCPAddr, <-chan int) {
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { ln.Close() })
++	firstRecords := make(chan int, 1)
++	go func() {
++		c, err := ln.Accept()
++		if err != nil {
++			return
++		}
++		defer c.Close()
++		var payload []byte
++		records := 0
++		hdr := make([]byte, 5)
++		for {
++			if _, err := io.ReadFull(c, hdr); err != nil {
++				firstRecords <- -1
++				return
++			}
++			body := make([]byte, int(hdr[3])<<8|int(hdr[4]))
++			if _, err := io.ReadFull(c, body); err != nil {
++				firstRecords <- -1
++				return
++			}
++			records++
++			payload = append(payload, body...)
++			if len(payload) >= 4 && len(payload) >= 4+(int(payload[1])<<16|int(payload[2])<<8|int(payload[3])) {
++				break
++			}
++		}
++		firstRecords <- records
++	}()
++	return ln.Addr().(*net.TCPAddr), firstRecords
++}
++
++func newTestFreedom(t *testing.T) *Freedom {
++	proxy, err := NewFreedom(FreedomOption{
++		Name:     "FRAGMENT",
++		Fragment: &FreedomFragmentOption{Packets: "tlshello", Length: "1-1", Interval: "0"},
++		Sockopt: &FreedomSockoptOption{
++			TCPKeepAliveIdle:     300,
++			TCPKeepAliveInterval: 60,
++			TCPUserTimeout:       10000,
++			CustomSockopt:        []FreedomCustomSockopt{{Opt: "1", Type: "int", Value: "1"}},
++		},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if proxy.Type() != C.Freedom {
++		t.Fatalf("type %v", proxy.Type())
++	}
++	return proxy
++}
++
++func dialFreedom(ctx context.Context, t *testing.T, proxy *Freedom, addr *net.TCPAddr) C.Conn {
++	conn, err := proxy.DialContext(ctx, &C.Metadata{
++		NetWork: C.TCP,
++		DstIP:   netip.MustParseAddr("127.0.0.1"),
++		DstPort: uint16(addr.Port),
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { conn.Close() })
++	return conn
++}
++
++func expectOneByteRecords(ctx context.Context, t *testing.T, firstRecords <-chan int) {
++	select {
++	case n := <-firstRecords:
++		if n < 100 {
++			t.Fatalf("ClientHello came in %d records, want one per byte", n)
++		}
++	case <-ctx.Done():
++		t.Fatal("timeout")
++	}
++}
++
++// TestFreedomFragmentsClientHello dials a local server through freedom with
++// Xray's tlshello settings: the server sees the ClientHello split into
++// one-byte records.
++func TestFreedomFragmentsClientHello(t *testing.T) {
++	addr, firstRecords := recordServer(t)
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	conn := dialFreedom(ctx, t, newTestFreedom(t), addr)
++	tc := tls.Client(conn, &tls.Config{ServerName: "www.example.com", InsecureSkipVerify: true})
++	go func() { _ = tc.HandshakeContext(ctx) }()
++	expectOneByteRecords(ctx, t, firstRecords)
++}
++
++// The same through the relay the tunnel uses, which unwraps connections to
++// copy between the sockets directly: the fragment wrapper must not be skipped.
++func TestFreedomFragmentsThroughRelay(t *testing.T) {
++	addr, firstRecords := recordServer(t)
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	outbound := dialFreedom(ctx, t, newTestFreedom(t), addr)
++
++	inLn, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer inLn.Close()
++	go func() {
++		inbound, err := inLn.Accept()
++		if err != nil {
++			return
++		}
++		N.Relay(inbound, outbound)
++	}()
++	app, err := net.Dial("tcp", inLn.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer app.Close()
++	tc := tls.Client(app, &tls.Config{ServerName: "www.example.com", InsecureSkipVerify: true})
++	go func() { _ = tc.HandshakeContext(ctx) }()
++	expectOneByteRecords(ctx, t, firstRecords)
++}
++
++func TestFreedomOptionErrors(t *testing.T) {
++	if _, err := NewFreedom(FreedomOption{Name: "x", Fragment: &FreedomFragmentOption{Packets: "tlshello"}}); err == nil {
++		t.Fatal("fragment without length accepted")
++	}
++	if _, err := NewFreedom(FreedomOption{Name: "x", Sockopt: &FreedomSockoptOption{
++		CustomSockopt: []FreedomCustomSockopt{{Opt: "a", Value: "1"}},
++	}}); err == nil {
++		t.Fatal("bad custom-sockopt accepted")
++	}
++	if _, err := NewFreedom(FreedomOption{
++		Name:        "x",
++		Fragment:    &FreedomFragmentOption{Packets: "tlshello", Split: "sni"},
++		BasicOption: BasicOption{FragmentOpts: legacyfragment.Options{Packets: "tlshello", Length: "1-1"}},
++	}); err == nil {
++		t.Fatal("fragment and fragment-opts accepted together")
++	}
++}
+diff --git a/adapter/outboundgroup/groupbase.go b/adapter/outboundgroup/groupbase.go
+index 571d392..084f6d5 100644
+--- a/adapter/outboundgroup/groupbase.go
++++ b/adapter/outboundgroup/groupbase.go
+@@ -290,3 +290,3 @@ func (gb *GroupBase) URLTest(ctx context.Context, url string, expectedStatus uti
+ func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func()) {
+-	if adapterType == C.Direct || adapterType == C.Compatible || adapterType == C.Reject || adapterType == C.Pass || adapterType == C.RejectDrop {
++	if adapterType == C.Direct || adapterType == C.Freedom || adapterType == C.Compatible || adapterType == C.Reject || adapterType == C.Pass || adapterType == C.RejectDrop {
+ 		return
+diff --git a/adapter/parser.go b/adapter/parser.go
+index 5f13b80..599c405 100644
+--- a/adapter/parser.go
++++ b/adapter/parser.go
+@@ -166,2 +166,9 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
+ 		proxy = outbound.NewDirectWithOption(*directOption)
++	case "freedom":
++		freedomOption := &outbound.FreedomOption{BasicOption: basicOption}
++		err = decoder.Decode(mapping, freedomOption)
++		if err != nil {
++			break
++		}
++		proxy, err = outbound.NewFreedom(*freedomOption)
+ 	case "dns":
+diff --git a/adapter/parser_freedom_test.go b/adapter/parser_freedom_test.go
+new file mode 100644
+index 0000000..50f1110
+--- /dev/null
++++ b/adapter/parser_freedom_test.go
+@@ -0,0 +1,42 @@
++package adapter
++
++import (
++	"testing"
++
++	C "github.com/metacubex/mihomo/constant"
++)
++
++// The freedom outbound of the Xray-core example, written as a mihomo proxy.
++func TestParseFreedom(t *testing.T) {
++	proxy, err := ParseProxy(map[string]any{
++		"name": "FRAGMENT",
++		"type": "freedom",
++		"fragment": map[string]any{
++			"interval": 0,
++			"length":   "1-1",
++			"packets":  "tlshello",
++		},
++		"sockopt": map[string]any{
++			"custom-sockopt": []any{
++				map[string]any{"opt": "1", "type": "int", "value": 1},
++			},
++			"tcp-congestion":          "bbr",
++			"tcp-keep-alive-idle":     300,
++			"tcp-keep-alive-interval": 60,
++			"tcp-user-timeout":        10000,
++		},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if proxy.Name() != "FRAGMENT" || proxy.Type() != C.Freedom || proxy.Type().String() != "Freedom" || !proxy.SupportUDP() {
++		t.Fatalf("parsed %s %s udp=%v", proxy.Name(), proxy.Type(), proxy.SupportUDP())
++	}
++
++	if _, err := ParseProxy(map[string]any{
++		"name": "bad", "type": "freedom",
++		"fragment": map[string]any{"packets": "tlshello", "split": "nope"},
++	}); err == nil {
++		t.Fatal("unknown split mode accepted")
++	}
++}
+diff --git a/component/sockopt/keepalive_go120.go b/component/sockopt/keepalive_go120.go
+new file mode 100644
+index 0000000..7d0c76c
+--- /dev/null
++++ b/component/sockopt/keepalive_go120.go
+@@ -0,0 +1,23 @@
++//go:build !go1.23
++
++package sockopt
++
++import (
++	"net"
++	"time"
++)
++
++// Before Go 1.23 one period sets both the idle time and the probe interval.
++func setKeepAlive(tcp *net.TCPConn, idle, interval int) error {
++	if idle < 0 || interval < 0 {
++		return tcp.SetKeepAlive(false)
++	}
++	if err := tcp.SetKeepAlive(true); err != nil {
++		return err
++	}
++	period := idle
++	if period == 0 {
++		period = interval
++	}
++	return tcp.SetKeepAlivePeriod(time.Duration(period) * time.Second)
++}
+diff --git a/component/sockopt/keepalive_go123.go b/component/sockopt/keepalive_go123.go
+new file mode 100644
+index 0000000..96be3c8
+--- /dev/null
++++ b/component/sockopt/keepalive_go123.go
+@@ -0,0 +1,21 @@
++//go:build go1.23
++
++package sockopt
++
++import (
++	"net"
++	"time"
++)
++
++func setKeepAlive(tcp *net.TCPConn, idle, interval int) error {
++	if idle < 0 || interval < 0 {
++		return tcp.SetKeepAlive(false)
++	}
++	// zero picks Go's default, a negative Count leaves the system's
++	return tcp.SetKeepAliveConfig(net.KeepAliveConfig{
++		Enable:   true,
++		Idle:     time.Duration(idle) * time.Second,
++		Interval: time.Duration(interval) * time.Second,
++		Count:    -1,
++	})
++}
+diff --git a/component/sockopt/sockopt.go b/component/sockopt/sockopt.go
+new file mode 100644
+index 0000000..505981d
+--- /dev/null
++++ b/component/sockopt/sockopt.go
+@@ -0,0 +1,177 @@
++// Package sockopt applies per-outbound TCP socket options, modelled on the
++// sockopt block of Xray-core's streamSettings (tcpcongestion, tcpUserTimeout,
++// tcpKeepAliveIdle, tcpKeepAliveInterval and customSockopt).
++//
++// An option the platform or the kernel does not support is skipped with a
++// warning instead of failing the connection: a missing congestion control
++// module (bbr on many Android kernels) should not take the outbound down.
++//
++// Ported from Prizrak-Core 355d7467 component/sockopt (GPL-3.0).
++package sockopt
++
++import (
++	"context"
++	"fmt"
++	"net"
++	"runtime"
++	"strconv"
++	"strings"
++	"sync"
++	"syscall"
++
++	"github.com/metacubex/mihomo/log"
++)
++
++const levelTCP = 6 // IPPROTO_TCP, the default level of a custom option as in Xray
++
++type Custom struct {
++	System  string // runtime.GOOS the option applies to; empty means every system, "linux" also matches android
++	Network string // network prefix the option applies to ("tcp", "tcp4", ...); empty means every network
++	Level   int
++	Opt     int
++	Int     bool // the value is an int, otherwise a string
++	IntVal  int
++	StrVal  string
++	display string
++}
++
++type Options struct {
++	Name string // outbound name for log messages
++
++	TCPCongestion     string
++	TCPUserTimeout    int // milliseconds, 0 leaves the system default
++	KeepAliveIdle     int // seconds, 0 leaves the default, negative disables keep-alive
++	KeepAliveInterval int // seconds, 0 leaves the default, negative disables keep-alive
++	Custom            []Custom
++
++	warned sync.Map
++}
++
++// ParseCustom parses an Xray-style custom option. level and opt accept
++// decimal or 0x-prefixed numbers; typ is "int" or "str".
++func ParseCustom(system, network, level, opt, typ, value string) (Custom, error) {
++	c := Custom{System: strings.ToLower(system), Network: strings.ToLower(network), Level: levelTCP}
++	if opt == "" {
++		return c, fmt.Errorf("custom-sockopt: opt is empty")
++	}
++	o, err := strconv.ParseInt(opt, 0, 32)
++	if err != nil {
++		return c, fmt.Errorf("custom-sockopt: invalid opt %q: %w", opt, err)
++	}
++	c.Opt = int(o)
++	if level != "" {
++		l, err := strconv.ParseInt(level, 0, 32)
++		if err != nil {
++			return c, fmt.Errorf("custom-sockopt: invalid level %q: %w", level, err)
++		}
++		c.Level = int(l)
++	}
++	switch strings.ToLower(typ) {
++	case "int", "":
++		v, err := strconv.ParseInt(value, 0, 32)
++		if err != nil {
++			return c, fmt.Errorf("custom-sockopt: invalid int value %q: %w", value, err)
++		}
++		c.Int, c.IntVal = true, int(v)
++	case "str", "string":
++		c.StrVal = value
++	default:
++		return c, fmt.Errorf("custom-sockopt: unknown type %q, want int or str", typ)
++	}
++	c.display = fmt.Sprintf("level %d opt %d", c.Level, c.Opt)
++	return c, nil
++}
++
++func (c *Custom) matches(network string) bool {
++	if c.System != "" && c.System != runtime.GOOS && !(c.System == "linux" && runtime.GOOS == "android") {
++		return false
++	}
++	return strings.HasPrefix(network, c.Network)
++}
++
++// Control sets the options that have to be in place before connect. It is
++// meant for net.Dialer.ControlContext and never fails the dial.
++func (o *Options) Control(_ context.Context, network, _ string, c syscall.RawConn) error {
++	if !strings.HasPrefix(network, "tcp") {
++		return nil
++	}
++	_ = c.Control(func(fd uintptr) {
++		o.apply(fd, network, true)
++	})
++	return nil
++}
++
++// AfterDial applies keep-alive, which Go sets on the connection after connect
++// and would override from Control, and repeats the custom options, so one Go
++// also sets after connect (TCP_NODELAY) keeps the configured value.
++func (o *Options) AfterDial(conn net.Conn) {
++	tcp := unwrapTCP(conn)
++	if tcp == nil {
++		return
++	}
++	if o.KeepAliveIdle != 0 || o.KeepAliveInterval != 0 {
++		if err := setKeepAlive(tcp, o.KeepAliveIdle, o.KeepAliveInterval); err != nil {
++			o.warn("keep-alive", err)
++		}
++	}
++	if len(o.Custom) > 0 {
++		if raw, err := tcp.SyscallConn(); err == nil {
++			_ = raw.Control(func(fd uintptr) {
++				o.apply(fd, tcp.LocalAddr().Network(), false)
++			})
++		}
++	}
++}
++
++func (o *Options) apply(fd uintptr, network string, beforeConnect bool) {
++	if beforeConnect {
++		if o.TCPCongestion != "" {
++			if err := setCongestion(fd, o.TCPCongestion); err != nil {
++				o.warn("tcp-congestion "+o.TCPCongestion, err)
++			}
++		}
++		if o.TCPUserTimeout > 0 {
++			if err := setUserTimeout(fd, o.TCPUserTimeout); err != nil {
++				o.warn("tcp-user-timeout", err)
++			}
++		}
++	}
++	for i := range o.Custom {
++		c := &o.Custom[i]
++		if !c.matches(network) {
++			continue
++		}
++		var err error
++		if c.Int {
++			err = setInt(fd, c.Level, c.Opt, c.IntVal)
++		} else {
++			err = setString(fd, c.Level, c.Opt, c.StrVal)
++		}
++		if err != nil {
++			o.warn("custom-sockopt "+c.display, err)
++		}
++	}
++}
++
++// warn logs a failed option once per outbound and option, later failures go to debug.
++func (o *Options) warn(what string, err error) {
++	if _, seen := o.warned.LoadOrStore(what, struct{}{}); seen {
++		log.Debugln("[Sockopt] [%s] %s skipped: %v", o.Name, what, err)
++		return
++	}
++	log.Warnln("[Sockopt] [%s] %s is not applied, skipping it: %v", o.Name, what, err)
++}
++
++func unwrapTCP(conn net.Conn) *net.TCPConn {
++	for i := 0; i < 8 && conn != nil; i++ {
++		if tcp, ok := conn.(*net.TCPConn); ok {
++			return tcp
++		}
++		u, ok := conn.(interface{ Upstream() any })
++		if !ok {
++			return nil
++		}
++		conn, _ = u.Upstream().(net.Conn)
++	}
++	return nil
++}
+diff --git a/component/sockopt/sockopt_linux.go b/component/sockopt/sockopt_linux.go
+new file mode 100644
+index 0000000..3b1db5b
+--- /dev/null
++++ b/component/sockopt/sockopt_linux.go
+@@ -0,0 +1,19 @@
++package sockopt
++
++import "golang.org/x/sys/unix"
++
++func setCongestion(fd uintptr, name string) error {
++	return unix.SetsockoptString(int(fd), unix.IPPROTO_TCP, unix.TCP_CONGESTION, name)
++}
++
++func setUserTimeout(fd uintptr, ms int) error {
++	return unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_USER_TIMEOUT, ms)
++}
++
++func setInt(fd uintptr, level, opt, value int) error {
++	return unix.SetsockoptInt(int(fd), level, opt, value)
++}
++
++func setString(fd uintptr, level, opt int, value string) error {
++	return unix.SetsockoptString(int(fd), level, opt, value)
++}
+diff --git a/component/sockopt/sockopt_linux_test.go b/component/sockopt/sockopt_linux_test.go
+new file mode 100644
+index 0000000..345f674
+--- /dev/null
++++ b/component/sockopt/sockopt_linux_test.go
+@@ -0,0 +1,120 @@
++package sockopt
++
++import (
++	"net"
++	"os"
++	"strings"
++	"testing"
++
++	"golang.org/x/sys/unix"
++)
++
++func dialWith(t *testing.T, o *Options) *net.TCPConn {
++	t.Helper()
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { ln.Close() })
++	go func() {
++		c, err := ln.Accept()
++		if err == nil {
++			t.Cleanup(func() { c.Close() })
++		}
++	}()
++	c, err := (&net.Dialer{ControlContext: o.Control}).Dial("tcp", ln.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { c.Close() })
++	o.AfterDial(c)
++	return c.(*net.TCPConn)
++}
++
++func getInt(t *testing.T, c *net.TCPConn, level, opt int) int {
++	t.Helper()
++	raw, _ := c.SyscallConn()
++	var v int
++	var err error
++	_ = raw.Control(func(fd uintptr) { v, err = unix.GetsockoptInt(int(fd), level, opt) })
++	if err != nil {
++		t.Fatal(err)
++	}
++	return v
++}
++
++func getString(t *testing.T, c *net.TCPConn, level, opt int) string {
++	t.Helper()
++	raw, _ := c.SyscallConn()
++	var v string
++	var err error
++	_ = raw.Control(func(fd uintptr) { v, err = unix.GetsockoptString(int(fd), level, opt) })
++	if err != nil {
++		t.Fatal(err)
++	}
++	return strings.TrimRight(v, "\x00")
++}
++
++func TestOptionsApplied(t *testing.T) {
++	congestion := "reno"
++	if b, err := os.ReadFile("/proc/sys/net/ipv4/tcp_available_congestion_control"); err == nil && strings.Contains(string(b), "bbr") {
++		congestion = "bbr"
++	}
++	nodelay, err := ParseCustom("", "", "", "1", "int", "0") // TCP_NODELAY, which Go turns on after connect
++	if err != nil {
++		t.Fatal(err)
++	}
++	c := dialWith(t, &Options{
++		Name:              "test",
++		TCPCongestion:     congestion,
++		TCPUserTimeout:    10000,
++		KeepAliveIdle:     300,
++		KeepAliveInterval: 60,
++		Custom:            []Custom{nodelay},
++	})
++	if got := getString(t, c, unix.IPPROTO_TCP, unix.TCP_CONGESTION); got != congestion {
++		t.Fatalf("congestion %q, want %q", got, congestion)
++	}
++	if got := getInt(t, c, unix.IPPROTO_TCP, unix.TCP_USER_TIMEOUT); got != 10000 {
++		t.Fatalf("user timeout %d", got)
++	}
++	if getInt(t, c, unix.SOL_SOCKET, unix.SO_KEEPALIVE) != 1 || getInt(t, c, unix.IPPROTO_TCP, unix.TCP_KEEPIDLE) != 300 {
++		t.Fatal("keep-alive idle not applied")
++	}
++	if got := getInt(t, c, unix.IPPROTO_TCP, unix.TCP_NODELAY); got != 0 {
++		t.Fatalf("custom TCP_NODELAY %d, want 0", got)
++	}
++}
++
++func TestUnsupportedOptionDoesNotFail(t *testing.T) {
++	bad, _ := ParseCustom("", "", "", "9999", "int", "1")
++	other, _ := ParseCustom("windows", "", "", "1", "int", "0")
++	c := dialWith(t, &Options{Name: "test", TCPCongestion: "no-such-algorithm", Custom: []Custom{bad, other}})
++	if got := getInt(t, c, unix.IPPROTO_TCP, unix.TCP_NODELAY); got != 1 {
++		t.Fatalf("an option for windows was applied on linux (TCP_NODELAY %d)", got)
++	}
++}
++
++func TestKeepAliveDisabled(t *testing.T) {
++	c := dialWith(t, &Options{Name: "test", KeepAliveIdle: -1})
++	if getInt(t, c, unix.SOL_SOCKET, unix.SO_KEEPALIVE) != 0 {
++		t.Fatal("keep-alive still on")
++	}
++}
++
++func TestParseCustom(t *testing.T) {
++	c, err := ParseCustom("Linux", "tcp", "0x6", "13", "str", "bbr")
++	if err != nil || c.Level != 6 || c.Opt != 13 || c.Int || c.StrVal != "bbr" || c.System != "linux" {
++		t.Fatal(c, err)
++	}
++	for _, args := range [][6]string{
++		{"", "", "", "", "int", "1"},
++		{"", "", "x", "1", "int", "1"},
++		{"", "", "", "1", "int", "y"},
++		{"", "", "", "1", "bytes", "1"},
++	} {
++		if _, err := ParseCustom(args[0], args[1], args[2], args[3], args[4], args[5]); err == nil {
++			t.Fatalf("%v accepted", args)
++		}
++	}
++}
+diff --git a/component/sockopt/sockopt_other.go b/component/sockopt/sockopt_other.go
+new file mode 100644
+index 0000000..840c608
+--- /dev/null
++++ b/component/sockopt/sockopt_other.go
+@@ -0,0 +1,15 @@
++//go:build !unix && !windows
++
++package sockopt
++
++import "errors"
++
++var errUnsupported = errors.New("socket options are not supported on this system")
++
++func setCongestion(fd uintptr, name string) error { return errUnsupported }
++
++func setUserTimeout(fd uintptr, ms int) error { return errUnsupported }
++
++func setInt(fd uintptr, level, opt, value int) error { return errUnsupported }
++
++func setString(fd uintptr, level, opt int, value string) error { return errUnsupported }
+diff --git a/component/sockopt/sockopt_unix.go b/component/sockopt/sockopt_unix.go
+new file mode 100644
+index 0000000..0af8bc9
+--- /dev/null
++++ b/component/sockopt/sockopt_unix.go
+@@ -0,0 +1,23 @@
++//go:build unix && !linux
++
++package sockopt
++
++import (
++	"errors"
++
++	"golang.org/x/sys/unix"
++)
++
++var errLinuxOnly = errors.New("only supported on Linux and Android")
++
++func setCongestion(fd uintptr, name string) error { return errLinuxOnly }
++
++func setUserTimeout(fd uintptr, ms int) error { return errLinuxOnly }
++
++func setInt(fd uintptr, level, opt, value int) error {
++	return unix.SetsockoptInt(int(fd), level, opt, value)
++}
++
++func setString(fd uintptr, level, opt int, value string) error {
++	return unix.SetsockoptString(int(fd), level, opt, value)
++}
+diff --git a/component/sockopt/sockopt_windows.go b/component/sockopt/sockopt_windows.go
+new file mode 100644
+index 0000000..eafd89f
+--- /dev/null
++++ b/component/sockopt/sockopt_windows.go
+@@ -0,0 +1,22 @@
++package sockopt
++
++import (
++	"errors"
++
++	"golang.org/x/sys/windows"
++)
++
++var (
++	errLinuxOnly   = errors.New("only supported on Linux and Android")
++	errNoStringOpt = errors.New("string values are not supported on Windows")
++)
++
++func setCongestion(fd uintptr, name string) error { return errLinuxOnly }
++
++func setUserTimeout(fd uintptr, ms int) error { return errLinuxOnly }
++
++func setInt(fd uintptr, level, opt, value int) error {
++	return windows.SetsockoptInt(windows.Handle(fd), level, opt, value)
++}
++
++func setString(fd uintptr, level, opt int, value string) error { return errNoStringOpt }
+diff --git a/constant/adapters.go b/constant/adapters.go
+index 3dd2ec1..892db7c 100644
+--- a/constant/adapters.go
++++ b/constant/adapters.go
+@@ -53,2 +53,3 @@ const (
+ 	OpenVPN
++	Freedom
+ 	Tailscale
+@@ -239,2 +240,4 @@ func (at AdapterType) String() string {
+ 		return "OpenVPN"
++	case Freedom:
++		return "Freedom"
+ 	case Tailscale:
+diff --git a/transport/fragment/config.go b/transport/fragment/config.go
+new file mode 100644
+index 0000000..abce3bf
+--- /dev/null
++++ b/transport/fragment/config.go
+@@ -0,0 +1,178 @@
++// Package fragment splits the start of a TCP stream to get past DPI that
++// matches the TLS ClientHello in one piece.
++//
++// The modes and the length/interval/max-split semantics follow the freedom
++// outbound of Xray-core (proxy/freedom, FragmentWriter). Splitting at the
++// server name labels and waiting for the peer's ACK between segments follow
++// sing-box (common/tlsfragment).
++//
++// Ported from Prizrak-Core 355d7467 transport/fragment (GPL-3.0).
++package fragment
++
++import (
++	"fmt"
++	"strconv"
++	"strings"
++	"time"
++)
++
++const DefaultFallbackDelay = 500 * time.Millisecond
++
++type Config struct {
++	// PacketsFrom/PacketsTo as in Xray: 0/1 splits the first TLS ClientHello
++	// into TLS records ("tlshello"), 0/0 splits every write into TCP segments
++	// (""), N/M splits writes N to M into TCP segments ("N-M").
++	PacketsFrom, PacketsTo uint64
++	LengthMin, LengthMax   uint64
++	IntervalMin            uint64 // milliseconds
++	IntervalMax            uint64
++	MaxSplitMin            uint64
++	MaxSplitMax            uint64
++
++	// Lengths and Delays, when set, give piece i its own [min, max) range
++	// (the last entry serves every later piece) in place of LengthMin/Max and
++	// IntervalMin/Max, as the finalmask fragment of Xray-core. Delays are in
++	// milliseconds.
++	Lengths [][2]uint64
++	Delays  [][2]uint64
++
++	// SplitSNI cuts inside the labels of the server name instead of into
++	// pieces of LengthMin..LengthMax bytes; writes without a server name pass
++	// unchanged.
++	SplitSNI bool
++	// WaitAck sends every piece in its own TCP segment and waits until the
++	// peer acknowledged it, instead of pausing for the interval.
++	WaitAck       bool
++	FallbackDelay time.Duration
++}
++
++type Option struct {
++	Packets       string
++	Length        string
++	Interval      string
++	MaxSplit      string
++	Split         string // "length" (default) or "sni"
++	Wait          string // "interval" (default) or "ack"
++	FallbackDelay int    // milliseconds
++}
++
++func (c *Config) TLSHello() bool { return c.PacketsFrom == 0 && c.PacketsTo == 1 }
++
++// separate reports whether the pieces go out one by one instead of in one write.
++func (c *Config) separate() bool {
++	if c.WaitAck || c.IntervalMax > 0 {
++		return true
++	}
++	for _, d := range c.Delays {
++		if d[1] > 0 {
++			return true
++		}
++	}
++	return false
++}
++
++// lengthRange is the [min, max) length of piece i.
++func (c *Config) lengthRange(i int) (uint64, uint64) {
++	if n := len(c.Lengths); n > 0 {
++		if i >= n {
++			i = n - 1
++		}
++		return c.Lengths[i][0], c.Lengths[i][1]
++	}
++	return c.LengthMin, c.LengthMax
++}
++
++// delayRange is the [min, max) pause in milliseconds after piece i.
++func (c *Config) delayRange(i int) (uint64, uint64) {
++	if n := len(c.Delays); n > 0 {
++		if i >= n {
++			i = n - 1
++		}
++		return c.Delays[i][0], c.Delays[i][1]
++	}
++	return c.IntervalMin, c.IntervalMax
++}
++
++func NewConfig(o Option) (*Config, error) {
++	c := &Config{FallbackDelay: DefaultFallbackDelay}
++	switch strings.ToLower(strings.TrimSpace(o.Packets)) {
++	case "tlshello":
++		c.PacketsFrom, c.PacketsTo = 0, 1
++	case "":
++	default:
++		from, to, err := parseRange(o.Packets)
++		if err != nil {
++			return nil, fmt.Errorf("fragment packets: %w", err)
++		}
++		if from == 0 {
++			return nil, fmt.Errorf("fragment packets: the first packet is 1, not 0")
++		}
++		c.PacketsFrom, c.PacketsTo = from, to
++	}
++
++	switch strings.ToLower(strings.TrimSpace(o.Split)) {
++	case "", "length":
++	case "sni":
++		c.SplitSNI = true
++	default:
++		return nil, fmt.Errorf("fragment split: unknown mode %q, want length or sni", o.Split)
++	}
++	switch strings.ToLower(strings.TrimSpace(o.Wait)) {
++	case "", "interval":
++	case "ack":
++		c.WaitAck = true
++	default:
++		return nil, fmt.Errorf("fragment wait: unknown mode %q, want interval or ack", o.Wait)
++	}
++
++	if !c.SplitSNI {
++		if strings.TrimSpace(o.Length) == "" {
++			return nil, fmt.Errorf("fragment length is required with split: length")
++		}
++		var err error
++		if c.LengthMin, c.LengthMax, err = parseRange(o.Length); err != nil {
++			return nil, fmt.Errorf("fragment length: %w", err)
++		}
++		if c.LengthMin == 0 {
++			return nil, fmt.Errorf("fragment length can't be 0")
++		}
++		if o.MaxSplit != "" {
++			if c.MaxSplitMin, c.MaxSplitMax, err = parseRange(o.MaxSplit); err != nil {
++				return nil, fmt.Errorf("fragment max-split: %w", err)
++			}
++		}
++	}
++	if o.Interval != "" {
++		var err error
++		if c.IntervalMin, c.IntervalMax, err = parseRange(o.Interval); err != nil {
++			return nil, fmt.Errorf("fragment interval: %w", err)
++		}
++	}
++	if o.FallbackDelay < 0 {
++		return nil, fmt.Errorf("fragment fallback-delay can't be negative")
++	}
++	if o.FallbackDelay > 0 {
++		c.FallbackDelay = time.Duration(o.FallbackDelay) * time.Millisecond
++	}
++	return c, nil
++}
++
++// parseRange reads "N" or "N-M" as in Xray; a reversed range is swapped.
++func parseRange(s string) (uint64, uint64, error) {
++	s = strings.TrimSpace(s)
++	a, b, isRange := strings.Cut(s, "-")
++	from, err := strconv.ParseUint(strings.TrimSpace(a), 10, 32)
++	if err != nil {
++		return 0, 0, fmt.Errorf("invalid range %q", s)
++	}
++	to := from
++	if isRange {
++		if to, err = strconv.ParseUint(strings.TrimSpace(b), 10, 32); err != nil {
++			return 0, 0, fmt.Errorf("invalid range %q", s)
++		}
++	}
++	if from > to {
++		from, to = to, from
++	}
++	return from, to, nil
++}
+diff --git a/transport/fragment/conn.go b/transport/fragment/conn.go
+new file mode 100644
+index 0000000..b4057aa
+--- /dev/null
++++ b/transport/fragment/conn.go
+@@ -0,0 +1,252 @@
++package fragment
++
++import (
++	"context"
++	"net"
++	"time"
++
++	"github.com/metacubex/randv2"
++)
++
++// Conn fragments the first writes of a connection as configured and then
++// gets out of the way: once it is done it reports itself replaceable, so the
++// relay writes to the inner connection directly.
++type Conn struct {
++	net.Conn
++	cfg    *Config
++	tcp    *net.TCPConn
++	ctx    context.Context
++	cancel context.CancelFunc
++
++	count   uint64
++	pending []byte // a ClientHello record that came in more than one write
++	done    bool
++}
++
++func NewConn(conn net.Conn, cfg *Config) *Conn {
++	ctx, cancel := context.WithCancel(context.Background())
++	return &Conn{Conn: conn, cfg: cfg, tcp: unwrapTCP(conn), ctx: ctx, cancel: cancel}
++}
++
++func (c *Conn) Write(b []byte) (int, error) {
++	if c.done {
++		return c.Conn.Write(b)
++	}
++	if c.pending != nil {
++		c.pending = append(c.pending, b...)
++		if l := handshakeRecordLen(c.pending); len(c.pending) < l || (l == 0 && recordStart(c.pending)) {
++			return len(b), nil
++		}
++		data := c.pending
++		c.pending = nil
++		if err := c.writeFirst(data); err != nil {
++			return 0, err
++		}
++		return len(b), nil
++	}
++	if len(b) == 0 {
++		return 0, nil
++	}
++	c.count++
++	if c.count == 1 {
++		// The ClientHello may come in pieces (a large post-quantum one from a
++		// TUN stack does); hold it until the record is complete, as cutting a
++		// part would leave the rest without its record header.
++		if l := handshakeRecordLen(b); l > len(b) || (l == 0 && recordStart(b)) {
++			c.pending = append(make([]byte, 0, l), b...)
++			return len(b), nil
++		}
++		if err := c.writeFirst(b); err != nil {
++			return 0, err
++		}
++		return len(b), nil
++	}
++	return c.writeNext(b)
++}
++
++func (c *Conn) writeFirst(b []byte) error {
++	if c.cfg.TLSHello() {
++		c.done = true
++		if handshakeRecordLen(b) == 0 {
++			_, err := c.Conn.Write(b)
++			return err
++		}
++		return c.writeHello(b)
++	}
++	_, err := c.writeNext(b)
++	return err
++}
++
++// writeNext handles every write in the TCP segmentation modes.
++func (c *Conn) writeNext(b []byte) (int, error) {
++	cfg := c.cfg
++	if cfg.PacketsFrom != 0 && (c.count < cfg.PacketsFrom || c.count > cfg.PacketsTo) {
++		if c.count > cfg.PacketsTo {
++			c.done = true
++		}
++		return c.Conn.Write(b)
++	}
++	if cfg.PacketsTo != 0 && c.count == cfg.PacketsTo {
++		c.done = true
++	}
++	var cuts []int
++	if cfg.SplitSNI {
++		cuts = sniCuts(b)
++	} else {
++		cuts = c.lengthCuts(len(b))
++	}
++	if len(cuts) == 0 {
++		return c.Conn.Write(b)
++	}
++	c.noDelay()
++	from := 0
++	for i, to := range append(cuts, len(b)) {
++		if i > 0 {
++			c.pause(i - 1)
++		}
++		n, err := c.Conn.Write(b[from:to])
++		from += n
++		if err != nil {
++			return from, err
++		}
++	}
++	return len(b), nil
++}
++
++// writeHello rewrites the first ClientHello record into several records, as
++// Xray's "tlshello": one write with an interval of 0, one TCP segment per
++// record otherwise.
++func (c *Conn) writeHello(b []byte) error {
++	recordLen := handshakeRecordLen(b)
++	payload := b[recordHeaderLen:recordLen]
++	var cuts []int
++	if c.cfg.SplitSNI {
++		for _, cut := range sniCuts(b) {
++			cuts = append(cuts, cut-recordHeaderLen)
++		}
++	} else {
++		cuts = c.lengthCuts(len(payload))
++	}
++	if len(cuts) == 0 {
++		_, err := c.Conn.Write(b)
++		return err
++	}
++	cuts = append(cuts, len(payload))
++	separate := c.cfg.separate()
++	if separate {
++		c.noDelay()
++	}
++	var out []byte
++	from := 0
++	for i, to := range cuts {
++		record := make([]byte, 0, recordHeaderLen+to-from)
++		record = append(record, b[:3]...)
++		record = append(record, byte((to-from)>>8), byte(to-from))
++		record = append(record, payload[from:to]...)
++		from = to
++		if !separate {
++			out = append(out, record...)
++			continue
++		}
++		if i > 0 {
++			c.pause(i - 1)
++		}
++		if _, err := c.Conn.Write(record); err != nil {
++			return err
++		}
++	}
++	if len(b) > recordLen {
++		out = append(out, b[recordLen:]...)
++	}
++	if len(out) > 0 {
++		if separate {
++			c.pause(len(cuts) - 1)
++		}
++		_, err := c.Conn.Write(out)
++		return err
++	}
++	return nil
++}
++
++// lengthCuts cuts n bytes into pieces of LengthMin..LengthMax, at most
++// MaxSplit pieces, like Xray's FragmentWriter.
++func (c *Conn) lengthCuts(n int) []int {
++	cfg := c.cfg
++	maxSplit := randBetween(cfg.MaxSplitMin, cfg.MaxSplitMax)
++	var cuts []int
++	var pieces uint64
++	for from := 0; ; {
++		lengthMin, lengthMax := cfg.lengthRange(int(pieces))
++		to := from + int(randBetween(lengthMin, lengthMax))
++		pieces++
++		if to >= n || (maxSplit > 0 && pieces >= maxSplit) {
++			return cuts
++		}
++		cuts = append(cuts, to)
++		from = to
++	}
++}
++
++// pause waits after piece i: for its ACK, or for a random interval.
++func (c *Conn) pause(i int) {
++	if c.cfg.WaitAck {
++		waitAck(c.ctx, c.tcp, c.cfg.FallbackDelay)
++		return
++	}
++	delayMin, delayMax := c.cfg.delayRange(i)
++	if delayMax == 0 {
++		return
++	}
++	if d := randBetween(delayMin, delayMax); d > 0 {
++		sleep(c.ctx, time.Duration(d)*time.Millisecond)
++	}
++}
++
++func (c *Conn) noDelay() {
++	if c.tcp != nil {
++		_ = c.tcp.SetNoDelay(true)
++	}
++}
++
++func (c *Conn) Close() error {
++	c.cancel()
++	return c.Conn.Close()
++}
++
++func (c *Conn) Upstream() any { return c.Conn }
++
++func (c *Conn) ReaderReplaceable() bool { return true }
++
++func (c *Conn) WriterReplaceable() bool { return c.done && c.pending == nil }
++
++// randBetween returns a value in [from, to), or from when the range is empty,
++// the same as Xray's crypto.RandBetween.
++func randBetween(from, to uint64) uint64 {
++	if to <= from+1 {
++		return from
++	}
++	return from + randv2.Uint64N(to-from)
++}
++
++func sleep(ctx context.Context, d time.Duration) {
++	t := time.NewTimer(d)
++	defer t.Stop()
++	select {
++	case <-ctx.Done():
++	case <-t.C:
++	}
++}
++
++func unwrapTCP(conn net.Conn) *net.TCPConn {
++	for i := 0; i < 8 && conn != nil; i++ {
++		if tcp, ok := conn.(*net.TCPConn); ok {
++			return tcp
++		}
++		u, ok := conn.(interface{ Upstream() any })
++		if !ok {
++			return nil
++		}
++		conn, _ = u.Upstream().(net.Conn)
++	}
++	return nil
++}
+diff --git a/transport/fragment/conn_test.go b/transport/fragment/conn_test.go
+new file mode 100644
+index 0000000..6c8dbf9
+--- /dev/null
++++ b/transport/fragment/conn_test.go
+@@ -0,0 +1,291 @@
++package fragment
++
++import (
++	"bytes"
++	"crypto/tls"
++	"encoding/binary"
++	"io"
++	"net"
++	"strings"
++	"testing"
++	"time"
++)
++
++type recorder struct {
++	net.Conn
++	writes [][]byte
++}
++
++func (r *recorder) Write(b []byte) (int, error) {
++	r.writes = append(r.writes, append([]byte(nil), b...))
++	return len(b), nil
++}
++
++func (r *recorder) Close() error { return nil }
++
++func (r *recorder) all() []byte { return bytes.Join(r.writes, nil) }
++
++type helloCapture struct {
++	net.Conn
++	hello []byte
++}
++
++func (h *helloCapture) Write(b []byte) (int, error) {
++	if h.hello == nil {
++		h.hello = append([]byte(nil), b...)
++	}
++	return len(b), nil
++}
++
++func (h *helloCapture) Read([]byte) (int, error)         { return 0, io.EOF }
++func (h *helloCapture) Close() error                     { return nil }
++func (h *helloCapture) SetDeadline(time.Time) error      { return nil }
++func (h *helloCapture) SetReadDeadline(time.Time) error  { return nil }
++func (h *helloCapture) SetWriteDeadline(time.Time) error { return nil }
++
++func clientHello(t *testing.T, sni string) []byte {
++	t.Helper()
++	h := &helloCapture{}
++	_ = tls.Client(h, &tls.Config{ServerName: sni, InsecureSkipVerify: true}).Handshake()
++	if handshakeRecordLen(h.hello) != len(h.hello) {
++		t.Fatalf("captured %d bytes, not one ClientHello record", len(h.hello))
++	}
++	return h.hello
++}
++
++func mustConfig(t *testing.T, o Option) *Config {
++	t.Helper()
++	cfg, err := NewConfig(o)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return cfg
++}
++
++// records splits b into TLS records and checks their headers against want.
++func records(t *testing.T, b []byte, header []byte) [][]byte {
++	t.Helper()
++	var out [][]byte
++	for len(b) > 0 {
++		if len(b) < 5 || !bytes.Equal(b[:3], header[:3]) {
++			t.Fatalf("bad record header % x", b[:5])
++		}
++		l := int(binary.BigEndian.Uint16(b[3:5]))
++		out = append(out, b[5:5+l])
++		b = b[5+l:]
++	}
++	return out
++}
++
++func TestTLSHelloOneByteRecordsInOneWrite(t *testing.T) {
++	hello := clientHello(t, "www.example.com")
++	rec := &recorder{}
++	c := NewConn(rec, mustConfig(t, Option{Packets: "tlshello", Length: "1-1", Interval: "0"}))
++	if n, err := c.Write(hello); err != nil || n != len(hello) {
++		t.Fatal(n, err)
++	}
++	if len(rec.writes) != 1 {
++		t.Fatalf("%d writes, want one with interval 0", len(rec.writes))
++	}
++	parts := records(t, rec.writes[0], hello)
++	if len(parts) != len(hello)-5 {
++		t.Fatalf("%d records for %d bytes", len(parts), len(hello)-5)
++	}
++	for _, p := range parts {
++		if len(p) != 1 {
++			t.Fatalf("record of %d bytes", len(p))
++		}
++	}
++	if !bytes.Equal(bytes.Join(parts, nil), hello[5:]) {
++		t.Fatal("payload changed")
++	}
++	if !c.WriterReplaceable() {
++		t.Fatal("not replaceable after the ClientHello")
++	}
++	if _, err := c.Write([]byte("next")); err != nil || string(rec.writes[1]) != "next" {
++		t.Fatal("later write changed")
++	}
++}
++
++func TestTLSHelloRecordsSeparately(t *testing.T) {
++	hello := clientHello(t, "www.example.com")
++	rec := &recorder{}
++	c := NewConn(rec, mustConfig(t, Option{Packets: "tlshello", Length: "100-200", Interval: "1-2"}))
++	if _, err := c.Write(hello); err != nil {
++		t.Fatal(err)
++	}
++	if len(rec.writes) < 2 {
++		t.Fatalf("%d writes, want one per record", len(rec.writes))
++	}
++	var parts [][]byte
++	for _, w := range rec.writes {
++		p := records(t, w, hello)
++		if len(p) != 1 {
++			t.Fatalf("write carries %d records", len(p))
++		}
++		if len(p[0]) > 199 {
++			t.Fatalf("record of %d bytes, length is [100, 200)", len(p[0]))
++		}
++		parts = append(parts, p[0])
++	}
++	if !bytes.Equal(bytes.Join(parts, nil), hello[5:]) {
++		t.Fatal("payload changed")
++	}
++}
++
++func TestTLSHelloMaxSplit(t *testing.T) {
++	hello := clientHello(t, "www.example.com")
++	rec := &recorder{}
++	c := NewConn(rec, mustConfig(t, Option{Packets: "tlshello", Length: "1-1", Interval: "0", MaxSplit: "3"}))
++	if _, err := c.Write(hello); err != nil {
++		t.Fatal(err)
++	}
++	if parts := records(t, rec.all(), hello); len(parts) != 3 {
++		t.Fatalf("%d records, want 3", len(parts))
++	}
++}
++
++func TestTLSHelloSplitAtServerName(t *testing.T) {
++	const sni = "www.blocked-site.example.com"
++	hello := clientHello(t, sni)
++	rec := &recorder{}
++	c := NewConn(rec, mustConfig(t, Option{Packets: "tlshello", Split: "sni"}))
++	if _, err := c.Write(hello); err != nil {
++		t.Fatal(err)
++	}
++	parts := records(t, rec.all(), hello)
++	if len(parts) != 4 { // www, blocked-site, example cut; com is kept whole
++		t.Fatalf("%d records, want 4", len(parts))
++	}
++	for _, p := range parts {
++		for _, label := range []string{"www", "blocked-site", "example"} {
++			if bytes.Contains(p, []byte(label)) {
++				t.Fatalf("a record carries the whole label %q", label)
++			}
++		}
++	}
++	if !bytes.Equal(bytes.Join(parts, nil), hello[5:]) {
++		t.Fatal("payload changed")
++	}
++}
++
++func TestClientHelloInPieces(t *testing.T) {
++	hello := clientHello(t, "www.example.com")
++	rec := &recorder{}
++	c := NewConn(rec, mustConfig(t, Option{Packets: "tlshello", Length: "1-1", Interval: "0"}))
++	for _, part := range [][]byte{hello[:3], hello[3:100], hello[100:]} {
++		if n, err := c.Write(part); err != nil || n != len(part) {
++			t.Fatal(n, err)
++		}
++	}
++	if len(rec.writes) != 1 {
++		t.Fatalf("%d writes, want the record held until complete", len(rec.writes))
++	}
++	if parts := records(t, rec.writes[0], hello); !bytes.Equal(bytes.Join(parts, nil), hello[5:]) || len(parts) != len(hello)-5 {
++		t.Fatal("ClientHello in pieces not fragmented")
++	}
++}
++
++func TestNotTLSPassesThrough(t *testing.T) {
++	rec := &recorder{}
++	c := NewConn(rec, mustConfig(t, Option{Packets: "tlshello", Length: "1-1"}))
++	req := []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
++	if _, err := c.Write(req); err != nil {
++		t.Fatal(err)
++	}
++	if len(rec.writes) != 1 || !bytes.Equal(rec.writes[0], req) || !c.WriterReplaceable() {
++		t.Fatal("plain data changed")
++	}
++}
++
++func TestSegmentsOfARange(t *testing.T) {
++	rec := &recorder{}
++	c := NewConn(rec, mustConfig(t, Option{Packets: "1-2", Length: "3"}))
++	for _, w := range []string{"0123456789", "abcde", "rest"} {
++		if _, err := c.Write([]byte(w)); err != nil {
++			t.Fatal(err)
++		}
++	}
++	var got []string
++	for _, w := range rec.writes {
++		got = append(got, string(w))
++	}
++	if want := "012|345|678|9|abc|de|rest"; strings.Join(got, "|") != want {
++		t.Fatalf("writes %q, want %q", strings.Join(got, "|"), want)
++	}
++	if !c.WriterReplaceable() {
++		t.Fatal("not replaceable after the last fragmented packet")
++	}
++}
++
++func TestSegmentsAtServerName(t *testing.T) {
++	hello := clientHello(t, "www.example.com")
++	rec := &recorder{}
++	c := NewConn(rec, mustConfig(t, Option{Packets: "1-1", Split: "sni"}))
++	if _, err := c.Write(hello); err != nil {
++		t.Fatal(err)
++	}
++	if len(rec.writes) != 3 || !bytes.Equal(rec.all(), hello) {
++		t.Fatalf("%d segments, want the ClientHello cut in www and example", len(rec.writes))
++	}
++}
++
++func TestWaitAckOverTCP(t *testing.T) {
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	got := make(chan []byte, 1)
++	go func() {
++		s, err := ln.Accept()
++		if err != nil {
++			return
++		}
++		defer s.Close()
++		b, _ := io.ReadAll(s)
++		got <- b
++	}()
++	raw, err := net.Dial("tcp", ln.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	c := NewConn(raw, mustConfig(t, Option{Packets: "1-1", Length: "2", Wait: "ack", FallbackDelay: 1}))
++	if _, err := c.Write([]byte("abcdef")); err != nil {
++		t.Fatal(err)
++	}
++	c.Close()
++	select {
++	case b := <-got:
++		if string(b) != "abcdef" {
++			t.Fatalf("server read %q", b)
++		}
++	case <-time.After(5 * time.Second):
++		t.Fatal("timeout")
++	}
++}
++
++func TestConfigErrors(t *testing.T) {
++	for _, o := range []Option{
++		{Packets: "tlshello"},                          // no length
++		{Packets: "0-3", Length: "1"},                  // packets start at 1
++		{Packets: "tlshello", Length: "0-5"},           // zero length
++		{Packets: "tlshello", Split: "words"},          // unknown split
++		{Packets: "tlshello", Split: "sni", Wait: "x"}, // unknown wait
++		{Packets: "x-y", Length: "1"},
++	} {
++		if _, err := NewConfig(o); err == nil {
++			t.Fatalf("%+v accepted", o)
++		}
++	}
++	cfg, err := NewConfig(Option{Packets: "tlshello", Split: "sni"})
++	if err != nil || !cfg.TLSHello() || !cfg.SplitSNI || cfg.FallbackDelay != DefaultFallbackDelay {
++		t.Fatal(cfg, err)
++	}
++	if _, _, err := parseRange("5-2"); err != nil {
++		t.Fatal(err)
++	}
++	if a, b, _ := parseRange("5-2"); a != 2 || b != 5 {
++		t.Fatal("reversed range not swapped")
++	}
++}
+diff --git a/transport/fragment/sni.go b/transport/fragment/sni.go
+new file mode 100644
+index 0000000..c55d2d7
+--- /dev/null
++++ b/transport/fragment/sni.go
+@@ -0,0 +1,116 @@
++package fragment
++
++import (
++	"encoding/binary"
++	"strings"
++
++	"github.com/metacubex/randv2"
++)
++
++const (
++	recordHeaderLen  = 5
++	recordHandshake  = 22
++	maxRecordPayload = 1<<14 + 2048 // TLSCiphertext limit, generous for a ClientHello
++)
++
++// handshakeRecordLen returns the length of the TLS handshake record b starts
++// with, header included, or 0 if b does not start with one.
++func handshakeRecordLen(b []byte) int {
++	if len(b) < recordHeaderLen || b[0] != recordHandshake || b[1] != 3 {
++		return 0
++	}
++	l := int(binary.BigEndian.Uint16(b[3:5]))
++	if l == 0 || l > maxRecordPayload {
++		return 0
++	}
++	return recordHeaderLen + l
++}
++
++// recordStart reports whether b, shorter than a record header, may be the
++// start of a TLS handshake record.
++func recordStart(b []byte) bool {
++	return len(b) < recordHeaderLen && len(b) > 0 && b[0] == recordHandshake && (len(b) < 2 || b[1] == 3)
++}
++
++// serverNameIndex finds the host name in a complete ClientHello record and
++// returns its offset in b and its length, or -1. The walk follows
++// IndexTLSServerName of sing-box's common/tlsfragment.
++func serverNameIndex(b []byte) (int, int) {
++	recordLen := handshakeRecordLen(b)
++	if recordLen == 0 || len(b) < recordLen {
++		return -1, 0
++	}
++	hs := b[recordHeaderLen:recordLen]
++	// handshake header (4), client version (2), random (32), session id length (1)
++	if len(hs) < 4+2+32+1 || hs[0] != 1 {
++		return -1, 0
++	}
++	if int(hs[1])<<16|int(hs[2])<<8|int(hs[3]) != len(hs)-4 {
++		return -1, 0
++	}
++	i := 4 + 2 + 32
++	i += 1 + int(hs[i]) // session id
++	if len(hs) < i+2 {
++		return -1, 0
++	}
++	i += 2 + int(binary.BigEndian.Uint16(hs[i:])) // cipher suites
++	if len(hs) < i+1 {
++		return -1, 0
++	}
++	i += 1 + int(hs[i]) // compression methods
++	if len(hs) < i+2 {
++		return -1, 0
++	}
++	end := i + 2 + int(binary.BigEndian.Uint16(hs[i:]))
++	i += 2
++	if len(hs) < end {
++		return -1, 0
++	}
++	for i+4 <= end {
++		typ := binary.BigEndian.Uint16(hs[i:])
++		l := int(binary.BigEndian.Uint16(hs[i+2:]))
++		i += 4
++		if i+l > end {
++			return -1, 0
++		}
++		if typ == 0 { // server_name
++			ext := hs[i : i+l]
++			// list length (2), name type (1), name length (2)
++			if len(ext) < 5 || ext[2] != 0 {
++				return -1, 0
++			}
++			n := int(binary.BigEndian.Uint16(ext[3:]))
++			if 5+n > len(ext) || n == 0 {
++				return -1, 0
++			}
++			return recordHeaderLen + i + 5, n
++		}
++		i += l
++	}
++	return -1, 0
++}
++
++// sniCuts returns the offsets in b to cut at: one random point inside every
++// label of the server name but the top-level domain, so no piece carries the
++// whole name.
++func sniCuts(b []byte) []int {
++	at, n := serverNameIndex(b)
++	if at < 0 {
++		return nil
++	}
++	labels := strings.Split(string(b[at:at+n]), ".")
++	if len(labels) > 1 {
++		labels = labels[:len(labels)-1]
++	}
++	var cuts []int
++	pos := at
++	for _, label := range labels {
++		if len(label) > 1 {
++			cuts = append(cuts, pos+1+randv2.IntN(len(label)-1))
++		} else if len(label) == 1 && pos > at {
++			cuts = append(cuts, pos)
++		}
++		pos += len(label) + 1
++	}
++	return cuts
++}
+diff --git a/transport/fragment/wait.go b/transport/fragment/wait.go
+new file mode 100644
+index 0000000..a079b41
+--- /dev/null
++++ b/transport/fragment/wait.go
+@@ -0,0 +1,52 @@
++package fragment
++
++import (
++	"context"
++	"net"
++	"time"
++)
++
++const (
++	ackPollInterval = 10 * time.Millisecond
++	ackMaxWait      = 3 * time.Second
++	// An ACK within this time comes from something next to us (a transparent
++	// proxy, a local middlebox), not from the server, so it proves nothing
++	// and the fallback delay is used, as in sing-box.
++	ackTooFast = 20 * time.Millisecond
++)
++
++// waitAck waits until the kernel has no unacknowledged bytes left on tcp.
++// Where that can't be read it waits for the fallback delay instead.
++func waitAck(ctx context.Context, tcp *net.TCPConn, fallback time.Duration) {
++	if tcp == nil {
++		sleep(ctx, fallback)
++		return
++	}
++	raw, err := tcp.SyscallConn()
++	if err != nil {
++		sleep(ctx, fallback)
++		return
++	}
++	start := time.Now()
++	for {
++		var pending int
++		var supported bool
++		_ = raw.Control(func(fd uintptr) {
++			pending, supported = unackedBytes(fd)
++		})
++		if !supported {
++			sleep(ctx, fallback)
++			return
++		}
++		if pending == 0 {
++			if time.Since(start) <= ackTooFast {
++				sleep(ctx, fallback)
++			}
++			return
++		}
++		if ctx.Err() != nil || time.Since(start) > ackMaxWait {
++			return
++		}
++		sleep(ctx, ackPollInterval)
++	}
++}
+diff --git a/transport/fragment/wait_darwin.go b/transport/fragment/wait_darwin.go
+new file mode 100644
+index 0000000..fcde713
+--- /dev/null
++++ b/transport/fragment/wait_darwin.go
+@@ -0,0 +1,13 @@
++package fragment
++
++import "golang.org/x/sys/unix"
++
++// SO_NWRITE is the number of bytes in the send buffer, sent or not, that the
++// peer has not acknowledged yet.
++func unackedBytes(fd uintptr) (int, bool) {
++	n, err := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_NWRITE)
++	if err != nil {
++		return 0, false
++	}
++	return n, true
++}
+diff --git a/transport/fragment/wait_linux.go b/transport/fragment/wait_linux.go
+new file mode 100644
+index 0000000..f3a5c00
+--- /dev/null
++++ b/transport/fragment/wait_linux.go
+@@ -0,0 +1,11 @@
++package fragment
++
++import "golang.org/x/sys/unix"
++
++func unackedBytes(fd uintptr) (int, bool) {
++	info, err := unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO)
++	if err != nil {
++		return 0, false
++	}
++	return int(info.Unacked), true
++}
+diff --git a/transport/fragment/wait_other.go b/transport/fragment/wait_other.go
+new file mode 100644
+index 0000000..402961d
+--- /dev/null
++++ b/transport/fragment/wait_other.go
+@@ -0,0 +1,7 @@
++//go:build !linux && !darwin
++
++package fragment
++
++// Windows needs administrator rights for the TCP statistics sing-box reads
++// there; this port does not use them and falls back to the delay.
++func unackedBytes(fd uintptr) (int, bool) { return 0, false }
