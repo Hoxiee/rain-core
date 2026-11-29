@@ -1,0 +1,151 @@
+rain-core: xray/0062-xhttp-server-parity
+Source: Xray-core v26.11.9 and Prizrak-Core ff93d62 (GPL-3.0); OPTIONS/GET
+uplink, server auto placement and packet-up replay audit fixes.
+
+--- a/transport/xhttp/server.go
++++ b/transport/xhttp/server.go
+@@ -261,7 +261,7 @@
+ 
+ 	h.config.ApplyXPaddingToResponse(w, config)
+ 
+-	if r.Method == "OPTIONS" {
++	if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
+ 		w.WriteHeader(http.StatusOK)
+ 		return
+ 	}
+@@ -328,10 +328,10 @@
+ 		return
+ 	}
+ 
+-	// packet-up upload: POST /path/{session}/{seq}
+-	if r.Method != http.MethodGet && sessionId != "" && seqStr != "" && h.allowPacketUpUpload() {
++	// packet-up upload: POST/GET /path/{session}/{seq}
++	if (r.Method == http.MethodPost || r.Method == http.MethodGet || r.Method == http.MethodOptions) && sessionId != "" && seqStr != "" && h.allowPacketUpUpload() {
+ 		scMaxEachPostBytes := h.scMaxEachPostBytes.Max
+-		dataPlacement := h.config.GetNormalizedUplinkDataPlacement()
++		dataPlacement := h.config.GetServerUplinkDataPlacement()
+ 		var headerPayload []byte
+ 		var err error
+ 		if dataPlacement == PlacementAuto || dataPlacement == PlacementHeader {
+@@ -373,7 +373,7 @@
+ 		}
+ 
+ 		var bodyPayload []byte
+-		if dataPlacement == PlacementAuto || dataPlacement == PlacementBody {
++		if (dataPlacement == PlacementAuto || dataPlacement == PlacementBody) && r.Body != nil {
+ 			if r.ContentLength > int64(scMaxEachPostBytes) {
+ 				http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
+ 				return
+--- a/transport/xhttp/config.go
++++ b/transport/xhttp/config.go
+@@ -284,6 +284,16 @@
+ 	return c.UplinkDataPlacement
+ }
+ 
++// GetServerUplinkDataPlacement is the Xray inbound default: auto reads the
++// header, cookie and body, so a client that moves the payload out of the body
++// still reaches a listener with no explicit placement.
++func (c *Config) GetServerUplinkDataPlacement() string {
++	if c.UplinkDataPlacement == "" {
++		return PlacementAuto
++	}
++	return c.UplinkDataPlacement
++}
++
+ func (c *Config) GetNormalizedSessionKey() string {
+ 	if c.SessionKey != "" {
+ 		return c.SessionKey
+@@ -552,6 +562,9 @@
+ 		request.Header = c.GetRequestHeader()
+ 		request.Body = io.NopCloser(bytes.NewReader(data))
+ 		request.ContentLength = int64(len(data))
++		request.GetBody = func() (io.ReadCloser, error) {
++			return io.NopCloser(bytes.NewReader(data)), nil
++		}
+ 	} else {
+ 		request.Body = nil
+ 		request.ContentLength = 0
+--- a/transport/xhttp/uplink_data_key_test.go
++++ b/transport/xhttp/uplink_data_key_test.go
+@@ -115,3 +115,81 @@
+ 		})
+ 	}
+ }
++
++func newParityServer(t *testing.T, cfg Config) *requestHandler {
++	t.Helper()
++	handler, err := NewServerHandler(ServerOption{
++		Config:      cfg,
++		ConnHandler: func(conn net.Conn) { _ = conn.Close() },
++	})
++	require.NoError(t, err)
++	return handler.(*requestHandler)
++}
++
++func requireQueuedUpload(t *testing.T, handler *requestHandler, sessionID string, want []byte) {
++	t.Helper()
++	session := handler.getSession(sessionID)
++	require.NotNil(t, session)
++	buf := make([]byte, len(want)+1)
++	n, err := session.uploadQueue.Read(buf)
++	require.NoError(t, err)
++	assert.Equal(t, want, buf[:n])
++}
++
++func TestServerOptionsPreflightAndUpload(t *testing.T) {
++	cfg := Config{Path: "/xhttp", Mode: "packet-up"}
++	handler := newParityServer(t, cfg)
++
++	preflight := httptest.NewRequest(http.MethodOptions, "https://example.com/xhttp/session-a/0", nil)
++	preflight.Header.Set("Access-Control-Request-Method", http.MethodPost)
++	preflightRec := httptest.NewRecorder()
++	handler.ServeHTTP(preflightRec, preflight)
++	require.Equal(t, http.StatusOK, preflightRec.Code, preflightRec.Body.String())
++	assert.Nil(t, handler.getSession("session-a"))
++
++	upload := packetRequest(t, &cfg, http.MethodOptions, []byte("options-uplink"))
++	uploadRec := httptest.NewRecorder()
++	handler.ServeHTTP(uploadRec, upload)
++	require.Equal(t, http.StatusOK, uploadRec.Code, uploadRec.Body.String())
++	requireQueuedUpload(t, handler, "session-a", []byte("options-uplink"))
++}
++
++func TestServerDefaultPlacementReadsHeaderAndCookie(t *testing.T) {
++	for _, placement := range []string{PlacementHeader, PlacementCookie} {
++		t.Run(placement, func(t *testing.T) {
++			clientCfg := Config{Path: "/xhttp", Mode: "packet-up", UplinkDataPlacement: placement}
++			req := packetRequest(t, &clientCfg, http.MethodPost, []byte("placement-uplink"))
++			handler := newParityServer(t, Config{Path: "/xhttp", Mode: "packet-up"})
++
++			rec := httptest.NewRecorder()
++			handler.ServeHTTP(rec, req)
++			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
++			requireQueuedUpload(t, handler, "session-a", []byte("placement-uplink"))
++		})
++	}
++}
++
++func TestServerAcceptsGetPacketUpload(t *testing.T) {
++	cfg := Config{Path: "/xhttp", Mode: "packet-up", UplinkDataPlacement: PlacementHeader}
++	req := packetRequest(t, &cfg, http.MethodGet, []byte("get-uplink"))
++	handler := newParityServer(t, cfg)
++
++	rec := httptest.NewRecorder()
++	handler.ServeHTTP(rec, req)
++	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
++	requireQueuedUpload(t, handler, "session-a", []byte("get-uplink"))
++}
++
++func TestPacketRequestHasReplayBody(t *testing.T) {
++	cfg := Config{Path: "/xhttp", Mode: "packet-up"}
++	data := []byte("replay-after-goaway")
++	req := packetRequest(t, &cfg, http.MethodPost, data)
++	require.NotNil(t, req.GetBody)
++	body, err := req.GetBody()
++	require.NoError(t, err)
++	defer body.Close()
++	got := make([]byte, len(data))
++	n, err := body.Read(got)
++	require.NoError(t, err)
++	assert.Equal(t, data, got[:n])
++}

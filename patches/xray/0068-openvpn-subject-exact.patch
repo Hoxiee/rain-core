@@ -1,0 +1,75 @@
+rain-core: xray/0068-openvpn-subject-exact
+Source: OpenVPN ssl_verify.c X509_NAME_print_ex + strcmp semantics.
+Compare verify-x509-type subject in certificate order with case-sensitive type
+and value, instead of a sorted case-insensitive set.
+
+--- a/transport/openvpn/identity.go
++++ b/transport/openvpn/identity.go
+@@ -11,7 +11,6 @@
+ 	"crypto/x509/pkix"
+ 	"encoding/asn1"
+ 	"fmt"
+-	"sort"
+ 	"strings"
+ )
+ 
+@@ -104,18 +103,19 @@
+ 	return oid.String()
+ }
+ 
+-// subjectAttributes returns the subject as sorted "TYPE=value" strings.
++// subjectAttributes returns the subject in certificate order, the order
++// OpenVPN's X509_NAME_print_ex + strcmp compares.
+ func subjectAttributes(name pkix.Name) []string {
+ 	attrs := make([]string, 0, len(name.Names))
+ 	for _, atv := range name.Names {
+ 		attrs = append(attrs, attributeName(atv.Type)+"="+fmt.Sprint(atv.Value))
+ 	}
+-	sort.Strings(attrs)
+ 	return attrs
+ }
+ 
+ // parseOpenVPNSubject parses an OpenVPN subject such as
+-// "C=KG, ST=NA, L=Bishkek, CN=Server-1" into sorted "TYPE=value" strings.
++// "C=KG, ST=NA, L=Bishkek, CN=Server-1" in the certificate's order. OpenVPN
++// compares the rendered subject with strcmp, so order and value case matter.
+ func parseOpenVPNSubject(subject string) ([]string, error) {
+ 	var attrs []string
+ 	for _, part := range strings.Split(subject, ",") {
+@@ -125,15 +125,18 @@
+ 		if !ok || key == "" {
+ 			return nil, fmt.Errorf("subject %q is not a list of TYPE=value", subject)
+ 		}
+-		for oid, short := range subjectShortNames {
+-			if strings.EqualFold(key, short) || key == oid {
+-				key = short
+-				break
++		if short, ok := subjectShortNames[key]; ok {
++			key = short
++		} else {
++			for oid, short := range subjectShortNames {
++				if key == oid {
++					key = short
++					break
++				}
+ 			}
+ 		}
+ 		attrs = append(attrs, key+"="+value)
+ 	}
+-	sort.Strings(attrs)
+ 	return attrs, nil
+ }
+ 
+--- a/transport/openvpn/identity_test.go
++++ b/transport/openvpn/identity_test.go
+@@ -97,7 +97,9 @@
+ 		{"name mismatch", "server_abc", "name", false, other, false},
+ 		{"name-prefix matches", "server_", "name-prefix", false, server, true},
+ 		{"name-prefix mismatch", "server_", "name-prefix", false, other, false},
+-		{"subject matches in any order", "CN=server_abc, O=VPN", "", false, server, true},
++		{"subject matches exact order", "O=VPN, CN=server_abc", "", false, server, true},
++		{"subject order matters", "CN=server_abc, O=VPN", "", false, server, false},
++		{"subject type case matters", "o=VPN, CN=server_abc", "", false, server, false},
+ 		{"subject must be complete", "CN=server_abc", "subject", false, server, false},
+ 		{"server name by IP SAN", "", "", true, named, true},
+ 		{"server name mismatch", "", "", true, server, false},

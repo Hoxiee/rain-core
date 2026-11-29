@@ -1,0 +1,115 @@
+rain-core: xray/0067-masque-address-parity
+Source: RFC 9484 ADDRESS_ASSIGN and audit of generic MASQUE endpoint handling.
+Keep the assigned host bits and prefix length, reject 0/0 and zero host bits,
+and bracket an IPv6 endpoint exactly once for a non-default port.
+
+--- a/adapter/outbound/masque.go
++++ b/adapter/outbound/masque.go
+@@ -159,10 +159,12 @@
+ 
+ func defaultMasqueURI(server string, port int) string {
+ 	host := strings.Trim(server, "[]")
++	authority := ""
+ 	if strings.Contains(host, ":") {
+-		host = "[" + host + "]"
++		authority = "[" + host + "]"
++	} else {
++		authority = host
+ 	}
+-	authority := host
+ 	if port != 443 {
+ 		authority = net.JoinHostPort(host, strconv.Itoa(port))
+ 	}
+@@ -381,24 +384,25 @@
+ 	normalized := make([]netip.Prefix, 0, len(prefixes))
+ 	seen := make(map[netip.Addr]struct{}, len(prefixes))
+ 	for _, prefix := range prefixes {
+-		if !prefix.IsValid() || !prefix.Addr().IsValid() {
++		if !prefix.IsValid() || !prefix.Addr().IsValid() || prefix.Bits() == 0 {
+ 			continue
+ 		}
+ 		addr := prefix.Addr()
+ 		if addr.IsUnspecified() && prefix.Bits() == addr.BitLen() {
+ 			continue
+ 		}
+-		if prefix.Bits() != addr.BitLen() {
+-			addr = prefix.Masked().Addr().Next()
++		if prefix.Bits() != addr.BitLen() && addr == prefix.Masked().Addr() {
++			// A server may send the network base instead of a host address.
++			addr = addr.Next()
+ 		}
+-		if !addr.IsValid() || addr.IsUnspecified() {
++		if !addr.IsValid() || addr.IsUnspecified() || !prefix.Contains(addr) {
+ 			continue
+ 		}
+ 		if _, duplicate := seen[addr]; duplicate {
+ 			continue
+ 		}
+ 		seen[addr] = struct{}{}
+-		normalized = append(normalized, netip.PrefixFrom(addr, addr.BitLen()))
++		normalized = append(normalized, netip.PrefixFrom(addr, prefix.Bits()))
+ 	}
+ 	return normalized
+ }
+--- a/adapter/outbound/masque_generic_test.go
++++ b/adapter/outbound/masque_generic_test.go
+@@ -49,6 +49,25 @@
+ 	}
+ }
+ 
++func TestMasqueGenericDefaultURIIPv6(t *testing.T) {
++	for _, tc := range []struct {
++		port int
++		want string
++	}{
++		{443, "https://[fd00::1]/.well-known/masque/ip/%2A/%2A/"},
++		{8443, "https://[fd00::1]:8443/.well-known/masque/ip/%2A/%2A/"},
++	} {
++		m, err := NewMasque(MasqueOption{Server: "fd00::1", Port: tc.port})
++		if err != nil {
++			t.Fatalf("port %d: %v", tc.port, err)
++		}
++		if m.uri != tc.want {
++			t.Fatalf("port %d: URI = %q, want %q", tc.port, m.uri, tc.want)
++		}
++		_ = m.Close()
++	}
++}
++
+ func TestMasqueRejectsReservedHeaders(t *testing.T) {
+ 	for _, headers := range []map[string]string{
+ 		{"Host": "edge.example"},
+@@ -84,14 +103,17 @@
+ func TestNormalizeAssignedPrefixes(t *testing.T) {
+ 	got := normalizeAssignedPrefixes([]netip.Prefix{
+ 		netip.MustParsePrefix("172.16.0.0/24"),
++		netip.MustParsePrefix("172.16.0.2/24"),
+ 		netip.MustParsePrefix("fd00:1234::/64"),
++		netip.MustParsePrefix("0.0.0.0/0"),
+ 		netip.MustParsePrefix("0.0.0.0/32"),
++		netip.MustParsePrefix("::/0"),
+ 		netip.MustParsePrefix("::/128"),
+-		netip.MustParsePrefix("172.16.0.0/24"),
+ 	})
+ 	want := []netip.Prefix{
+-		netip.MustParsePrefix("172.16.0.1/32"),
+-		netip.MustParsePrefix("fd00:1234::1/128"),
++		netip.MustParsePrefix("172.16.0.1/24"),
++		netip.MustParsePrefix("172.16.0.2/24"),
++		netip.MustParsePrefix("fd00:1234::1/64"),
+ 	}
+ 	if len(got) != len(want) {
+ 		t.Fatalf("prefixes = %v, want %v", got, want)
+@@ -101,10 +123,10 @@
+ 			t.Fatalf("prefix %d = %s, want %s", i, got[i], want[i])
+ 		}
+ 	}
+-	if !samePrefixes(got, []netip.Prefix{want[1], want[0]}) {
++	if !samePrefixes(got, []netip.Prefix{want[2], want[0], want[1]}) {
+ 		t.Fatal("samePrefixes must ignore order")
+ 	}
+-	if samePrefixes(got, want[:1]) {
++	if samePrefixes(got, want[:2]) {
+ 		t.Fatal("samePrefixes accepted a different count")
+ 	}
+ }

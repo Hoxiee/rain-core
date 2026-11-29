@@ -16,6 +16,7 @@ reclash/0013-udp-443.patch
 reclash/0014-random-mlkem.patch
 reclash/0015-fallback-urls.patch
 reclash/0016-xhttp-h2-flow.patch
+xray/0065-xhttp-dial-coalescing.patch
 reclash/0017-reality-password.patch
 reclash/0018-ping-config.patch
 reclash/0019-xhttp-session-bounds.patch
