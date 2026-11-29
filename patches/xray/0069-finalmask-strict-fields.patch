@@ -1,0 +1,71 @@
+rain-core: xray/0069-finalmask-strict-fields
+Source: audit of Xray 26.11.9 finalmask settings.
+Reject an unknown top-level mask field instead of silently dropping it, so a
+broken mask becomes a failed dial rather than an unmasked connection.
+
+--- a/transport/finalmask/option/option.go
++++ b/transport/finalmask/option/option.go
+@@ -5,6 +5,7 @@
+ import (
+ 	"errors"
+ 	"fmt"
++	"reflect"
+ 	"strings"
+ 
+ 	"github.com/metacubex/mihomo/common/structure"
+@@ -124,9 +125,43 @@
+ 	if len(settings) == 0 {
+ 		return nil
+ 	}
++	allowed := maskFields(reflect.TypeOf(option))
++	for key := range settings {
++		if !allowed[key] {
++			return fmt.Errorf("finalmask: unknown field %q", key)
++		}
++	}
+ 	return decoder.Decode(settings, option)
+ }
+ 
++func maskFields(t reflect.Type) map[string]bool {
++	for t.Kind() == reflect.Pointer {
++		t = t.Elem()
++	}
++	fields := make(map[string]bool)
++	if t.Kind() != reflect.Struct {
++		return fields
++	}
++	for i := 0; i < t.NumField(); i++ {
++		field := t.Field(i)
++		if field.Anonymous {
++			for name := range maskFields(field.Type) {
++				fields[name] = true
++			}
++			continue
++		}
++		tag := field.Tag.Get("proxy")
++		if tag == "" || tag == "-" {
++			continue
++		}
++		name, _, _ := strings.Cut(tag, ",")
++		if name != "" {
++			fields[name] = true
++		}
++	}
++	return fields
++}
++
+ func BuildTCPMask(entry map[string]any) (finalmask.TCPMask, error) {
+ 	typ, settings, err := maskEntry(entry)
+ 	if err != nil {
+--- a/transport/finalmask/option/option_test.go
++++ b/transport/finalmask/option/option_test.go
+@@ -117,6 +117,9 @@
+ 		"bad udphop":     {UDP: []map[string]any{{"type": "udphop", "mode": "intervalLocal", "interval": 1}}},
+ 		"bad xicmp":      {UDP: []map[string]any{{"type": "xicmp", "ips": []any{"x"}}}},
+ 		"bad settings":   {TCP: []map[string]any{{"type": "fragment", "settings": "x"}}},
++		"unknown field":  {TCP: []map[string]any{{"type": "fragment", "bogus": true}}},
++		"noise script":   {UDP: []map[string]any{{"type": "noise", "script": "return"}}},
++		"sudoku alias":   {TCP: []map[string]any{{"type": "sudoku", "custom_table": "xpxvvpvv"}}},
+ 		"wrong type":     {TCP: []map[string]any{{"type": "fragment", "length": []any{1}}}},
+ 		"xmc no profile": {TCP: []map[string]any{{"type": "xmc", "password": "p"}}},
+ 	} {

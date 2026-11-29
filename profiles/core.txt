@@ -51,6 +51,7 @@ xray/0060-bittorrent-sniffer.patch
 xray/0061-masque-generic.patch
 xray/0062-xhttp-server-parity.patch
 xray/0063-fragment-parity.patch
+xray/0069-finalmask-strict-fields.patch
 xray/0064-xdrive-license-headers.patch
 xray/0066-muxcool-carrier-lifecycle.patch
 xray/0067-masque-address-parity.patch
