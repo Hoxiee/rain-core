@@ -35,6 +35,24 @@ MIHOMO_COMMIT=0455d0d28c4526937380505153e65a843d8612e8
 All patches are generated against that tag. A core bump starts by changing `base.env`, replaying
 the profiles, and fixing the first patch that no longer applies.
 
+## Versioning
+
+The series is tagged `v<MIHOMO_TAG>-rain.<N>`, anchored to the upstream base: the patches are
+generated against one mihomo commit and do not apply to another.
+
+- `v1.19.34-rain.1` — the first rain-core release on mihomo `v1.19.34`.
+- `v1.19.34-rain.2` — a later release on the same base, with fixes or new patches.
+- `v1.19.35-rain.1` — a new base; the revision counter restarts.
+
+A release candidate is `v1.19.34-rain.2-rc.1`. This is not plain semver precedence: the `-rain.N`
+suffix orders releases of the patch series on a base, and a base bump starts a new version line
+instead of claiming compatibility. The mihomo tag itself stays in `base.env`, and hosts report it
+next to the series version.
+
+`git describe` is the source of truth. A checkout exactly on a tag reports `v1.19.34-rain.1`;
+commits after it report `v1.19.34-rain.1+N.g<sha>`, and uncommitted patches add a `dirty`
+build-metadata item. A checkout without tags falls back to the commit hash.
+
 ## Layout
 
 ```
