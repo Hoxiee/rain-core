@@ -39,7 +39,9 @@ while that dial succeeds.
  }
  
  // dialBackoff spaces repeated failures so a mass carrier loss does not turn
---- a/transport/muxcool/audit_test.go
+diff --git a/transport/muxcool/audit_test.go b/transport/muxcool/audit_test.go
+new file mode 100644
+--- /dev/null
 +++ b/transport/muxcool/audit_test.go
 @@ -0,0 +1,134 @@
 +package muxcool

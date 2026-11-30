@@ -37,7 +37,9 @@ TCP only, and packet-up replay through the coalesced HTTP/2 transport.
  	mode := cfg.EffectiveMode(hasReality)
  	switch mode {
  	case "stream-one", "stream-up", "packet-up":
---- a/transport/xhttp/dial_coalesce.go
+diff --git a/transport/xhttp/dial_coalesce.go b/transport/xhttp/dial_coalesce.go
+new file mode 100644
+--- /dev/null
 +++ b/transport/xhttp/dial_coalesce.go
 @@ -0,0 +1,675 @@
 +package xhttp
@@ -715,7 +717,9 @@ TCP only, and packet-up replay through the coalesced HTTP/2 transport.
 +	g, ctx := newGuardedDial(ctx)
 +	return g.run(ctx, coalescedDialTimeout, dial, network, addr)
 +}
---- a/transport/xhttp/client_dial_test.go
+diff --git a/transport/xhttp/client_dial_test.go b/transport/xhttp/client_dial_test.go
+new file mode 100644
+--- /dev/null
 +++ b/transport/xhttp/client_dial_test.go
 @@ -0,0 +1,141 @@
 +package xhttp
