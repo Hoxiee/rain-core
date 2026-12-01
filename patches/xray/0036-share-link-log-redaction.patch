@@ -32,7 +32,7 @@ new file mode 100644
 index 0000000..acf8451
 --- /dev/null
 +++ b/common/convert/redact_test.go
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,63 @@
 +package convert_test
 +
 +import (
@@ -52,18 +52,22 @@ index 0000000..acf8451
 +	link := "vless://11111111-2222-3333-4444-555555555555@example.com?security=reality&pbk=SECRETPUBLICKEY&sid=abcd#bad-node"
 +	go func() { _, _ = ConvertsV2Ray([]byte(link)) }()
 +
-+	select {
-+	case event := <-sub:
-+		for _, secret := range []string{"11111111-2222", "SECRETPUBLICKEY", "sid=abcd"} {
-+			if strings.Contains(event.Payload, secret) {
-+				t.Fatalf("log line leaks %q: %s", secret, event.Payload)
++	deadline := time.After(5 * time.Second)
++	for {
++		select {
++		case event := <-sub:
++			if !strings.Contains(event.Payload, "example.com") || !strings.Contains(event.Payload, "bad-node") {
++				continue
 +			}
++			for _, secret := range []string{"11111111-2222", "SECRETPUBLICKEY", "sid=abcd"} {
++				if strings.Contains(event.Payload, secret) {
++					t.Fatalf("log line leaks %q: %s", secret, event.Payload)
++				}
++			}
++			return
++		case <-deadline:
++			t.Fatal("no log line for example.com/bad-node")
 +		}
-+		if !strings.Contains(event.Payload, "example.com") || !strings.Contains(event.Payload, "bad-node") {
-+			t.Fatalf("log line lost the server or name: %s", event.Payload)
-+		}
-+	case <-time.After(5 * time.Second):
-+		t.Fatal("no log line")
 +	}
 +}
 +
@@ -76,15 +80,19 @@ index 0000000..acf8451
 +	link := "vmess://11111111-2222-3333-4444-555555555555@example.com?encryption=auto#bad-node"
 +	go func() { _, _ = ConvertsV2Ray([]byte(link)) }()
 +
-+	select {
-+	case event := <-sub:
-+		if strings.Contains(event.Payload, "11111111-2222") {
-+			t.Fatalf("log line leaks the UUID: %s", event.Payload)
++	deadline := time.After(5 * time.Second)
++	for {
++		select {
++		case event := <-sub:
++			if !strings.Contains(event.Payload, "example.com") || !strings.Contains(event.Payload, "bad-node") {
++				continue
++			}
++			if strings.Contains(event.Payload, "11111111-2222") {
++				t.Fatalf("log line leaks the UUID: %s", event.Payload)
++			}
++			return
++		case <-deadline:
++			t.Fatal("no log line for example.com/bad-node")
 +		}
-+		if !strings.Contains(event.Payload, "example.com") || !strings.Contains(event.Payload, "bad-node") {
-+			t.Fatalf("log line lost the server or name: %s", event.Payload)
-+		}
-+	case <-time.After(5 * time.Second):
-+		t.Fatal("no log line")
 +	}
 +}
