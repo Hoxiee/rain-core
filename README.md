@@ -42,6 +42,7 @@ generated against one mihomo commit and do not apply to another.
 
 - `v1.19.34-rain.1` — the first rain-core release on mihomo `v1.19.34`.
 - `v1.19.34-rain.2` — a later release on the same base, with fixes or new patches.
+- `v1.19.34-rain.3` — Xray import validation, IP protocol rules, a gofmt-clean series and the CI matrix.
 - `v1.19.35-rain.1` — a new base; the revision counter restarts.
 
 A release candidate is `v1.19.34-rain.2-rc.1`. This is not plain semver precedence: the `-rain.N`
