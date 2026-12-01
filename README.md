@@ -150,9 +150,9 @@ the documented errors, and the goroutine count must return to its pre-run baseli
 
 | Profile | Patches | Contents |
 |---|---:|---|
-| `core` | 53 | xray 50 + diagnostics 3 |
-| `flclash` | 55 | core + FlClash host 1 + feature.Android adaptation 1 |
-| `reclash` | 76 | flclash + ReClash 21 |
+| `core` | 64 | xray 61 + diagnostics 3 |
+| `flclash` | 66 | core + FlClash host 1 + feature.Android adaptation 1 |
+| `reclash` | 89 | flclash + ReClash 23 |
 
 `core` is independently usable by any mihomo host. `flclash` keeps the FlClash contract. `reclash`
 is what the ReClash application consumes.
@@ -260,8 +260,12 @@ The former `feat: support ReClash` commit is one concern per patch:
   keep the older mihomo parrots.
 - **Share links** — `pqv` → `reality-opts.mldsa65-verify`, `vcn` → `name-cert-verify`,
   `?serverDescription=` after the remark, the full `fm` finalmask block for VLESS and Trojan
-  (not just the fragment mask), and Trojan REALITY links (`pbk`, `sid`, `pqv`). UDP masks are
-  kept only for VLESS over XHTTP with `alpn: h3`.
+  (not just the fragment mask), Xray's `password` alias for the REALITY key, and Trojan REALITY
+  links (`pbk`, `sid`, `pqv`). UDP masks are kept only for VLESS over XHTTP with `alpn: h3`.
+  `xray/0072` validates a pasted link before the Core sees it: REALITY needs a usable key and
+  `sid`/`pqv` shape, REALITY parameters without `security=reality` are rejected instead of
+  ignored, unsupported transports (quic/kcp) are skipped rather than dialed as TCP, and the
+  SS, TUIC, VMess and HTTP/SOCKS fields map to the keys the outbounds actually read.
 - **XHTTP** — default uplink data key, per-direction read/write deadlines, pipelined packet-up
   uploads with an 8-seq window, and the HTTP/2 flow governor (`h2-flow` / `h2-flow-control`).
 - **mux.cool** — VLESS Mux.Cool and XUDP client with carrier limits; a draining carrier
@@ -269,7 +273,8 @@ The former `feat: support ReClash` commit is one concern per patch:
 - **protocol rules** — Xray's routing `protocol` matcher: `tls`, `http` and `quic` from the
   domain sniffers, `bittorrent` from TCP handshake, uTP and UDP tracker detection. The sniffer
   records the protocol before routing; the ReClash converter enables the sniffers a profile's
-  rules need.
+  rules need. `xray/0073` classifies an HTTP request whose Host is an IP literal, and runs the
+  protocol-only pass for a pure-IP destination when `override-destination` is off.
 - **udp-443** — per-proxy and provider-override QUIC rejection.
 - **providers** — `fallback-urls` for HTTP proxy and rule providers.
 - **health checks** — `ping-config` with a destination check, sampling, and screen-aware scheduling.
@@ -295,11 +300,38 @@ Deliberately left out until they have a product reason and a tested integration:
 
 - desync outbounds (ClashFest 0015–0022);
 - proxy groups of type `chain` (ClashFest 0005);
-- Prizrak's `smart` group, XHTTP `h2-flow`, QUIC parrots, mKCP and the server-side roles of
-  mux.cool, finalmask, XDRIVE and REALITY.
+- Prizrak's `smart` group, QUIC parrots, mKCP and the server-side roles of mux.cool, finalmask,
+  XDRIVE and REALITY. XHTTP `h2-flow` and `h2-flow-control` are already in the series
+  (`reclash/0016`).
 
 They can be added as new layers without changing the base. The split `reclash` layer also drops
 the former fork's comment-only edit to `component/process/process.go`; it had no behavior.
+
+## Verification
+
+`tool/rain_lab/` in the ReClash repository is the reproducible lab for the
+import paths and the Xray surfaces. It generates ephemeral keys and peer configs, starts stock Xray
+26.11.9 and sing-box 1.13 peers, converts a subscription corpus through the
+Dart importer, and drives every node through the Core's own
+parse/apply/listener path. A node passes only when TCP returns
+`200 RAIN-ORIGIN-OK` and UDP returns the echo payload.
+
+```bash
+SINGBOX_BIN=/path/to/sing-box python3 tool/rain_lab/run.py all
+```
+
+Last run: 26 live nodes (VLESS tcp/tls/REALITY/ML-DSA/Vision/ws/wss/grpc/xhttp/
+httpupgrade, VMess, Trojan, Shadowsocks 2022, Hysteria2, TUIC, AnyTLS, ECH,
+Xray JSON and sing-box JSON), 5 adversarial links rejected with the correct
+security flag, and 3 format paths. `tool/rain_lab/RESULTS.md` records the
+matrix, the defects it closed, and the peer constraints (REALITY ML-DSA needs a
+cover certificate larger than 3500 bytes of DER; ECH public names need a dot;
+Xray 26.11.9 has no hysteria2 inbound).
+
+The separate real-peer audit also covered XHTTP h2/h3 modes, download-settings,
+`h2-flow`, fragment-opts, `xudp-proxy-udp443` policies, MASQUE, WireGuard and
+the protocol rules; those configs and raw logs are described in
+`tool/rain_lab/RESULTS.md`.
 
 ## Consuming from ReClash
 

@@ -57,6 +57,9 @@ xray/0066-muxcool-carrier-lifecycle.patch
 xray/0067-masque-address-parity.patch
 xray/0068-openvpn-subject-exact.patch
 xray/0070-freedom-outbound.patch
+xray/0071-share-link-reality-password.patch
+xray/0072-share-link-validation.patch
+xray/0073-protocol-rule-ip-destination.patch
 diagnostics/0001-probe-error-details.patch
 diagnostics/0002-proxy-transfer-test.patch
 diagnostics/0003-proxy-transfer-export.patch

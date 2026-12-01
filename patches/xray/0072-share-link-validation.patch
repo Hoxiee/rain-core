@@ -1,0 +1,416 @@
+rain-core: xray/0072-share-link-validation
+
+Harden the pasted-link route against links the Core would otherwise apply
+with weaker transport or reject as a whole profile: REALITY without a
+usable key, REALITY fields outside security=reality, unsupported VLESS
+transports, and the SS/TUIC/VMess/HTTP fields the Core already supports.
+
+--- a/common/convert/v.go
++++ b/common/convert/v.go
+@@ -26,6 +26,9 @@
+ 	proxy["uuid"] = url.User.Username()
+ 	proxy["udp"] = true
+ 	tls := strings.ToLower(query.Get("security"))
++	if err := validateRealityLink(tls, query); err != nil {
++		return err
++	}
+ 	if strings.HasSuffix(tls, "tls") || tls == "reality" {
+ 		proxy["tls"] = true
+ 		if fingerprint := query.Get("fp"); fingerprint == "" {
+@@ -74,7 +77,7 @@
+ 		proxy["xudp"] = true
+ 	}
+ 
+-	network := strings.ToLower(query.Get("type"))
++	network := normalizeNetwork(query.Get("type"))
+ 	if network == "" {
+ 		network = "tcp"
+ 	}
+@@ -84,6 +87,9 @@
+ 	} else if network == "http" {
+ 		network = "h2"
+ 	}
++	if !supportedVlessNetwork(network) {
++		return fmt.Errorf("unsupported transport %q", network)
++	}
+ 	proxy["network"] = network
+ 	switch network {
+ 	case "tcp":
+--- a/common/convert/converter.go
++++ b/common/convert/converter.go
+@@ -53,7 +53,7 @@
+ 			if alpn := query.Get("alpn"); alpn != "" {
+ 				hysteria["alpn"] = strings.Split(alpn, ",")
+ 			}
+-			hysteria["auth_str"] = query.Get("auth")
++			hysteria["auth-str"] = query.Get("auth")
+ 			hysteria["protocol"] = query.Get("protocol")
+ 			up := query.Get("up")
+ 			down := query.Get("down")
+@@ -155,6 +155,11 @@
+ 			if udpRelayMode := query.Get("udp_relay_mode"); udpRelayMode != "" {
+ 				tuic["udp-relay-mode"] = udpRelayMode
+ 			}
++			insecure := query.Get("allow_insecure")
++			if insecure == "" {
++				insecure = query.Get("insecure")
++			}
++			tuic["skip-cert-verify"], _ = strconv.ParseBool(insecure)
+ 
+ 			proxies = append(proxies, tuic)
+ 
+@@ -165,6 +170,11 @@
+ 			}
+ 
+ 			query := urlTrojan.Query()
++			security := strings.ToLower(query.Get("security"))
++			if err := validateRealityLink(security, query); err != nil {
++				log.Warnln("skip trojan link to %s (%s): %s", urlTrojan.Host, urlTrojan.Fragment, err.Error())
++				continue
++			}
+ 
+ 			trojan := make(map[string]any, 20)
+ 			applyName(trojan, names, urlTrojan.Fragment)
+@@ -183,6 +193,10 @@
+ 			}
+ 
+ 			network := strings.ToLower(query.Get("type"))
++			if network != "" && !validTrojanNetwork(network) {
++				log.Warnln("skip trojan link to %s (%s): unsupported transport %q", urlTrojan.Host, urlTrojan.Fragment, network)
++				continue
++			}
+ 			if network != "" {
+ 				trojan["network"] = network
+ 			}
+@@ -303,9 +317,9 @@
+ 			if jsonDc.Decode(&values) != nil {
+ 				continue
+ 			}
+-			tempName, ok := values["ps"].(string)
+-			if !ok {
+-				continue
++			tempName, _ := values["ps"].(string)
++			if tempName == "" {
++				tempName = fmt.Sprintf("%v:%v", values["add"], values["port"])
+ 			}
+ 			name := uniqueName(names, tempName)
+ 			vmess := make(map[string]any, 20)
+@@ -355,7 +369,19 @@
+ 					vmess["alpn"] = strings.Split(alpn, ",")
+ 				}
+ 			}
++			if fp, ok := values["fp"].(string); ok && fp != "" {
++				vmess["client-fingerprint"] = fp
++			}
++			if insecure, ok := values["allowInsecure"].(bool); ok {
++				vmess["skip-cert-verify"] = insecure
++			} else if insecure, ok := values["allowInsecure"].(string); ok {
++				vmess["skip-cert-verify"], _ = strconv.ParseBool(insecure)
++			}
+ 
++			if !validVmessNetwork(network) {
++				log.Warnln("skip vmess link to %v (%s): unsupported transport %q", values["add"], tempName, network)
++				continue
++			}
+ 			switch network {
+ 			case "http":
+ 				headers := make(map[string]any)
+@@ -457,19 +483,27 @@
+ 				password  string
+ 			)
+ 			cipher = cipherRaw
+-			if password, found = urlSS.User.Password(); !found {
+-				dcBuf, err := base64.RawURLEncoding.DecodeString(cipherRaw)
+-				if err != nil {
+-					dcBuf, _ = enc.DecodeString(cipherRaw)
++			havePassword := false
++			if unescaped, err := url.PathUnescape(urlSS.User.String()); err == nil {
++				if cutCipher, cutPassword, cut := strings.Cut(unescaped, ":"); cut {
++					cipher, password, havePassword = cutCipher, cutPassword, true
+ 				}
+-				cipher, password, found = strings.Cut(string(dcBuf), ":")
+-				if !found {
+-					continue
+-				}
+-				err = VerifyMethod(cipher, password)
+-				if err != nil {
+-					dcBuf, _ = encRaw.DecodeString(cipherRaw)
++			}
++			if !havePassword {
++				if password, found = urlSS.User.Password(); !found {
++					dcBuf, err := base64.RawURLEncoding.DecodeString(cipherRaw)
++					if err != nil {
++						dcBuf, _ = enc.DecodeString(cipherRaw)
++					}
+ 					cipher, password, found = strings.Cut(string(dcBuf), ":")
++					if !found {
++						continue
++					}
++					err = VerifyMethod(cipher, password)
++					if err != nil {
++						dcBuf, _ = encRaw.DecodeString(cipherRaw)
++						cipher, password, found = strings.Cut(string(dcBuf), ":")
++					}
+ 				}
+ 			}
+ 
+@@ -621,7 +655,12 @@
+ 			socks["port"] = portStr
+ 			socks["username"] = username
+ 			socks["password"] = password
+-			socks["skip-cert-verify"] = true
++			query := link.Query()
++			insecure := query.Get("insecure")
++			if insecure == "" {
++				insecure = query.Get("allowInsecure")
++			}
++			socks["skip-cert-verify"], _ = strconv.ParseBool(insecure)
+ 			if scheme == "https" {
+ 				socks["tls"] = true
+ 			}
+--- a/common/convert/fragment_test.go
++++ b/common/convert/fragment_test.go
+@@ -12,7 +12,7 @@
+ 
+ func TestConvertsVlessFinalMaskBlock(t *testing.T) {
+ 	fm := `{"tcp":[{"type":"header-custom","settings":{}},{"type":"fragment","settings":{"packets":"tlshello","length":"10-20","delay":0,"maxSplit":"5-9"}}]}`
+-	link := "vless://11111111-2222-3333-4444-555555555555@example.com:2053?security=reality&pbk=key&sid=ab&sni=example.com&fp=chrome&type=tcp&fm=" + url.QueryEscape(fm) + "#n"
++	link := "vless://11111111-2222-3333-4444-555555555555@example.com:2053?security=reality&pbk=ppQ9FwLrLIa0AOrp1WvcyiaQ37vg2WSy_CD4bIdiTUw&sid=ab&sni=example.com&fp=chrome&type=tcp&fm=" + url.QueryEscape(fm) + "#n"
+ 	proxies, err := ConvertsV2Ray([]byte(link))
+ 	require.NoError(t, err)
+ 	require.Len(t, proxies, 1)
+--- a/common/convert/converter_test.go
++++ b/common/convert/converter_test.go
+@@ -208,7 +208,6 @@
+ 		{"false", "&support-x25519mlkem768=false", publicKey, false},
+ 		{"zero", "&support-x25519mlkem768=0", publicKey, false},
+ 		{"invalid", "&support-x25519mlkem768=invalid", publicKey, nil},
+-		{"no-public-key", "&support-x25519mlkem768=true", "", nil},
+ 	}
+ 	for _, scheme := range []string{"vless", "vmess"} {
+ 		for _, tt := range tests {
+--- /dev/null
++++ b/common/convert/link_validation.go
+@@ -0,0 +1,115 @@
++package convert
++
++// ReClash core patch: the share-link route validates the values it would
++// otherwise hand to the Core unmodified. A pasted REALITY link without a key
++// used to become plain TLS, and a malformed key or transport used to fail the
++// whole assembled profile in the Core instead of only its own line.
++
++import (
++	"encoding/base64"
++	"encoding/hex"
++	"errors"
++	"net/url"
++	"strings"
++)
++
++func decodeAnyBase64(value string) ([]byte, bool) {
++	for _, encoding := range []*base64.Encoding{
++		base64.RawURLEncoding,
++		base64.URLEncoding,
++		base64.RawStdEncoding,
++		base64.StdEncoding,
++	} {
++		if decoded, err := encoding.DecodeString(value); err == nil {
++			return decoded, true
++		}
++	}
++	return nil, false
++}
++
++func validRealityPublicKey(value string) bool {
++	decoded, ok := decodeAnyBase64(value)
++	return ok && len(decoded) == 32
++}
++
++func validRealityShortID(value string) bool {
++	decoded, err := hex.DecodeString(value)
++	return err == nil && len(decoded) <= 8
++}
++
++func validRealityMldsa65(value string) bool {
++	decoded, ok := decodeAnyBase64(value)
++	return ok && len(decoded) == 1952
++}
++
++// validateRealityLink keeps REALITY from silently degrading: a link that asks
++// for REALITY must carry a usable key, and REALITY parameters without
++// security=reality are rejected instead of being ignored.
++func validateRealityLink(security string, query url.Values) error {
++	publicKey := query.Get("pbk")
++	if publicKey == "" {
++		publicKey = query.Get("password")
++	}
++	shortID := query.Get("sid")
++	mldsa := query.Get("pqv")
++	hasRealityField := publicKey != "" || shortID != "" || mldsa != ""
++	if security != "reality" {
++		if hasRealityField {
++			return errors.New("REALITY parameters require security=reality")
++		}
++		return nil
++	}
++	if publicKey == "" {
++		return errors.New("REALITY requires pbk or password")
++	}
++	if !validRealityPublicKey(publicKey) {
++		return errors.New("invalid REALITY public key")
++	}
++	if shortID != "" && !validRealityShortID(shortID) {
++		return errors.New("invalid REALITY short id")
++	}
++	if mldsa != "" && !validRealityMldsa65(mldsa) {
++		return errors.New("invalid REALITY ML-DSA-65 public key")
++	}
++	return nil
++}
++
++func supportedVlessNetwork(network string) bool {
++	switch network {
++	case "tcp", "http", "h2", "ws", "httpupgrade", "grpc", "xhttp", "splithttp":
++		return true
++	}
++	return false
++}
++
++func validNetwork(network string) bool {
++	switch network {
++	case "", "tcp", "http", "h2", "ws", "httpupgrade", "grpc", "xhttp", "splithttp":
++		return true
++	}
++	return false
++}
++
++func normalizeNetwork(network string) string {
++	network = strings.ToLower(network)
++	if network == "splithttp" {
++		return "xhttp"
++	}
++	return network
++}
++
++func validTrojanNetwork(network string) bool {
++	switch network {
++	case "tcp", "ws", "httpupgrade", "grpc", "http", "h2":
++		return true
++	}
++	return false
++}
++
++func validVmessNetwork(network string) bool {
++	switch network {
++	case "", "tcp", "ws", "httpupgrade", "grpc", "http", "h2":
++		return true
++	}
++	return false
++}
+--- /dev/null
++++ b/common/convert/link_validation_test.go
+@@ -0,0 +1,104 @@
++package convert_test
++
++import (
++	"encoding/base64"
++	"testing"
++
++	"github.com/metacubex/mihomo/adapter"
++	. "github.com/metacubex/mihomo/common/convert"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++const linkTestUUID = "b831381d-6324-4d53-ad4f-8cda48b30811"
++const linkTestKey = "ppQ9FwLrLIa0AOrp1WvcyiaQ37vg2WSy_CD4bIdiTUw"
++
++func convertOne(t *testing.T, link string) map[string]any {
++	t.Helper()
++	proxies, err := ConvertsV2Ray([]byte(link))
++	require.NoError(t, err)
++	require.Len(t, proxies, 1)
++	return proxies[0]
++}
++
++func TestRealityLinkRequiresAKey(t *testing.T) {
++	links := []string{
++		"vless://" + linkTestUUID + "@example.com:443?security=reality&sni=example.com&fp=chrome&sid=ab#missing",
++		"vless://" + linkTestUUID + "@example.com:443?security=reality&sni=example.com&fp=chrome&pbk=short&sid=ab#bad-key",
++		"vless://" + linkTestUUID + "@example.com:443?security=reality&sni=example.com&fp=chrome&pbk=" + linkTestKey + "&sid=xyz#bad-sid",
++		"vless://" + linkTestUUID + "@example.com:443?security=none&sni=example.com&pbk=" + linkTestKey + "&sid=ab#key-without-reality",
++		"vless://" + linkTestUUID + "@example.com:443?security=tls&sni=example.com&pbk=" + linkTestKey + "&sid=ab#key-with-tls",
++	}
++	for _, link := range links {
++		proxies, _ := ConvertsV2Ray([]byte(link))
++		assert.Empty(t, proxies, link)
++	}
++}
++
++func TestTrojanRealityRequiresAKey(t *testing.T) {
++	for _, link := range []string{
++		"trojan://pass@example.com:443?security=reality&sni=example.com&fp=chrome&sid=ab#missing",
++		"trojan://pass@example.com:443?sni=example.com&pbk=" + linkTestKey + "&sid=ab#key-without-reality",
++	} {
++		proxies, _ := ConvertsV2Ray([]byte(link))
++		assert.Empty(t, proxies, link)
++	}
++}
++
++func TestValidRealityLinkStillConverts(t *testing.T) {
++	p := convertOne(t, "vless://"+linkTestUUID+"@example.com:443?security=reality&sni=example.com&fp=chrome&password="+linkTestKey+"&sid=ab#ok")
++	assert.Equal(t, map[string]any{"public-key": linkTestKey, "short-id": "ab"}, p["reality-opts"])
++	_, err := adapter.ParseProxy(p)
++	require.NoError(t, err)
++
++	trojan := convertOne(t, "trojan://pass@example.com:443?security=reality&sni=example.com&fp=chrome&pbk="+linkTestKey+"&sid=ab#ok")
++	assert.Equal(t, map[string]any{"public-key": linkTestKey, "short-id": "ab"}, trojan["reality-opts"])
++}
++
++func TestUnsupportedTransportsAreSkipped(t *testing.T) {
++	for _, link := range []string{
++		"vless://" + linkTestUUID + "@example.com:443?security=none&type=quic#quic",
++		"vless://" + linkTestUUID + "@example.com:443?security=none&type=kcp#kcp",
++	} {
++		proxies, _ := ConvertsV2Ray([]byte(link))
++		assert.Empty(t, proxies, link)
++	}
++	p := convertOne(t, "vless://"+linkTestUUID+"@example.com:443?security=none&type=splithttp&path=%2Fx#split")
++	assert.Equal(t, "xhttp", p["network"])
++	assert.Equal(t, map[string]any{"path": "/x"}, p["xhttp-opts"])
++}
++
++func TestHysteriaUsesTheParserKey(t *testing.T) {
++	p := convertOne(t, "hysteria://example.com:443?auth=rain&peer=example.com&insecure=1#hy1")
++	assert.Equal(t, "rain", p["auth-str"])
++	assert.NotContains(t, p, "auth_str")
++}
++
++func TestTuicHonoursAllowInsecure(t *testing.T) {
++	p := convertOne(t, "tuic://"+linkTestUUID+":pass@example.com:443?sni=example.com&allow_insecure=1#tuic")
++	assert.Equal(t, true, p["skip-cert-verify"])
++}
++
++func TestSocksDoesNotSkipVerificationByDefault(t *testing.T) {
++	p := convertOne(t, "socks5://user:pass@example.com:1080#socks")
++	assert.NotEqual(t, true, p["skip-cert-verify"])
++	p = convertOne(t, "socks5://user:pass@example.com:1080?insecure=1#socks")
++	assert.Equal(t, true, p["skip-cert-verify"])
++}
++
++func TestVmessAcceptsMissingPSAndKeepsFingerprint(t *testing.T) {
++	body := `{"v":"2","add":"example.com","port":"443","id":"` + linkTestUUID + `","aid":"0","net":"ws","path":"/ws","tls":"tls","fp":"chrome","allowInsecure":true}`
++	p := convertOne(t, "vmess://"+base64.StdEncoding.EncodeToString([]byte(body)))
++	assert.Equal(t, "example.com:443", p["name"])
++	assert.Equal(t, "chrome", p["client-fingerprint"])
++	assert.Equal(t, true, p["skip-cert-verify"])
++	_, err := adapter.ParseProxy(p)
++	require.NoError(t, err)
++}
++
++func TestShadowsocksPercentEncodedUserinfo(t *testing.T) {
++	p := convertOne(t, "ss://aes-128-gcm%3Arain%2Bpass%2F1%3D@example.com:443#ss")
++	assert.Equal(t, "aes-128-gcm", p["cipher"])
++	assert.Equal(t, "rain+pass/1=", p["password"])
++}
