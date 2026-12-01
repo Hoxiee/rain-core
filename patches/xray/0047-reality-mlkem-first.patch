@@ -18,7 +18,7 @@ index cacd4631..bf0184e0 100644
  var (
  	realityMLKEMPolicy atomic.Int32
 -	realityMLKEMFirst  atomic.Bool
-+	realityMLKEMFirst = func() atomic.Bool {
++	realityMLKEMFirst  = func() atomic.Bool {
 +		var first atomic.Bool
 +		first.Store(true)
 +		return first

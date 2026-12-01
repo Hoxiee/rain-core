@@ -80,16 +80,16 @@ that say “ClashFest core patch 0027” still point at the right source.
 The target is any mihomo git checkout at the pinned base. The default profile is `reclash`:
 
 ```bash
-tool/patch.sh apply ../ReClash/core/mihomo --profile reclash
+tool/patch.sh apply ../mihomo --profile reclash
 ```
 
 Other commands and profiles:
 
 ```bash
 tool/patch.sh list   --profile core
-tool/patch.sh status ../ReClash/core/mihomo --profile flclash
-tool/patch.sh check  ../ReClash/core/mihomo --profile core
-tool/patch.sh revert ../ReClash/core/mihomo --profile reclash
+tool/patch.sh status ../mihomo --profile flclash
+tool/patch.sh check  ../mihomo --profile core
+tool/patch.sh revert ../mihomo --profile reclash
 ```
 
 `apply` uses plain `git apply`. It skips patches that are already applied and stops at the first
@@ -106,6 +106,7 @@ tool/test.sh --profile core
 tool/test.sh --profile flclash
 tool/test.sh --profile reclash
 tool/test.sh --profile reclash --keep   # leave the checkout for inspection
+tool/test.sh --profile core --build     # also compile every patched package
 ```
 
 The packages are listed in `tool/packages.txt`. The build uses `with_gvisor`, the tag ReClash
@@ -117,11 +118,12 @@ the base, applies the `core` profile and runs `TestXrayInterop`:
 
 ```bash
 tool/xray_interop.sh
-tool/xray_interop.sh --target ../ReClash/core/.mihomo   # existing core-profile checkout
+tool/xray_interop.sh --target ../ReClash/core/mihomo   # existing core-profile checkout
 ```
 
-CI runs the same script in the `interop` job. Without `MIHOMO_XRAY_BIN` the Go test skips with an
-explicit message, so a normal `tool/test.sh` run stays self-contained.
+CI runs the profile matrix with `--build` on the `core` profile and the same interop script in a
+separate job. Both reject a tag whose commit differs from `base.env`. Without `MIHOMO_XRAY_BIN`
+the Go test skips with an explicit message, so a normal `tool/test.sh` run stays self-contained.
 
 The mux.cool fault suite is part of every run and stays under five seconds.
 `transport/muxcool/fault_carrier_test.go` wraps the carrier in a `net.Conn` that injects latency,
@@ -335,19 +337,31 @@ the protocol rules; those configs and raw logs are described in
 
 ## Consuming from ReClash
 
-1. Pin `core/mihomo` to the tag in `base.env`.
-2. Apply the ReClash profile in the build setup, before the Go build:
-   `tool/patch.sh apply core/mihomo --profile reclash`.
-3. Revert it before `git checkout`/`clean` of the submodule:
-   `tool/patch.sh revert core/mihomo --profile reclash`.
-4. Add the module the REALITY patch imports to the **application** module, not the submodule:
+ReClash keeps the two source trees beside the application module:
 
-   ```
-   require github.com/metacubex/mldsa v0.1.1
-   ```
+- `upstream/mihomo/` is the pristine mihomo submodule at `base.env`'s `MIHOMO_COMMIT`.
+- `rain-core/` is this patch series.
+- `core/mihomo/` is the generated, ignored checkout that the Go module builds. It is
+  cloned from `upstream/mihomo` and patched by `tool/mihomo.dart apply` with the
+  `reclash` profile before every build.
 
-   in `core/go.mod`, then sync `core/go.sum`.
-5. Keep `core/mihomo` clean in git. The applied profile is a build-tree state, not a commit.
+`core/go.mod` keeps the replace to that generated tree:
+
+```
+replace github.com/metacubex/mihomo => ./mihomo
+```
+
+Do not apply the series to `upstream/mihomo`; the submodule stays clean, and the
+build tool owns `core/mihomo`. The application module, not the submodule, carries
+the module the REALITY patch imports:
+
+```
+require github.com/metacubex/mldsa v0.1.1
+```
+
+The patch series is versioned independently. A host that consumes a release
+should pin the `rain-core` gitlink, keep `base.env` and `upstream/mihomo` in
+step, and let its own preparation step materialise the patched tree.
 
 The FlClash adaptation exists because FlClash replaces upstream's `cmfa` build-tag constant with
 `features.Android`; core keeps `features.CMFA`. If a host keeps `features.CMFA`, use the `core`

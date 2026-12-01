@@ -7,7 +7,7 @@
 # Without --target the script clones the pinned mihomo base into a temporary
 # directory, applies the core profile and runs the test there. With --target
 # it uses an existing checkout that already carries the core profile (for
-# example core/.mihomo in the ReClash tree).
+# example core/mihomo in the ReClash tree).
 #
 # XRAY_VERSION and XRAY_SHA256 pin the release; the checksum is verified
 # before the archive is extracted. Override them only together.
@@ -73,6 +73,11 @@ if [ -z "$target" ]; then
   created=$(mktemp -d)
   target="$created/mihomo"
   git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$MIHOMO_TAG" "$MIHOMO_URL" "$target"
+  head=$(git -C "$target" rev-parse HEAD)
+  [ "$head" = "$MIHOMO_COMMIT" ] || {
+    printf 'base mismatch: %s is %s, base.env pins %s\n' "$MIHOMO_TAG" "$head" "$MIHOMO_COMMIT" >&2
+    exit 1
+  }
   "$ROOT/tool/patch.sh" apply "$target" --profile core >/dev/null
 fi
 

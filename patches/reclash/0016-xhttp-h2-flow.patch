@@ -11,7 +11,8 @@ index 03f2205..4854488 100644
  	ScMinPostsIntervalMs string                 `proxy:"sc-min-posts-interval-ms,omitempty"`
 +	H2Flow               *xhttp.H2FlowOptions   `proxy:"h2-flow,omitempty"`
 +	H2FlowControl        bool                   `proxy:"h2-flow-control,omitempty"` // shorthand for h2-flow.enabled
- 	ReuseSettings        *XHTTPReuseSettings    `proxy:"reuse-settings,omitempty"` // aka XMUX
+-	ReuseSettings        *XHTTPReuseSettings    `proxy:"reuse-settings,omitempty"` // aka XMUX
++	ReuseSettings        *XHTTPReuseSettings    `proxy:"reuse-settings,omitempty"`  // aka XMUX
  	DownloadSettings     *XHTTPDownloadSettings `proxy:"download-settings,omitempty"`
  }
  

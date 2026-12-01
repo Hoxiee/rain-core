@@ -2,7 +2,7 @@
 # Apply a profile to a fresh mihomo checkout and run the packages it changes.
 #
 # Usage:
-#   tool/test.sh [--keep] [--profile NAME]
+#   tool/test.sh [--keep] [--profile NAME] [--build]
 #
 # The checkout is temporary; --keep prints its path and leaves it in place.
 # The profile defaults to $MIHOMO_PROFILE, then reclash.
@@ -14,16 +14,18 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
 profile=${MIHOMO_PROFILE:-reclash}
 keep=0
+build=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --keep) keep=1 ;;
+    --build) build=1 ;;
     --profile)
-      [ $# -ge 2 ] || { printf 'usage: %s [--keep] [--profile NAME]\n' "$0" >&2; exit 2; }
+      [ $# -ge 2 ] || { printf 'usage: %s [--keep] [--profile NAME] [--build]\n' "$0" >&2; exit 2; }
       profile=$2
       shift
       ;;
     *)
-      printf 'usage: %s [--keep] [--profile NAME]\n' "$0" >&2
+      printf 'usage: %s [--keep] [--profile NAME] [--build]\n' "$0" >&2
       exit 2
       ;;
   esac
@@ -41,11 +43,24 @@ cleanup() {
 trap cleanup EXIT
 
 git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$MIHOMO_TAG" "$MIHOMO_URL" "$tmp/mihomo"
+head=$(git -C "$tmp/mihomo" rev-parse HEAD)
+[ "$head" = "$MIHOMO_COMMIT" ] || {
+  printf 'base mismatch: %s is %s, base.env pins %s\n' "$MIHOMO_TAG" "$head" "$MIHOMO_COMMIT" >&2
+  exit 1
+}
 printf 'base: %s (%s), profile: %s\n' "$MIHOMO_TAG" "$MIHOMO_COMMIT" "$profile"
 "$ROOT/tool/patch.sh" apply "$tmp/mihomo" --profile "$profile" >/dev/null
 printf 'applied %d patches\n' "$("$ROOT/tool/patch.sh" list --profile "$profile" | wc -l)"
 
 cd "$tmp/mihomo"
+changed=$(git diff --name-only --diff-filter=ACM -- '*.go')
+if [ -n "$changed" ]; then
+  unformatted=$(printf '%s\n' "$changed" | xargs gofmt -l)
+  [ -z "$unformatted" ] || {
+    printf 'gofmt needed:\n%s\n' "$unformatted" >&2
+    exit 1
+  }
+fi
 # Patch 0006 imports metacubex/mldsa. The consuming application module carries
 # this requirement; the scratch checkout does the same here.
 go mod edit -require=github.com/metacubex/mldsa@v0.1.1
@@ -58,4 +73,7 @@ go test -tags with_gvisor -count=1 -timeout 600s $(cat "$ROOT/tool/packages.txt"
 # goroutines; repetition under the race detector is what catches a close that
 # only sometimes re-enters, or a session that leaks its goroutine.
 go test -race -count=20 -timeout 600s ./transport/muxcool/
+if [ "$build" -eq 1 ]; then
+  go build -tags with_gvisor ./...
+fi
 printf 'series ok\n'
