@@ -42,7 +42,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-cache=${XDG_CACHE_HOME:-$HOME/.cache}/mihomo-patches/xray
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/rain-core/xray
 xray_dir="$cache/Xray-linux-64-$xray_version"
 xray_bin="$xray_dir/xray"
 if [ ! -x "$xray_bin" ]; then
