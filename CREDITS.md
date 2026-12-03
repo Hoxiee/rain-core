@@ -55,7 +55,7 @@ kept wherever the source had them.
 
 ## ReClash
 
-- [Hoxiee/ReClash](https://github.com/Hoxiee/ReClash) — GPL-3.0. The application that consumes
+- [Hoxiee/RainClash](https://github.com/Hoxiee/RainClash) — GPL-3.0. The application that consumes
   this series and the source of the host-integration requirements. Patches 0044–0046 set the
   current-browser fingerprint defaults and complete the Xray share-link conversion; 0045–0046
   adapt the Prizrak converter to the ClashFest finalmask port.

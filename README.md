@@ -1,6 +1,6 @@
 # Rain Core
 
-The official mihomo core of [ReClash](https://github.com/Hoxiee/ReClash): a patch series that turns
+The official mihomo core of [ReClash](https://github.com/Hoxiee/RainClash): a patch series that turns
 a clean [mihomo](https://github.com/MetaCubeX/mihomo) checkout into the proxy engine the
 application ships. It is built for ReClash and usable by any mihomo host through its `core`
 profile; the upstream tree stays unmodified and every behaviour is a numbered, reviewable patch
