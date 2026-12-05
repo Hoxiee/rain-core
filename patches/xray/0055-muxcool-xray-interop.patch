@@ -1,5 +1,5 @@
 rain-core: xray/0055-muxcool-xray-interop
-Source: ReClash test on top of xray/0037 (GPL-3.0).
+Source: RainClash test on top of xray/0037 (GPL-3.0).
 
 Add a real Xray-core interop test, gated by MIHOMO_XRAY_BIN. It starts a
 pinned Xray VLESS inbound (plain, TLS 1.3 and Vision) with a freedom outbound

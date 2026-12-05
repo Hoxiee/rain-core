@@ -1,5 +1,5 @@
 rain-core: xray/0058-muxcool-dial-retry-contract
-Source: ReClash test fix on top of xray/0051 and xray/0057 (GPL-3.0).
+Source: RainClash test fix on top of xray/0051 and xray/0057 (GPL-3.0).
 
 Three mux.cool tests still assumed that the initiating DialContext always
 observes the first carrier dial error. 0051 intentionally retries the first

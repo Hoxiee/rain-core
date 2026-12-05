@@ -1,5 +1,5 @@
 rain-core: xray/0051-muxcool-pool-lifecycle
-Source: ReClash fix on top of xray/0037 (GPL-3.0).
+Source: RainClash fix on top of xray/0037 (GPL-3.0).
 
 The shared carrier dial inherited the context of whichever caller happened to
 start it, so one request timing out aborted the carrier that every other

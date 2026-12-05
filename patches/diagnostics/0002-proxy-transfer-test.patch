@@ -1,5 +1,5 @@
 rain-core: diagnostics/0002-proxy-transfer-test
-Source: ClashFest core patch 0024 (GPL-3.0); the router hunk was adapted because ReClash does not carry the desync routes, and the test helper is local.
+Source: ClashFest core patch 0024 (GPL-3.0); the router hunk was adapted because RainClash does not carry the desync routes, and the test helper is local.
 
 diff --git a/hub/route/proxies.go b/hub/route/proxies.go
 index d90595a..f5db5b2 100644

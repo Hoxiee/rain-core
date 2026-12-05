@@ -1,5 +1,5 @@
-rain-core: reclash/0008-site-lock
-Source: Hoxiee/mihomo 5635c762 (GPL-3.0), split from the ReClash core fork.
+rain-core: rainclash/0008-site-lock
+Source: Hoxiee/mihomo 5635c762 (GPL-3.0), split from the RainClash core fork.
 
 diff --git a/tunnel/patch.go b/tunnel/patch.go
 index 99b9d9d..4d6c9b0 100644

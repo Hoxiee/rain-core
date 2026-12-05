@@ -1,5 +1,5 @@
-rain-core: reclash/0009-direct-split
-Source: Hoxiee/mihomo 5635c762 (GPL-3.0), split from the ReClash core fork.
+rain-core: rainclash/0009-direct-split
+Source: Hoxiee/mihomo 5635c762 (GPL-3.0), split from the RainClash core fork.
 
 diff --git a/tunnel/patch.go b/tunnel/patch.go
 index 4d6c9b0..33a9186 100644
@@ -11,7 +11,7 @@ index 4d6c9b0..33a9186 100644
  }
 +
 +// DirectSplitHook lets the host send a connection an explicit DIRECT rule
-+// matched through another proxy, by name; empty keeps it direct. ReClash uses
++// matched through another proxy, by name; empty keeps it direct. RainClash uses
 +// it where direct access to home sites is lost. It runs on every such match,
 +// under the config lock, and must not block.
 +var DirectSplitHook func(metadata *C.Metadata) string

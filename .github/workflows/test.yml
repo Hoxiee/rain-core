@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        profile: [core, flclash, reclash]
+        profile: [core, flclash, rainclash]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

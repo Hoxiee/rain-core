@@ -1,5 +1,5 @@
-rain-core: reclash/0004-provider-health-scheduling
-Source: Hoxiee/mihomo 5635c762 (GPL-3.0), split from the ReClash core fork.
+rain-core: rainclash/0004-provider-health-scheduling
+Source: Hoxiee/mihomo 5635c762 (GPL-3.0), split from the RainClash core fork.
 
 diff --git a/adapter/provider/healthcheck.go b/adapter/provider/healthcheck.go
 index 822a00d..0ec7157 100644

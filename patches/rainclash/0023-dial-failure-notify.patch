@@ -1,5 +1,5 @@
-rain-core: reclash/0023-dial-failure-notify
-Source: Hoxiee/mihomo 5635c762 (GPL-3.0), split from the ReClash core fork.
+rain-core: rainclash/0023-dial-failure-notify
+Source: Hoxiee/mihomo 5635c762 (GPL-3.0), split from the RainClash core fork.
 
 diff --git a/tunnel/patch.go b/tunnel/patch.go
 --- a/tunnel/patch.go

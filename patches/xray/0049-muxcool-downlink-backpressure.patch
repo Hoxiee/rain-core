@@ -1,5 +1,5 @@
 rain-core: xray/0049-muxcool-downlink-backpressure
-Source: ReClash fix on top of xray/0037 (GPL-3.0).
+Source: RainClash fix on top of xray/0037 (GPL-3.0).
 
 The carrier read loop feeds every session on one physical connection. A TCP
 consumer that stopped reading filled the 16-frame channel and blocked that

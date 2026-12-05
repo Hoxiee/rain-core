@@ -1,5 +1,5 @@
 rain-core: xray/0057-muxcool-soak-fault-injection
-Source: ReClash test on top of xray/0049-0056 (GPL-3.0).
+Source: RainClash test on top of xray/0049-0056 (GPL-3.0).
 
 The hardening series fixed the mux.cool transport but had no test that could
 produce the failures it fixes on demand: no fault-injecting carrier, no soak,

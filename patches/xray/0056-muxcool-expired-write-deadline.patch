@@ -1,5 +1,5 @@
 rain-core: xray/0056-muxcool-expired-write-deadline
-Source: ReClash review fix on top of xray/0050 and xray/0054 (GPL-3.0).
+Source: RainClash review fix on top of xray/0050 and xray/0054 (GPL-3.0).
 
 The uncontended write fast path took the token before checking the caller's
 deadline. A deadline that had already expired then reached the physical write,

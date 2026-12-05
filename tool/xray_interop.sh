@@ -7,7 +7,7 @@
 # Without --target the script clones the pinned mihomo base into a temporary
 # directory, applies the core profile and runs the test there. With --target
 # it uses an existing checkout that already carries the core profile (for
-# example core/mihomo in the ReClash tree).
+# example core/mihomo in the RainClash tree).
 #
 # XRAY_VERSION and XRAY_SHA256 pin the release; the checksum is verified
 # before the archive is extracted. Override them only together.

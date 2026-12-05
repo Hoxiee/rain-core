@@ -1,5 +1,5 @@
-rain-core: reclash/0021-ping-loop-safety
-Source: ReClash review (2026-11-25); fix health-check scheduling hazards.
+rain-core: rainclash/0021-ping-loop-safety
+Source: RainClash review (2026-11-25); fix health-check scheduling hazards.
 
 diff --git a/adapter/provider/healthcheck.go b/adapter/provider/healthcheck.go
 index 6fa53ba1..7d25c6c7 100644

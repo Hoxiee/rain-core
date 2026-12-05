@@ -1,5 +1,5 @@
 rain-core: xray/0050-muxcool-write-deadlines
-Source: ReClash fix on top of xray/0037 (GPL-3.0).
+Source: RainClash fix on top of xray/0037 (GPL-3.0).
 
 A peer that stopped reading could pin the carrier write turn forever: every
 session queued behind writeMu, and Close waited on an End frame behind the

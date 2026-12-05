@@ -1,5 +1,5 @@
-rain-core: reclash/0002-proxy-metadata
-Source: Hoxiee/mihomo 5635c762 (GPL-3.0), split from the ReClash core fork.
+rain-core: rainclash/0002-proxy-metadata
+Source: Hoxiee/mihomo 5635c762 (GPL-3.0), split from the RainClash core fork.
 
 diff --git a/adapter/adapter.go b/adapter/adapter.go
 

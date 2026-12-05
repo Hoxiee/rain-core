@@ -11,7 +11,7 @@ index cacd4631..bf0184e0 100644
  // RealityMLKEMFirst is the first guess in Auto mode for a server not seen yet.
 -// Classic first keeps the historical behaviour; the memo flips it after one
 -// failure against a server that insists on the hybrid key share.
-+// Xray builds from 26.9.8 on reject a classic ClientHello, and current ReClash
++// Xray builds from 26.9.8 on reject a classic ClientHello, and current RainClash
 +// defaults (Chrome 155, Firefox 160) already send the hybrid share. Starting
 +// with X25519MLKEM768 avoids a failed handshake on those nodes; the memo flips
 +// to classic after one failure against an older server.

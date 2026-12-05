@@ -1,7 +1,7 @@
-rain-core: reclash/0022-freedom-metadata
-Source: ReClash proxy metadata and DNS initiator attribution.
+rain-core: rainclash/0022-freedom-metadata
+Source: RainClash proxy metadata and DNS initiator attribution.
 Keep freedom's diversity fingerprint and direct DNS initiator attribution
-when the proxy is built on the ReClash host layer. Core keeps the outbound
+when the proxy is built on the RainClash host layer. Core keeps the outbound
 free of host-only resolver and metadata fields.
 
 diff --git a/adapter/outbound/freedom.go b/adapter/outbound/freedom.go

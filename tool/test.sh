@@ -5,14 +5,14 @@
 #   tool/test.sh [--keep] [--profile NAME] [--build]
 #
 # The checkout is temporary; --keep prints its path and leaves it in place.
-# The profile defaults to $MIHOMO_PROFILE, then reclash.
+# The profile defaults to $MIHOMO_PROFILE, then rainclash.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 # shellcheck disable=SC1091
 . "$ROOT/base.env"
 
-profile=${MIHOMO_PROFILE:-reclash}
+profile=${MIHOMO_PROFILE:-rainclash}
 keep=0
 build=0
 while [ $# -gt 0 ]; do

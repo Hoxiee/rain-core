@@ -1,0 +1,27 @@
+# Full RainClash profile: core, FlClash host, then the RainClash product layers.
+include flclash.txt
+rainclash/0001-external-adapter-registry.patch
+rainclash/0002-proxy-metadata.patch
+rainclash/0003-dial-hooks.patch
+rainclash/0004-provider-health-scheduling.patch
+rainclash/0005-flow-evidence.patch
+rainclash/0006-connection-progress.patch
+rainclash/0007-policy-hooks.patch
+rainclash/0008-site-lock.patch
+rainclash/0009-direct-split.patch
+rainclash/0010-geo-digest.patch
+rainclash/0011-listener-plumbing.patch
+rainclash/0012-controller-serve-log.patch
+rainclash/0013-udp-443.patch
+rainclash/0014-random-mlkem.patch
+rainclash/0015-fallback-urls.patch
+rainclash/0016-xhttp-h2-flow.patch
+xray/0065-xhttp-dial-coalescing.patch
+rainclash/0017-reality-password.patch
+rainclash/0018-ping-config.patch
+rainclash/0019-xhttp-session-bounds.patch
+rainclash/0020-trusttunnel-quic.patch
+rainclash/0021-ping-loop-safety.patch
+rainclash/0022-freedom-metadata.patch
+
+rainclash/0023-dial-failure-notify.patch

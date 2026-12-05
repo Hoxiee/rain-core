@@ -1,5 +1,5 @@
-rain-core: reclash/0012-controller-serve-log
-Source: Hoxiee/mihomo 5635c762 (GPL-3.0), split from the ReClash core fork.
+rain-core: rainclash/0012-controller-serve-log
+Source: Hoxiee/mihomo 5635c762 (GPL-3.0), split from the RainClash core fork.
 
 diff --git a/hub/route/server.go b/hub/route/server.go
 index b1659cd..6d37d48 100644

@@ -1,5 +1,5 @@
-rain-core: reclash/0010-geo-digest
-Source: Hoxiee/mihomo 5635c762 (GPL-3.0), split from the ReClash core fork.
+rain-core: rainclash/0010-geo-digest
+Source: Hoxiee/mihomo 5635c762 (GPL-3.0), split from the RainClash core fork.
 
 diff --git a/component/updater/patch.go b/component/updater/patch.go
 index 02096ab..a6853ca 100644

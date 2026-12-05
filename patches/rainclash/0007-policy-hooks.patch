@@ -1,5 +1,5 @@
-rain-core: reclash/0007-policy-hooks
-Source: Hoxiee/mihomo 5635c762 (GPL-3.0), split from the ReClash core fork.
+rain-core: rainclash/0007-policy-hooks
+Source: Hoxiee/mihomo 5635c762 (GPL-3.0), split from the RainClash core fork.
 
 diff --git a/constant/metadata.go b/constant/metadata.go
 index 76d1e0e..0eedc50 100644

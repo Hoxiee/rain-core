@@ -1,5 +1,5 @@
 rain-core: xray/0052-muxcool-xray-modes
-Source: ReClash fix on top of xray/0037 (GPL-3.0).
+Source: RainClash fix on top of xray/0037 (GPL-3.0).
 
 Xray spells the mux options concurrency, xudpConcurrency and
 xudpProxyUDP443, and concurrency: 0 means "no TCP pool" rather than "use the

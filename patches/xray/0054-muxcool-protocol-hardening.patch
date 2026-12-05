@@ -1,5 +1,5 @@
 rain-core: xray/0054-muxcool-protocol-hardening
-Source: ReClash fix on top of xray/0037 (GPL-3.0).
+Source: RainClash fix on top of xray/0037 (GPL-3.0).
 
 Only the client opens sessions. A server-initiated New frame is now ignored
 with its payload, as Xray's client does, instead of being delivered as

@@ -1,22 +1,32 @@
 # Rain Core
 
-The official mihomo core of [ReClash](https://github.com/Hoxiee/RainClash): a patch series that turns
-a clean [mihomo](https://github.com/MetaCubeX/mihomo) checkout into the proxy engine the
-application ships. It is built for ReClash and usable by any mihomo host through its `core`
-profile; the upstream tree stays unmodified and every behaviour is a numbered, reviewable patch
-that can be rebased or deleted on its own.
+Rain Core (rain-core) is the official patched [mihomo](https://github.com/MetaCubeX/mihomo)
+(Clash Meta) core of [RainClash](https://github.com/Hoxiee/RainClash), a free and open-source proxy
+client for Android, Windows, macOS and Linux. It is a reviewable patch series that turns a clean
+mihomo checkout into the proxy engine the application ships, adding client-side Xray compatibility
+(VLESS REALITY, Vision, XHTTP, mux.cool), diagnostics and RainClash host integration. The upstream
+tree stays unmodified and every behaviour is a numbered patch that can be rebased or deleted on
+its own.
+
+| | |
+|---|---|
+| What it is | A patch series on a pinned mihomo base, not an unmergeable fork |
+| Consumed by | RainClash; the `core` profile also applies to any mihomo host |
+| Upstream base | mihomo `v1.19.34`; the exact commit is pinned in `base.env` |
+| Update cadence | A new upstream tag is rebased, tested and released within 1–3 days |
+| License | GPL-3.0, like mihomo |
 
 The dependency direction is explicit:
 
 ```
-core  ->  flclash  ->  reclash
+core  ->  flclash  ->  rainclash
 ```
 
-- **core** — Xray compatibility and neutral diagnostics. It has no FlClash or ReClash references
+- **core** — Xray compatibility and neutral diagnostics. It has no FlClash or RainClash references
   and applies to a clean mihomo checkout on its own.
 - **flclash** — the FlClash host integration on top of core, plus the small adaptation that moves
   the finalmask `features.CMFA` guard to FlClash's `features.Android`.
-- **reclash** — ReClash product logic on top of FlClash: external adapters, proxy metadata, dial
+- **rainclash** — RainClash product logic on top of FlClash: external adapters, proxy metadata, dial
   hooks, health scheduling, diagnostics, site lock, policy hooks, direct split, geo digests and
   listener plumbing. Each concern is a separate patch.
 
@@ -34,6 +44,19 @@ MIHOMO_COMMIT=0455d0d28c4526937380505153e65a843d8612e8
 
 All patches are generated against that tag. A core bump starts by changing `base.env`, replaying
 the profiles, and fixing the first patch that no longer applies.
+
+## Upstream tracking
+
+The series follows mihomo releases and stays deliberately close to upstream:
+
+1. A new upstream tag moves `base.env` to its tag and commit.
+2. The profiles are replayed; patches upstream made obsolete are deleted, the rest are rebased.
+3. `tool/test.sh` runs every profile; CI builds `core` and runs the Xray interop suite.
+4. The new base is released as `v<MIHOMO_TAG>-rain.1`.
+
+A new upstream base is normally rebased, tested and released within **1–3 days** of the upstream
+tag. Fixes on an existing base ship as `-rain.N` under the same checks. If a rebase is blocked, the
+series stays on the previous base: `base.env` always names the base a checkout actually builds.
 
 ## Versioning
 
@@ -61,11 +84,11 @@ patches/
   xray/                     core: client-side Xray compatibility
   diagnostics/              core: probe and transfer diagnostics
   flclash/                  FlClash host integration and feature.Android adaptation
-  reclash/                  ReClash product layers, one concern per patch
+  rainclash/                 RainClash product layers, one concern per patch
 profiles/
   core.txt                  xray + diagnostics
   flclash.txt               core + flclash
-  reclash.txt               flclash + reclash
+  rainclash.txt             flclash + rainclash
 tool/
   patch.sh                  list / status / check / apply / revert
   test.sh                   fresh checkout + apply + go test
@@ -78,10 +101,10 @@ that say “ClashFest core patch 0027” still point at the right source.
 
 ## Apply
 
-The target is any mihomo git checkout at the pinned base. The default profile is `reclash`:
+The target is any mihomo git checkout at the pinned base. The default profile is `rainclash`:
 
 ```bash
-tool/patch.sh apply ../mihomo --profile reclash
+tool/patch.sh apply ../mihomo --profile rainclash
 ```
 
 Other commands and profiles:
@@ -90,7 +113,7 @@ Other commands and profiles:
 tool/patch.sh list   --profile core
 tool/patch.sh status ../mihomo --profile flclash
 tool/patch.sh check  ../mihomo --profile core
-tool/patch.sh revert ../mihomo --profile reclash
+tool/patch.sh revert ../mihomo --profile rainclash
 ```
 
 `apply` uses plain `git apply`. It skips patches that are already applied and stops at the first
@@ -105,12 +128,12 @@ adds the `mldsa` module the REALITY patch imports, and runs the patched packages
 ```bash
 tool/test.sh --profile core
 tool/test.sh --profile flclash
-tool/test.sh --profile reclash
-tool/test.sh --profile reclash --keep   # leave the checkout for inspection
+tool/test.sh --profile rainclash
+tool/test.sh --profile rainclash --keep   # leave the checkout for inspection
 tool/test.sh --profile core --build     # also compile every patched package
 ```
 
-The packages are listed in `tool/packages.txt`. The build uses `with_gvisor`, the tag ReClash
+The packages are listed in `tool/packages.txt`. The build uses `with_gvisor`, the tag RainClash
 ships with. Tests that need an Xray binary or external network skip themselves.
 
 `tool/xray_interop.sh` runs the mux.cool interop test against a pinned Xray-core release. It
@@ -119,7 +142,7 @@ the base, applies the `core` profile and runs `TestXrayInterop`:
 
 ```bash
 tool/xray_interop.sh
-tool/xray_interop.sh --target ../ReClash/core/mihomo   # existing core-profile checkout
+tool/xray_interop.sh --target ../RainClash/core/mihomo   # existing core-profile checkout
 ```
 
 CI runs the profile matrix with `--build` on the `core` profile and the same interop script in a
@@ -155,10 +178,10 @@ the documented errors, and the goroutine count must return to its pre-run baseli
 |---|---:|---|
 | `core` | 64 | xray 61 + diagnostics 3 |
 | `flclash` | 66 | core + FlClash host 1 + feature.Android adaptation 1 |
-| `reclash` | 89 | flclash + ReClash 23 |
+| `rainclash` | 90 | flclash + RainClash 23 + xray/0065 |
 
-`core` is independently usable by any mihomo host. `flclash` keeps the FlClash contract. `reclash`
-is what the ReClash application consumes.
+`core` is independently usable by any mihomo host. `flclash` keeps the FlClash contract. `rainclash`
+is what the RainClash application consumes.
 
 ## mux.cool
 
@@ -171,7 +194,7 @@ deadlock. The hardening patches keep that port as the wire source and fix the tr
 | `0050-muxcool-write-deadlines` | deadline-aware carrier write turn; 30 s whole-frame write timeout closes a stalled carrier; `WriteTo` honors its deadline across the turn and the physical write |
 | `0051-muxcool-pool-lifecycle` | the carrier dial belongs to the pool, not the caller; waiters of a failed dial share its error; exponential failure backoff; idle carriers of another pool are reclaimed under limiter pressure |
 | `0052-muxcool-xray-modes` | Xray aliases `concurrency`, `xudpConcurrency`, `xudpProxyUDP443`; TCP-only, UDP-only and Vision+XUDP-only modes; a no-pool block is ignored with a warning |
-| `0053-muxcool-diagnostics` | `Pool.Stats` / `MuxCool.Stats` counters without hot-path logging or a ReClash dependency |
+| `0053-muxcool-diagnostics` | `Pool.Stats` / `MuxCool.Stats` counters without hot-path logging or a RainClash dependency |
 | `0054-muxcool-protocol-hardening` | server-initiated New is ignored; the uncontended write turn avoids a per-frame timer; fuzz targets, protocol edge tests and benchmarks |
 | `0055-muxcool-xray-interop` | real Xray-core interop suite, pinned and run in CI |
 | `0056-muxcool-expired-write-deadline` | an already-expired caller deadline is rejected after taking the write turn without closing the carrier |
@@ -227,7 +250,7 @@ The codec is unchanged. The per-frame write adds the deadline-aware turn (~25 ns
 path adds the bounded queue and the asynchronous End (~0.3 µs, five allocations per session, not
 per byte). No hot path gained an allocation.
 
-### ReClash layer
+### RainClash layer
 
 The former `feat: support ReClash` commit is one concern per patch:
 
@@ -275,7 +298,7 @@ The former `feat: support ReClash` commit is one concern per patch:
   closes without re-entering its own close.
 - **protocol rules** — Xray's routing `protocol` matcher: `tls`, `http` and `quic` from the
   domain sniffers, `bittorrent` from TCP handshake, uTP and UDP tracker detection. The sniffer
-  records the protocol before routing; the ReClash converter enables the sniffers a profile's
+  records the protocol before routing; the RainClash converter enables the sniffers a profile's
   rules need. `xray/0073` classifies an HTTP request whose Host is an IP literal, and runs the
   protocol-only pass for a pure-IP destination when `override-destination` is off.
 - **udp-443** — per-proxy and provider-override QUIC rejection.
@@ -305,14 +328,14 @@ Deliberately left out until they have a product reason and a tested integration:
 - proxy groups of type `chain` (ClashFest 0005);
 - Prizrak's `smart` group, QUIC parrots, mKCP and the server-side roles of mux.cool, finalmask,
   XDRIVE and REALITY. XHTTP `h2-flow` and `h2-flow-control` are already in the series
-  (`reclash/0016`).
+  (`rainclash/0016`).
 
-They can be added as new layers without changing the base. The split `reclash` layer also drops
+They can be added as new layers without changing the base. The split `rainclash` layer also drops
 the former fork's comment-only edit to `component/process/process.go`; it had no behavior.
 
 ## Verification
 
-`tool/rain_lab/` in the ReClash repository is the reproducible lab for the
+`tool/rain_lab/` in the RainClash repository is the reproducible lab for the
 import paths and the Xray surfaces. It generates ephemeral keys and peer configs, starts stock Xray
 26.11.9 and sing-box 1.13 peers, converts a subscription corpus through the
 Dart importer, and drives every node through the Core's own
@@ -336,15 +359,15 @@ The separate real-peer audit also covered XHTTP h2/h3 modes, download-settings,
 the protocol rules; those configs and raw logs are described in
 `tool/rain_lab/RESULTS.md`.
 
-## Consuming from ReClash
+## Consuming from RainClash
 
-ReClash keeps the two source trees beside the application module:
+RainClash keeps the two source trees beside the application module:
 
 - `upstream/mihomo/` is the pristine mihomo submodule at `base.env`'s `MIHOMO_COMMIT`.
 - `rain-core/` is this patch series.
 - `core/mihomo/` is the generated, ignored checkout that the Go module builds. It is
   cloned from `upstream/mihomo` and patched by `tool/mihomo.dart apply` with the
-  `reclash` profile before every build.
+  `rainclash` profile before every build.
 
 `core/go.mod` keeps the replace to that generated tree:
 
@@ -372,7 +395,7 @@ profile and skip `flclash/0002`.
 
 - One concern per patch, numbered in the layer directory.
 - Core patches go in `xray/` or `diagnostics/` and must apply before any host layer.
-- Host patches go in `flclash/` or `reclash/` and must apply after the profile they extend.
+- Host patches go in `flclash/` or `rainclash/` and must apply after the profile they extend.
 - Keep the original code credit. Patches ported from ClashFest/Prizrak/Veles/Citrus/Xray keep
   their comments and SPDX headers; add the source commit to the patch header.
 - Ship a test when the change is logic rather than a constant.
@@ -396,9 +419,41 @@ profile and skip `flclash/0002`.
 A core bump that breaks several patches is a signal to check whether upstream fixed the problem
 and the patch can be deleted.
 
+## FAQ
+
+### Is rain-core a separate proxy engine?
+
+No. It is a patch series over upstream mihomo. RainClash ships the patched binary; the series is
+public so the exact behaviour of that binary can be reviewed and rebuilt.
+
+### How is it different from mihomo?
+
+It adds the client-side Xray surface mihomo hosts need — VLESS REALITY with ML-DSA-65 and
+ML-KEM, Vision, XHTTP, mux.cool, Xray share-link fields — plus diagnostics and the host hooks
+RainClash uses for routing, health checks and connection evidence. Everything not listed as a
+patch stays upstream.
+
+### How quickly is a new mihomo release adopted?
+
+A new upstream tag is normally rebased, tested and released within **1–3 days**; see
+[Upstream tracking](#upstream-tracking). If a rebase is blocked, the previous base remains pinned
+in `base.env` and a release is not claimed for the new tag.
+
+### Can another client use it?
+
+Yes. The `core` profile applies to a clean mihomo checkout and carries no RainClash references.
+`flclash` adds the FlClash host contract; `rainclash` adds the application layers.
+
+### How is the series verified?
+
+`tool/test.sh` applies each profile to a fresh checkout at the pinned commit and runs the patched
+packages. CI applies the full profile matrix, builds `core`, and runs `tool/xray_interop.sh`
+against a pinned Xray-core release. `base.env` is the source of truth for the base a checkout
+builds.
+
 ## Provenance and license
 
-The series is GPL-3.0, like mihomo and ReClash. Xray compatibility patches are ported from
+The series is GPL-3.0, like mihomo and RainClash. Xray compatibility patches are ported from
 [ClashFest](https://github.com/Nemu-x/ClashFest); their code comments name the original ClashFest
 patch, and several of them were originally adapted from
 [Prizrak-Core](https://github.com/legiz-ru/Prizrak-Core), Rerowros/veles and getmikan/Citrus.

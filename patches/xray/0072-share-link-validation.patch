@@ -194,7 +194,7 @@ transports, and the SS/TUIC/VMess/HTTP fields the Core already supports.
 @@ -0,0 +1,115 @@
 +package convert
 +
-+// ReClash core patch: the share-link route validates the values it would
++// RainClash core patch: the share-link route validates the values it would
 +// otherwise hand to the Core unmodified. A pasted REALITY link without a key
 +// used to become plain TLS, and a malformed key or transport used to fail the
 +// whole assembled profile in the Core instead of only its own line.

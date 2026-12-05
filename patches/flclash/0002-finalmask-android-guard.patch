@@ -1,5 +1,5 @@
 rain-core: flclash/0002-finalmask-android-guard
-Source: ReClash host adaptation after the FlClash layer; ClashFest 0041 uses features.CMFA in core.
+Source: RainClash host adaptation after the FlClash layer; ClashFest 0041 uses features.CMFA in core.
 
 diff --git a/config/finalmask_test.go b/config/finalmask_test.go
 index 742b37d..0205a74 100644

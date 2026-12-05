@@ -9,11 +9,11 @@ kept wherever the source had them.
 - [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo) — GPL-3.0. The upstream tree the series
   applies to (tag `v1.19.34`).
 
-## FlClash and ReClash layers
+## FlClash and RainClash layers
 
 - [Hoxiee/mihomo](https://github.com/Hoxiee/mihomo), branch `ReClash` — GPL-3.0. FlClash host
-  integration (`797b6757`) is kept as one patch in `flclash/`; the ReClash additions of
-  `5635c762` are split into the `reclash/` layer by concern.
+  integration (`797b6757`) is kept as one patch in `flclash/`; the RainClash additions of
+  `5635c762` are split into the `rainclash/` layer by concern.
 - [chen08209/FlClash](https://github.com/chen08209/FlClash) — GPL-3.0. The host integration this
   layer descends from.
 
@@ -44,7 +44,7 @@ kept wherever the source had them.
 
 - [Nemu-x/ClashFest](https://github.com/Nemu-x/ClashFest) — GPL-3.0. Probe error details
   (ClashFest 0016) and the transfer test (ClashFest 0024–0025), with the router hunk adapted to
-  ReClash's endpoint set.
+  RainClash's endpoint set.
 
 ## Libraries referenced by the patches
 
@@ -53,7 +53,7 @@ kept wherever the source had them.
 - [metacubex/mldsa](https://github.com/metacubex/mldsa) — BSD-3-Clause. The ML-DSA-65
   verification used by the REALITY patch.
 
-## ReClash
+## RainClash
 
 - [Hoxiee/RainClash](https://github.com/Hoxiee/RainClash) — GPL-3.0. The application that consumes
   this series and the source of the host-integration requirements. Patches 0044–0046 set the

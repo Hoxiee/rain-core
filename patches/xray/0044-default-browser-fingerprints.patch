@@ -1,5 +1,5 @@
 rain-core: xray/0044-default-browser-fingerprints
-Source: ReClash policy over ClashFest core patches 0026/0043 (GPL-3.0).
+Source: RainClash policy over ClashFest core patches 0026/0043 (GPL-3.0).
 
 diff --git a/component/tls/chrome155.go b/component/tls/chrome155.go
 index a3dfc99..8310682 100644
@@ -11,7 +11,7 @@ index a3dfc99..8310682 100644
  // ever verified) and the trust_anchors extension (0xca34) with 28 Chrome Root
 -// Store IDs. "chrome" keeps mihomo's meaning (Chrome 133): non-vanilla
 -// behaviour only when the config asks for it.
-+// Store IDs. ReClash core patch 0044 makes "chrome" mean this hello, as Xray
++// Store IDs. RainClash core patch 0044 makes "chrome" mean this hello, as Xray
 +// does; "chrome133" keeps mihomo's old meaning.
  //
  // Delete when mihomo moves to a utls release that ships HelloChrome_155 (then map
@@ -27,7 +27,7 @@ index deb3762..0ee7193 100644
 -// "chrome" keeps mihomo's meaning (Chrome 133): the patch only adds names.
 -func TestChromeStaysVanilla(t *testing.T) {
 -	for _, name := range []string{"chrome", "chrome133", "hellochrome_133", "hellochrome_auto"} {
-+// ReClash core patch 0044: "chrome" is now Chrome 155, as in Xray; the old
++// RainClash core patch 0044: "chrome" is now Chrome 155, as in Xray; the old
 +// mihomo parrot stays available as chrome133 / hellochrome_133.
 +func TestChromeDefaultsAndOldAlias(t *testing.T) {
 +	for _, name := range []string{"chrome133", "hellochrome_133"} {
@@ -59,7 +59,7 @@ index a65363b..2adf98a 100644
  //
 -// "firefox" keeps mihomo's meaning (Firefox 148). Delete when mihomo moves to
 -// a utls release that ships these profiles (then map the names to it).
-+// "firefox" means this hello since ReClash core patch 0044, as in Xray;
++// "firefox" means this hello since RainClash core patch 0044, as in Xray;
 +// "firefox148" keeps mihomo's old meaning. Delete when mihomo moves to a utls
 +// release that ships these profiles (then map the names to it).
  
@@ -78,7 +78,7 @@ index 83b1ffc..6de92ad 100644
 -	id, ok := GetFingerprint("firefox")
 -	if !ok || id == HelloFirefox156 || id == HelloFirefox160 {
 -		t.Fatalf("firefox is %v", id)
-+// ReClash core patch 0044: "firefox" is now Firefox 160, as in Xray; the old
++// RainClash core patch 0044: "firefox" is now Firefox 160, as in Xray; the old
 +// mihomo parrot stays available as firefox148.
 +func TestFirefoxDefaultsAndOldAlias(t *testing.T) {
 +	if id, ok := GetFingerprint("firefox"); !ok || id != HelloFirefox160 {
@@ -183,7 +183,7 @@ index ffc7d79..da3b5d9 100644
  var fingerprints = map[string]UClientHelloID{
 -	"chrome":  utls.HelloChrome_Auto,
 -	"firefox": utls.HelloFirefox_Auto,
-+	// ReClash core patch 0044: "chrome" and "firefox" follow Xray's current
++	// RainClash core patch 0044: "chrome" and "firefox" follow Xray's current
 +	// defaults (Chrome 155, Firefox 160), not mihomo's older Auto parrots.
 +	"chrome":  HelloChrome155,
 +	"firefox": HelloFirefox160,

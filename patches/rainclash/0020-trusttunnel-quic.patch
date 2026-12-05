@@ -1,5 +1,5 @@
-rain-core: reclash/0020-trusttunnel-quic
-Source: ReClash review (2026-11-25); keep TrustTunnel's bool quic option.
+rain-core: rainclash/0020-trusttunnel-quic
+Source: RainClash review (2026-11-25); keep TrustTunnel's bool quic option.
 
 diff --git a/adapter/outbound/base.go b/adapter/outbound/base.go
 index ddce68dc..420e1ff1 100644

@@ -1,5 +1,5 @@
-rain-core: reclash/0003-dial-hooks
-Source: Hoxiee/mihomo 5635c762 (GPL-3.0), split from the ReClash core fork.
+rain-core: rainclash/0003-dial-hooks
+Source: Hoxiee/mihomo 5635c762 (GPL-3.0), split from the RainClash core fork.
 
 diff --git a/adapter/adapter.go b/adapter/adapter.go
 index d763c35..33fa0d7 100644

@@ -1,0 +1,29 @@
+# Rain Core
+
+> Rain Core (rain-core) is the official patched mihomo (Clash Meta) core of RainClash. It is a
+> reviewable patch series that adds client-side Xray compatibility, diagnostics and RainClash host
+> integration to a pinned upstream mihomo checkout.
+
+## Facts
+
+- Repository: https://github.com/Hoxiee/rain-core
+- Consumer: RainClash, a free and open-source proxy client for Android, Windows, macOS and Linux.
+- Base: mihomo `v1.19.34`; the exact commit is pinned in `base.env`.
+- Layers: `core` (Xray compatibility and diagnostics), `flclash` (FlClash host integration),
+  `rainclash` (RainClash product logic).
+- Features: VLESS REALITY with ML-DSA-65 and ML-KEM, Vision, XHTTP, mux.cool, Xray share-link
+  fields, fallback URLs, ping-config, site lock, policy and dial hooks.
+- Update cadence: a new upstream mihomo tag is rebased, tested and released within 1–3 days.
+- Versioning: `v<MIHOMO_TAG>-rain.<N>`; see git tags and GitHub Releases.
+- License: GPL-3.0, like mihomo.
+- Tests: `tool/test.sh --profile <core|flclash|rainclash>`; CI applies every profile and runs the
+  pinned Xray interop suite.
+
+## Links
+
+- [README](README.md): profiles, versioning and the full patch catalog.
+- [CREDITS](CREDITS.md): provenance of every patch family.
+- [Patches](patches/): the numbered series, one concern per patch.
+- [Profiles](profiles/): the ordered patch lists.
+- [RainClash compatibility guide](https://github.com/Hoxiee/RainClash/blob/dev/docs/en/compatibility/README.md):
+  supported Xray and sing-box surfaces and the real-peer laboratory.

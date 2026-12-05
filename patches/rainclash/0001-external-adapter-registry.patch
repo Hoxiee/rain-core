@@ -1,5 +1,5 @@
-rain-core: reclash/0001-external-adapter-registry
-Source: Hoxiee/mihomo 5635c762 (GPL-3.0), split from the ReClash core fork.
+rain-core: rainclash/0001-external-adapter-registry
+Source: Hoxiee/mihomo 5635c762 (GPL-3.0), split from the RainClash core fork.
 
 diff --git a/adapter/outbound/external.go b/adapter/outbound/external.go
 new file mode 100644

@@ -5,11 +5,11 @@
 #   tool/patch.sh <list|status|check|apply|revert> [target] [--target DIR] [--profile NAME]
 #
 # The target is a mihomo git checkout. It defaults to $MIHOMO_DIR.
-# The profile defaults to $MIHOMO_PROFILE, then reclash.
+# The profile defaults to $MIHOMO_PROFILE, then rainclash.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-profile=${MIHOMO_PROFILE:-reclash}
+profile=${MIHOMO_PROFILE:-rainclash}
 
 die() {
   printf 'rain-core: %s\n' "$*" >&2

@@ -36,7 +36,7 @@ index ee3e7f8..2d7e490 100644
  package convert
  
 -// ClashFest core patch 0033 tests, from Rerowros/veles (GPL-3.0).
-+// ClashFest core patch 0033 test, adapted by ReClash core patch 0045: the
++// ClashFest core patch 0033 test, adapted by RainClash core patch 0045: the
 +// share-link fm is now carried as the full finalmask block, not fragment-opts.
  
  import (
@@ -217,7 +217,7 @@ index 0000000..9dc4789
 @@ -0,0 +1,96 @@
 +package convert
 +
-+// ReClash core patch 0045: the Xray share-link parameters ClashFest 0033 left
++// RainClash core patch 0045: the Xray share-link parameters ClashFest 0033 left
 +// out. `pqv` is Xray's mldsa65Verify, `vcn` its name-cert-verify, `fm` is the
 +// full finalmask block (0033 carried only the fragment mask), and Remnawave
 +// appends the server description as ?serverDescription= after the remark.
@@ -252,7 +252,7 @@ index 0000000..9dc4789
 +}
 +
 +// applyName sets the proxy's unique name from the link's fragment and keeps
-+// the server description beside it as serverDescription, the key ReClash reads.
++// the server description beside it as serverDescription, the key RainClash reads.
 +func applyName(proxy map[string]any, names map[string]int, fragment string) {
 +	name, description := splitServerDescription(fragment)
 +	proxy["name"] = uniqueName(names, name)

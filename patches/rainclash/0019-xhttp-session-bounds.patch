@@ -1,5 +1,5 @@
-rain-core: reclash/0019-xhttp-session-bounds
-Source: ReClash review (2026-11-25), hardening Xray-compatible xhttp sessions.
+rain-core: rainclash/0019-xhttp-session-bounds
+Source: RainClash review (2026-11-25), hardening Xray-compatible xhttp sessions.
 
 diff --git a/transport/xhttp/config.go b/transport/xhttp/config.go
 index d595af3..e938c05 100644
