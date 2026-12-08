@@ -1,0 +1,1234 @@
+rain-core: xray/0078-finalmask-packet-contracts
+Source: rain-core composition audit, RC hardening (2026-12-08).
+
+diff --git a/transport/finalmask/internal/contract/packet.go b/transport/finalmask/internal/contract/packet.go
+new file mode 100644
+index 00000000..16f65847
+--- /dev/null
++++ b/transport/finalmask/internal/contract/packet.go
+@@ -0,0 +1,65 @@
++package contract
++
++import (
++	"errors"
++	"io"
++	"net"
++	"os"
++	"testing"
++	"time"
++)
++
++func Packet(t *testing.T, conn net.PacketConn) {
++	t.Helper()
++	t.Cleanup(func() { _ = conn.Close() })
++	read := func() <-chan error {
++		result := make(chan error, 1)
++		go func() { _, _, err := conn.ReadFrom(make([]byte, 1)); result <- err }()
++		return result
++	}
++	await := func(ch <-chan error) error {
++		select {
++		case err := <-ch:
++			return err
++		case <-time.After(time.Second):
++			_ = conn.Close()
++			t.Fatal("packet operation did not terminate")
++			return nil
++		}
++	}
++	if err := conn.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
++		t.Fatal(err)
++	}
++	if err := await(read()); !errors.Is(err, os.ErrDeadlineExceeded) {
++		t.Fatalf("past read deadline: %v", err)
++	}
++	if err := conn.SetReadDeadline(time.Time{}); err != nil {
++		t.Fatal(err)
++	}
++	pending := read()
++	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Millisecond)); err != nil {
++		t.Fatal(err)
++	}
++	if err := await(pending); !errors.Is(err, os.ErrDeadlineExceeded) {
++		t.Fatalf("pending read deadline: %v", err)
++	}
++	if err := conn.SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
++		t.Fatal(err)
++	}
++	_, err := conn.WriteTo([]byte("p"), &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1})
++	if !errors.Is(err, os.ErrDeadlineExceeded) {
++		t.Fatalf("past write deadline: %v", err)
++	}
++	if err := conn.SetDeadline(time.Time{}); err != nil {
++		t.Fatal(err)
++	}
++	pending = read()
++	closed := make(chan error, 1)
++	go func() { closed <- conn.Close() }()
++	if err := await(closed); err != nil {
++		t.Fatal(err)
++	}
++	if err := await(pending); !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.ErrClosedPipe) {
++		t.Fatalf("read after close: %v", err)
++	}
++}
+diff --git a/transport/finalmask/packet_contract_test.go b/transport/finalmask/packet_contract_test.go
+new file mode 100644
+index 00000000..699b6e66
+--- /dev/null
++++ b/transport/finalmask/packet_contract_test.go
+@@ -0,0 +1,35 @@
++package finalmask_test
++
++import (
++	"context"
++	"net"
++	"testing"
++
++	"github.com/metacubex/mihomo/transport/finalmask"
++	"github.com/metacubex/mihomo/transport/finalmask/custom"
++	"github.com/metacubex/mihomo/transport/finalmask/internal/contract"
++	"github.com/metacubex/mihomo/transport/finalmask/noise"
++	"github.com/metacubex/mihomo/transport/finalmask/sudoku"
++	"github.com/metacubex/mihomo/transport/finalmask/udphop"
++	"github.com/stretchr/testify/require"
++)
++
++func TestPacketWrapperContracts(t *testing.T) {
++	masks := map[string]finalmask.UDPMask{
++		"custom-prefix":     &custom.UDPConfig{},
++		"custom-standalone": &custom.UDPStandaloneConfig{},
++		"noise":             &noise.Config{},
++		"sudoku":            &sudoku.Config{Password: "contract"},
++		"udphop":            &udphop.Config{IntervalMin: 5, IntervalMax: 5},
++	}
++	for name, mask := range masks {
++		t.Run(name, func(t *testing.T) {
++			raw, err := net.ListenPacket("udp", "127.0.0.1:0")
++			require.NoError(t, err)
++			t.Cleanup(func() { _ = raw.Close() })
++			conn, err := mask.WrapPacketConnClient(context.Background(), raw, &finalmask.Destination{Host: "127.0.0.1", Port: 1}, localDialer())
++			require.NoError(t, err)
++			contract.Packet(t, conn)
++		})
++	}
++}
+diff --git a/transport/finalmask/packet_deadline.go b/transport/finalmask/packet_deadline.go
+new file mode 100644
+index 00000000..3e5ca582
+--- /dev/null
++++ b/transport/finalmask/packet_deadline.go
+@@ -0,0 +1,114 @@
++package finalmask
++
++import (
++	"net"
++	"os"
++	"sync"
++	"time"
++)
++
++type PacketDeadline struct {
++	mu      sync.Mutex
++	at      time.Time
++	changed chan struct{}
++}
++
++func (d *PacketDeadline) Set(at time.Time) {
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	d.at = at
++	if d.changed != nil {
++		close(d.changed)
++	}
++	d.changed = make(chan struct{})
++}
++
++func (d *PacketDeadline) snapshot() (time.Time, <-chan struct{}) {
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	if d.changed == nil {
++		d.changed = make(chan struct{})
++	}
++	return d.at, d.changed
++}
++
++func (d *PacketDeadline) Check(done <-chan struct{}) error {
++	select {
++	case <-done:
++		return net.ErrClosed
++	default:
++	}
++	at, _ := d.snapshot()
++	if !at.IsZero() && !time.Now().Before(at) {
++		return os.ErrDeadlineExceeded
++	}
++	return nil
++}
++
++func ReadPacket[T any](queue <-chan T, done <-chan struct{}, d *PacketDeadline) (T, error) {
++	var zero T
++	for {
++		at, changed := d.snapshot()
++		if err := d.Check(done); err != nil {
++			return zero, err
++		}
++		var timer *time.Timer
++		var timeout <-chan time.Time
++		if !at.IsZero() {
++			timer = time.NewTimer(time.Until(at))
++			timeout = timer.C
++		}
++		select {
++		case packet, ok := <-queue:
++			if timer != nil {
++				timer.Stop()
++			}
++			if !ok {
++				return zero, net.ErrClosed
++			}
++			return packet, nil
++		case <-done:
++			if timer != nil {
++				timer.Stop()
++			}
++			return zero, net.ErrClosed
++		case <-changed:
++			if timer != nil {
++				timer.Stop()
++			}
++		case <-timeout:
++		}
++	}
++}
++
++func QueuePacket[T any](queue chan<- T, packet T, done <-chan struct{}, d *PacketDeadline) error {
++	for {
++		at, changed := d.snapshot()
++		if err := d.Check(done); err != nil {
++			return err
++		}
++		var timer *time.Timer
++		var timeout <-chan time.Time
++		if !at.IsZero() {
++			timer = time.NewTimer(time.Until(at))
++			timeout = timer.C
++		}
++		select {
++		case queue <- packet:
++			if timer != nil {
++				timer.Stop()
++			}
++			return nil
++		case <-done:
++			if timer != nil {
++				timer.Stop()
++			}
++			return net.ErrClosed
++		case <-changed:
++			if timer != nil {
++				timer.Stop()
++			}
++		case <-timeout:
++		}
++	}
++}
+diff --git a/transport/finalmask/sudoku/conn_udp.go b/transport/finalmask/sudoku/conn_udp.go
+index ff22cf27..e67c3c1e 100644
+--- a/transport/finalmask/sudoku/conn_udp.go
++++ b/transport/finalmask/sudoku/conn_udp.go
+@@ -60,12 +60,7 @@ func (c *udpConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
+ 			log.Debugln("[finalmask] sudoku: drop packet from %s with size %d: trailing hints", addr, n)
+ 			continue
+ 		}
+-		if len(p) < len(decoded) {
+-			log.Debugln("[finalmask] sudoku: drop packet from %s with size %d: buffer too small", addr, n)
+-			continue
+-		}
+-		copy(p, decoded)
+-		return len(decoded), addr, nil
++		return copy(p, decoded), addr, nil
+ 	}
+ }
+ 
+diff --git a/transport/finalmask/udphop/udphop.go b/transport/finalmask/udphop/udphop.go
+index 16f19f88..0b2d02e7 100644
+--- a/transport/finalmask/udphop/udphop.go
++++ b/transport/finalmask/udphop/udphop.go
+@@ -9,10 +9,9 @@ import (
+ 	goerrors "errors"
+ 	"fmt"
+ 	mrand "github.com/metacubex/randv2"
+-	"io"
+ 	"net"
+ 	"net/netip"
+-	"strconv"
++	"os"
+ 	"strings"
+ 	"sync"
+ 	"time"
+@@ -130,9 +129,12 @@ type hopConn struct {
+ 	dialer *finalmask.Dialer
+ 	config *Config
+ 
+-	deadline      time.Time
+ 	readDeadline  time.Time
+ 	writeDeadline time.Time
++	readChanged   chan struct{}
++	cancel        context.CancelFunc
++	closeOnce     sync.Once
++	hopMu         sync.Mutex
+ 
+ 	pre     net.PacketConn
+ 	cur     net.PacketConn
+@@ -166,17 +168,20 @@ func NewConn(ctx context.Context, c *Config, dest *finalmask.Destination, dialer
+ 		_ = conn.Close()
+ 		return nil, fmt.Errorf("udphop: remote address is %T, not UDP", raddr)
+ 	}
++	hopCtx, cancel := context.WithCancel(contextutils.WithoutCancel(ctx))
+ 	hop := &hopConn{
+-		ctx:     contextutils.WithoutCancel(ctx),
+-		dialer:  dialer,
+-		config:  c,
+-		cur:     conn,
+-		addr:    addr,
+-		readCh:  make(chan packet),
+-		closeCh: make(chan struct{}),
++		ctx:         hopCtx,
++		cancel:      cancel,
++		readChanged: make(chan struct{}),
++		dialer:      dialer,
++		config:      c,
++		cur:         conn,
++		addr:        addr,
++		readCh:      make(chan packet),
++		closeCh:     make(chan struct{}),
+ 	}
++	hop.wg.Add(2)
+ 	go hop.run()
+-	hop.wg.Add(1)
+ 	go hop.recv(hop.cur)
+ 	return hop, nil
+ }
+@@ -195,6 +200,7 @@ func (c *hopConn) interval() time.Duration {
+ }
+ 
+ func (c *hopConn) run() {
++	defer c.wg.Done()
+ 	ticker := time.NewTicker(c.interval())
+ 	defer ticker.Stop()
+ 	for {
+@@ -210,38 +216,57 @@ func (c *hopConn) run() {
+ 
+ func (c *hopConn) hop() {
+ 	c.mu.Lock()
+-	defer c.mu.Unlock()
+ 	if c.closed() {
++		c.mu.Unlock()
+ 		return
+ 	}
+-	oldIP := c.addr.IP
+-	oldPort := c.addr.Port
++	c.wg.Add(1)
++	c.mu.Unlock()
++	defer c.wg.Done()
++	c.hopMu.Lock()
++	defer c.hopMu.Unlock()
++	c.mu.RLock()
++	addr := *c.addr
++	c.mu.RUnlock()
+ 	if c.config.Remote {
+ 		if len(c.config.RemoteIPs) > 0 {
+-			c.addr.IP = randPrefix(c.config.RemoteIPs[mrand.IntN(len(c.config.RemoteIPs))]).AsSlice()
++			addr.IP = randPrefix(c.config.RemoteIPs[mrand.IntN(len(c.config.RemoteIPs))]).AsSlice()
+ 		}
+ 		if len(c.config.RemotePorts) > 0 {
+-			c.addr.Port = int(c.config.RemotePorts[mrand.IntN(len(c.config.RemotePorts))])
++			addr.Port = int(c.config.RemotePorts[mrand.IntN(len(c.config.RemotePorts))])
+ 		}
+ 	}
++	var conn net.PacketConn
+ 	if c.config.Local {
+-		conn, _, err := c.dialer.DialUDP(c.ctx, net.JoinHostPort(c.addr.IP.String(), strconv.Itoa(c.addr.Port)))
++		var err error
++		conn, _, err = c.dialer.DialUDP(c.ctx, addr.String())
+ 		if err != nil {
+-			c.addr.IP = oldIP
+-			c.addr.Port = oldPort
+-			log.Warnln("[finalmask] udphop: hop failed: %v", err)
++			if !c.closed() {
++				log.Warnln("[finalmask] udphop: hop failed: %v", err)
++			}
+ 			return
+ 		}
+-		_ = conn.SetDeadline(c.deadline)
+-		_ = conn.SetReadDeadline(c.readDeadline)
+-		_ = conn.SetWriteDeadline(c.writeDeadline)
+-		if c.pre != nil {
+-			_ = c.pre.Close()
++	}
++	c.mu.Lock()
++	if c.closed() {
++		c.mu.Unlock()
++		if conn != nil {
++			_ = conn.Close()
+ 		}
+-		c.pre = c.cur
+-		c.cur = conn
++		return
++	}
++	c.addr = &addr
++	var previous net.PacketConn
++	if conn != nil {
++		_ = conn.SetWriteDeadline(c.writeDeadline)
++		previous = c.pre
++		c.pre, c.cur = c.cur, conn
+ 		c.wg.Add(1)
+-		go c.recv(c.cur)
++		go c.recv(conn)
++	}
++	c.mu.Unlock()
++	if previous != nil {
++		_ = previous.Close()
+ 	}
+ }
+ 
+@@ -284,46 +309,74 @@ func (c *hopConn) recv(conn net.PacketConn) {
+ 	}
+ }
+ 
+-func (c *hopConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
+-	packet, ok := <-c.readCh
+-	if ok {
+-		if packet.p != nil {
+-			n = copy(p, packet.p)
+-			pool.Put(packet.p[:cap(packet.p)])
++func (c *hopConn) ReadFrom(p []byte) (int, net.Addr, error) {
++	for {
++		c.mu.RLock()
++		at, changed := c.readDeadline, c.readChanged
++		c.mu.RUnlock()
++		if c.closed() {
++			return 0, nil, net.ErrClosed
++		}
++		if !at.IsZero() && !time.Now().Before(at) {
++			return 0, nil, os.ErrDeadlineExceeded
++		}
++		var timer *time.Timer
++		var timeout <-chan time.Time
++		if !at.IsZero() {
++			timer = time.NewTimer(time.Until(at))
++			timeout = timer.C
++		}
++		select {
++		case packet, ok := <-c.readCh:
++			if timer != nil {
++				timer.Stop()
++			}
++			if !ok {
++				return 0, nil, net.ErrClosed
++			}
++			n := copy(p, packet.p)
++			if packet.p != nil {
++				pool.Put(packet.p[:cap(packet.p)])
++			}
++			return n, packet.addr, packet.err
++		case <-c.closeCh:
++			if timer != nil {
++				timer.Stop()
++			}
++			return 0, nil, net.ErrClosed
++		case <-changed:
++			if timer != nil {
++				timer.Stop()
++			}
++		case <-timeout:
+ 		}
+-		return n, packet.addr, packet.err
+ 	}
+-	return 0, nil, io.ErrClosedPipe
+ }
+ 
+-// WriteTo sends to the current remote whatever addr says: the hop decides
+-// where the peer is.
+-func (c *hopConn) WriteTo(p []byte, _ net.Addr) (n int, err error) {
++func (c *hopConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+ 	c.mu.RLock()
+-	defer c.mu.RUnlock()
++	conn, addr := c.cur, *c.addr
++	c.mu.RUnlock()
+ 	if c.closed() {
+-		return 0, io.ErrClosedPipe
++		return 0, net.ErrClosed
+ 	}
+-	_, err = c.cur.WriteTo(p, c.addr)
+-	if err != nil {
+-		return 0, err
+-	}
+-	return len(p), nil
++	return conn.WriteTo(p, &addr)
+ }
+ 
+ func (c *hopConn) Close() error {
+-	c.mu.Lock()
+-	defer c.mu.Unlock()
+-	if c.closed() {
+-		return nil
+-	}
+-	close(c.closeCh)
+-	if c.pre != nil {
+-		_ = c.pre.Close()
+-	}
+-	_ = c.cur.Close()
+-	c.wg.Wait()
+-	close(c.readCh)
++	c.closeOnce.Do(func() {
++		c.mu.Lock()
++		close(c.closeCh)
++		c.cancel()
++		pre, cur := c.pre, c.cur
++		c.mu.Unlock()
++		if pre != nil {
++			_ = pre.Close()
++		}
++		_ = cur.Close()
++		c.wg.Wait()
++		close(c.readCh)
++	})
+ 	return nil
+ }
+ 
+@@ -342,28 +395,30 @@ func (c *hopConn) RemoteAddr() net.Addr {
+ }
+ 
+ func (c *hopConn) SetDeadline(t time.Time) error {
+-	c.mu.Lock()
+-	defer c.mu.Unlock()
+-	c.deadline = t
+-	if c.pre != nil {
+-		_ = c.pre.SetDeadline(t)
++	if err := c.SetReadDeadline(t); err != nil {
++		return err
+ 	}
+-	return c.cur.SetDeadline(t)
++	return c.SetWriteDeadline(t)
+ }
+ 
+ func (c *hopConn) SetReadDeadline(t time.Time) error {
+ 	c.mu.Lock()
+ 	defer c.mu.Unlock()
+-	c.readDeadline = t
+-	if c.pre != nil {
+-		_ = c.pre.SetReadDeadline(t)
++	if c.closed() {
++		return net.ErrClosed
+ 	}
+-	return c.cur.SetReadDeadline(t)
++	c.readDeadline = t
++	close(c.readChanged)
++	c.readChanged = make(chan struct{})
++	return nil
+ }
+ 
+ func (c *hopConn) SetWriteDeadline(t time.Time) error {
+ 	c.mu.Lock()
+ 	defer c.mu.Unlock()
++	if c.closed() {
++		return net.ErrClosed
++	}
+ 	c.writeDeadline = t
+ 	if c.pre != nil {
+ 		_ = c.pre.SetWriteDeadline(t)
+diff --git a/transport/finalmask/udphop/udphop_test.go b/transport/finalmask/udphop/udphop_test.go
+index e8710c06..a3f3df5c 100644
+--- a/transport/finalmask/udphop/udphop_test.go
++++ b/transport/finalmask/udphop/udphop_test.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"net"
+ 	"net/netip"
++	"os"
+ 	"sync/atomic"
+ 	"testing"
+ 	"time"
+@@ -124,3 +125,55 @@ func TestRemoteOncePicksAddress(t *testing.T) {
+ 	require.LessOrEqual(t, port, "40010")
+ 	require.Equal(t, dest.Addr(), dialed)
+ }
++
++func TestCloseCancelsHoppingDial(t *testing.T) {
++	initial, err := net.ListenPacket("udp", "127.0.0.1:0")
++	require.NoError(t, err)
++	started := make(chan struct{})
++	var calls atomic.Int32
++	dialer := &finalmask.Dialer{DialUDP: func(ctx context.Context, _ string) (net.PacketConn, net.Addr, error) {
++		if calls.Add(1) == 1 {
++			return initial, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 80}, nil
++		}
++		close(started)
++		<-ctx.Done()
++		return nil, nil, ctx.Err()
++	}}
++	conn, err := NewConn(context.Background(), &Config{Local: true, IntervalMin: 5, IntervalMax: 5}, &finalmask.Destination{Host: "127.0.0.1", Port: 80}, dialer)
++	require.NoError(t, err)
++	hop := conn.(*hopConn)
++	go hop.hop()
++	<-started
++	done := make(chan error, 1)
++	go func() { done <- conn.Close() }()
++	select {
++	case err := <-done:
++		require.NoError(t, err)
++	case <-time.After(time.Second):
++		t.Fatal("Close did not cancel a hopping dial")
++	}
++}
++
++func TestHopReadDeadlineResetsWithQueuedPacket(t *testing.T) {
++	raw, err := net.ListenPacket("udp", "127.0.0.1:0")
++	require.NoError(t, err)
++	peer, err := net.ListenPacket("udp", "127.0.0.1:0")
++	require.NoError(t, err)
++	defer peer.Close()
++	dialer := &finalmask.Dialer{DialUDP: func(context.Context, string) (net.PacketConn, net.Addr, error) { return raw, peer.LocalAddr(), nil }}
++	conn, err := NewConn(context.Background(), &Config{IntervalMin: 5, IntervalMax: 5}, &finalmask.Destination{Host: "127.0.0.1", Port: 80}, dialer)
++	require.NoError(t, err)
++	defer conn.Close()
++	require.NoError(t, conn.SetReadDeadline(time.Now().Add(10*time.Millisecond)))
++	_, _, err = conn.ReadFrom(make([]byte, 8))
++	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
++	_, err = peer.WriteTo([]byte("reply"), raw.LocalAddr())
++	require.NoError(t, err)
++	_, _, err = conn.ReadFrom(make([]byte, 8))
++	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
++	require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
++	b := make([]byte, 3)
++	n, _, err := conn.ReadFrom(b)
++	require.NoError(t, err)
++	require.Equal(t, "rep", string(b[:n]))
++}
+diff --git a/transport/finalmask/xdns/client.go b/transport/finalmask/xdns/client.go
+index 615aae90..205e07c2 100644
+--- a/transport/finalmask/xdns/client.go
++++ b/transport/finalmask/xdns/client.go
+@@ -8,7 +8,6 @@ import (
+ 	"context"
+ 	"crypto/rand"
+ 	"errors"
+-	"io"
+ 	"net"
+ 	"sync"
+ 	"sync/atomic"
+@@ -51,11 +50,15 @@ type xdnsClient struct {
+ 	resolverSends []atomic.Uint32
+ 	resolverIndex atomic.Uint32
+ 
+-	readCh  chan packet
+-	poolCh  chan struct{}
+-	closeCh chan struct{}
+-	wg      sync.WaitGroup
+-	mu      sync.Mutex
++	writeCh       chan []byte
++	readCh        chan packet
++	poolCh        chan struct{}
++	closeCh       chan struct{}
++	readDeadline  finalmask.PacketDeadline
++	writeDeadline finalmask.PacketDeadline
++	closeOnce     sync.Once
++	runDone       chan struct{}
++	wg            sync.WaitGroup
+ }
+ 
+ // NewClient opens the resolvers and starts polling the server for downlink
+@@ -103,9 +106,10 @@ func NewClient(ctx context.Context, c *Config, dialer *finalmask.Dialer) (net.Pa
+ 		resolvers:     resolvers,
+ 		resolverSends: make([]atomic.Uint32, len(c.Resolvers)),
+ 
++		writeCh: make(chan []byte, 16),
+ 		readCh:  make(chan packet),
+ 		poolCh:  make(chan struct{}, pollLimit),
+-		closeCh: make(chan struct{}),
++		closeCh: make(chan struct{}), runDone: make(chan struct{}),
+ 	}
+ 	go client.run()
+ 	return client, nil
+@@ -297,6 +301,25 @@ func (c *xdnsClient) read(buf []byte, addr net.Addr) bool {
+ }
+ 
+ func (c *xdnsClient) run() {
++	defer close(c.runDone)
++	c.wg.Add(1)
++	go func() {
++		defer c.wg.Done()
++		for {
++			select {
++			case <-c.closeCh:
++				return
++			case p := <-c.writeCh:
++				if c.closed() {
++					return
++				}
++				c.send(p)
++				for i := int32(0); i < c.extraPoll; i++ {
++					c.send(nil)
++				}
++			}
++		}
++	}()
+ 	for i := range c.resolvers {
+ 		c.wg.Add(1)
+ 		go c.recv(i)
+@@ -368,51 +391,52 @@ func (c *xdnsClient) poll() {
+ 	}
+ }
+ 
+-func (c *xdnsClient) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
+-	packet, ok := <-c.readCh
+-	if ok {
+-		return copy(p, packet.p), packet.addr, nil
++func (c *xdnsClient) ReadFrom(p []byte) (int, net.Addr, error) {
++	packet, err := finalmask.ReadPacket(c.readCh, c.closeCh, &c.readDeadline)
++	if err != nil {
++		return 0, nil, err
+ 	}
+-	return 0, nil, io.ErrClosedPipe
++	n := copy(p, packet.p)
++
++	return n, packet.addr, nil
+ }
+ 
+ func (c *xdnsClient) WriteTo(p []byte, addr net.Addr) (n int, err error) {
+-	// Send without c.mu: a resolver write can block until Close closes the
+-	// resolver, and Close needs c.mu to reach it. A write that races Close
+-	// reaches a closed resolver, which drops it.
+-	if c.closed() {
+-		return 0, io.ErrClosedPipe
++	if err := c.writeDeadline.Check(c.closeCh); err != nil {
++		return 0, err
+ 	}
++
+ 	if len(p) == 0 || len(p) > 4096 {
+ 		return 0, errors.New("xdns: invalid packet size")
+ 	}
+-	c.send(p)
+-	for i := int32(0); i < c.extraPoll; i++ {
+-		c.send(nil)
++	if err := finalmask.QueuePacket(c.writeCh, append([]byte(nil), p...), c.closeCh, &c.writeDeadline); err != nil {
++		return 0, err
+ 	}
+ 	return len(p), nil
+ }
+ 
+ func (c *xdnsClient) Close() error {
+-	c.mu.Lock()
+-	defer c.mu.Unlock()
+-	if c.closed() {
+-		return nil
+-	}
+-	close(c.closeCh)
+-	for i := range c.resolvers {
+-		c.resolvers[i].Close()
+-	}
++	c.closeOnce.Do(func() {
++		close(c.closeCh)
++		for _, r := range c.resolvers {
++			r.Close()
++		}
++		<-c.runDone
++	})
+ 	return nil
+ }
+ 
+ func (c *xdnsClient) LocalAddr() net.Addr { return &net.UDPAddr{IP: net.IPv4zero} }
+ 
+-func (c *xdnsClient) SetDeadline(t time.Time) error { return nil }
++func (c *xdnsClient) SetDeadline(t time.Time) error {
++	c.readDeadline.Set(t)
++	c.writeDeadline.Set(t)
++	return nil
++}
+ 
+-func (c *xdnsClient) SetReadDeadline(t time.Time) error { return nil }
++func (c *xdnsClient) SetReadDeadline(t time.Time) error { c.readDeadline.Set(t); return nil }
+ 
+-func (c *xdnsClient) SetWriteDeadline(t time.Time) error { return nil }
++func (c *xdnsClient) SetWriteDeadline(t time.Time) error { c.writeDeadline.Set(t); return nil }
+ 
+ // ClientID identifies a client to the server; it travels in every query.
+ type ClientID [8]byte
+diff --git a/transport/finalmask/xdns/legacy.go b/transport/finalmask/xdns/legacy.go
+index 60a9fb68..b1517a68 100644
+--- a/transport/finalmask/xdns/legacy.go
++++ b/transport/finalmask/xdns/legacy.go
+@@ -84,11 +84,14 @@ type legacyClient struct {
+ 	zones     []string
+ 	index     int // next resolver, used by the send loop only
+ 
+-	readCh  chan packet
+-	writeCh chan []byte
+-	pollCh  chan struct{}
+-	closeCh chan struct{}
+-	once    sync.Once
++	readCh        chan packet
++	writeCh       chan []byte
++	pollCh        chan struct{}
++	closeCh       chan struct{}
++	readDeadline  finalmask.PacketDeadline
++	writeDeadline finalmask.PacketDeadline
++	closeOnce     sync.Once
++	workers       sync.WaitGroup
+ }
+ 
+ // NewLegacyClient opens the resolvers and starts the send and receive loops
+@@ -121,9 +124,11 @@ func NewLegacyClient(ctx context.Context, c *LegacyConfig, dialer *finalmask.Dia
+ 		}
+ 	}
+ 	for _, r := range client.resolvers {
+-		go client.recv(r)
++		client.workers.Add(1)
++		go func(r *legacyResolver) { defer client.workers.Done(); client.recv(r) }(r)
+ 	}
+-	go client.sendLoop()
++	client.workers.Add(1)
++	go func() { defer client.workers.Done(); client.sendLoop() }()
+ 	return client, nil
+ }
+ 
+@@ -231,15 +236,17 @@ func (c *legacyClient) recv(r *legacyResolver) {
+ }
+ 
+ func (c *legacyClient) ReadFrom(p []byte) (int, net.Addr, error) {
+-	select {
+-	case pkt := <-c.readCh:
+-		return copy(p, pkt.p), pkt.addr, nil
+-	case <-c.closeCh:
+-		return 0, nil, net.ErrClosed
++	pkt, err := finalmask.ReadPacket(c.readCh, c.closeCh, &c.readDeadline)
++	if err != nil {
++		return 0, nil, err
+ 	}
++	return copy(p, pkt.p), pkt.addr, nil
+ }
+ 
+ func (c *legacyClient) WriteTo(p []byte, _ net.Addr) (int, error) {
++	if err := c.writeDeadline.Check(c.closeCh); err != nil {
++		return 0, err
++	}
+ 	if c.closed() {
+ 		return 0, io.ErrClosedPipe
+ 	}
+@@ -256,22 +263,27 @@ func (c *legacyClient) WriteTo(p []byte, _ net.Addr) (int, error) {
+ }
+ 
+ func (c *legacyClient) Close() error {
+-	c.once.Do(func() {
++	c.closeOnce.Do(func() {
+ 		close(c.closeCh)
+ 		for _, r := range c.resolvers {
+ 			r.Close()
+ 		}
++		c.workers.Wait()
+ 	})
+ 	return nil
+ }
+ 
+ func (c *legacyClient) LocalAddr() net.Addr { return &net.UDPAddr{IP: net.IPv4zero} }
+ 
+-func (c *legacyClient) SetDeadline(time.Time) error { return nil }
++func (c *legacyClient) SetDeadline(t time.Time) error {
++	c.readDeadline.Set(t)
++	c.writeDeadline.Set(t)
++	return nil
++}
+ 
+-func (c *legacyClient) SetReadDeadline(time.Time) error { return nil }
++func (c *legacyClient) SetReadDeadline(t time.Time) error { c.readDeadline.Set(t); return nil }
+ 
+-func (c *legacyClient) SetWriteDeadline(time.Time) error { return nil }
++func (c *legacyClient) SetWriteDeadline(t time.Time) error { c.writeDeadline.Set(t); return nil }
+ 
+ // legacyQuery builds the query of the first client for p, a poll when p is
+ // empty.
+diff --git a/transport/finalmask/xdns/lifecycle_contract_test.go b/transport/finalmask/xdns/lifecycle_contract_test.go
+new file mode 100644
+index 00000000..7edbe99a
+--- /dev/null
++++ b/transport/finalmask/xdns/lifecycle_contract_test.go
+@@ -0,0 +1,35 @@
++package xdns
++
++import (
++	"context"
++	"net"
++	"testing"
++
++	"github.com/metacubex/mihomo/transport/finalmask/internal/contract"
++	"github.com/stretchr/testify/require"
++)
++
++func TestXDNSPacketContracts(t *testing.T) {
++	t.Run("server", func(t *testing.T) {
++		cfg := &Config{Domains: []DomainConfig{{Name: "t.example.com", LenLimit: 255, LabelLimit: 63}}}
++		server, _ := startServer(t, cfg)
++		contract.Packet(t, server)
++	})
++	t.Run("client", func(t *testing.T) {
++		raw, err := net.ListenPacket("udp", "127.0.0.1:0")
++		require.NoError(t, err)
++		defer raw.Close()
++		client, err := NewClient(context.Background(), &Config{Domains: []DomainConfig{{Name: "t.example.com", LenLimit: 255, LabelLimit: 63}}, Resolvers: []ResolverConfig{{Type: "udp", Addr: raw.LocalAddr().String()}}}, localDialer())
++		require.NoError(t, err)
++		contract.Packet(t, client)
++	})
++	t.Run("legacy", func(t *testing.T) {
++		addr := legacyEchoServer(t, "t.example.com")
++		cfg, ok, err := ParseCompact(map[string]any{"resolvers": []any{"t.example.com:txt+udp://" + addr}})
++		require.NoError(t, err)
++		require.True(t, ok)
++		client, err := cfg.WrapPacketConnClient(context.Background(), nil, nil, localDialer())
++		require.NoError(t, err)
++		contract.Packet(t, client)
++	})
++}
+diff --git a/transport/finalmask/xdns/resolver.go b/transport/finalmask/xdns/resolver.go
+index 077b0bbe..34176273 100644
+--- a/transport/finalmask/xdns/resolver.go
++++ b/transport/finalmask/xdns/resolver.go
+@@ -40,6 +40,7 @@ func NewResolver(ctx context.Context, config ResolverConfig, dialer *finalmask.D
+ 
+ type TCPResolver struct {
+ 	ctx    context.Context
++	cancel context.CancelFunc
+ 	addr   string
+ 	dialer *finalmask.Dialer
+ 
+@@ -56,8 +57,12 @@ type TCPResolver struct {
+ }
+ 
+ func NewTCPResolver(ctx context.Context, config ResolverConfig, dialer *finalmask.Dialer) (Resolver, error) {
++	resolverCtx, cancel := context.WithCancel(contextutils.WithoutCancel(ctx))
++	stop := context.AfterFunc(ctx, cancel)
++	defer stop()
+ 	r := &TCPResolver{
+-		ctx:     contextutils.WithoutCancel(ctx),
++		ctx:     resolverCtx,
++		cancel:  cancel,
+ 		addr:    config.Addr,
+ 		dialer:  dialer,
+ 		readCh:  make(chan []byte),
+@@ -176,6 +181,9 @@ func (r *TCPResolver) Send(p []byte) {
+ }
+ 
+ func (r *TCPResolver) Close() {
++	if r.cancel != nil {
++		r.cancel()
++	}
+ 	r.mu.Lock()
+ 	if r.closed() {
+ 		r.mu.Unlock()
+@@ -193,6 +201,7 @@ func (r *TCPResolver) Close() {
+ 
+ type UDPResolver struct {
+ 	ctx    context.Context
++	cancel context.CancelFunc
+ 	addr   string
+ 	dialer *finalmask.Dialer
+ 
+@@ -206,8 +215,12 @@ type UDPResolver struct {
+ }
+ 
+ func NewUDPResolver(ctx context.Context, config ResolverConfig, dialer *finalmask.Dialer) (Resolver, error) {
++	resolverCtx, cancel := context.WithCancel(contextutils.WithoutCancel(ctx))
++	stop := context.AfterFunc(ctx, cancel)
++	defer stop()
+ 	r := &UDPResolver{
+-		ctx:     contextutils.WithoutCancel(ctx),
++		ctx:     resolverCtx,
++		cancel:  cancel,
+ 		addr:    config.Addr,
+ 		dialer:  dialer,
+ 		readCh:  make(chan []byte),
+@@ -307,6 +320,9 @@ func (r *UDPResolver) Send(p []byte) {
+ }
+ 
+ func (r *UDPResolver) Close() {
++	if r.cancel != nil {
++		r.cancel()
++	}
+ 	r.mu.Lock()
+ 	if r.closed() {
+ 		r.mu.Unlock()
+diff --git a/transport/finalmask/xdns/server.go b/transport/finalmask/xdns/server.go
+index 419083f8..a498986f 100644
+--- a/transport/finalmask/xdns/server.go
++++ b/transport/finalmask/xdns/server.go
+@@ -8,6 +8,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/metacubex/mihomo/log"
++	"github.com/metacubex/mihomo/transport/finalmask"
+ 
+ 	"golang.org/x/net/dns/dnsmessage"
+ )
+@@ -45,12 +46,15 @@ type xdnsServer struct {
+ 	fragManager *FragManager
+ 	sendManager *SendManager
+ 
+-	readCh  chan packet
+-	recCh   chan *Rec
+-	drCh    chan resp
+-	closeCh chan struct{}
+-	wg      sync.WaitGroup
+-	mu      sync.RWMutex
++	readCh        chan packet
++	recCh         chan *Rec
++	drCh          chan resp
++	closeCh       chan struct{}
++	readDeadline  finalmask.PacketDeadline
++	writeDeadline finalmask.PacketDeadline
++	closeOnce     sync.Once
++	runDone       chan struct{}
++	wg            sync.WaitGroup
+ }
+ 
+ func NewServer(c *Config, raw net.PacketConn) (net.PacketConn, error) {
+@@ -81,7 +85,7 @@ func NewServer(c *Config, raw net.PacketConn) (net.PacketConn, error) {
+ 		// queueReply never blocks the receive loop; buffer error replies so a
+ 		// busy writer drops them only when this bounded queue is full.
+ 		drCh:    make(chan resp, 128),
+-		closeCh: make(chan struct{}),
++		closeCh: make(chan struct{}), runDone: make(chan struct{}),
+ 	}
+ 	go server.run()
+ 	return server, nil
+@@ -253,6 +257,7 @@ func (c *xdnsServer) read(buf []byte, addr net.Addr) {
+ }
+ 
+ func (c *xdnsServer) run() {
++	defer close(c.runDone)
+ 	c.wg.Add(1)
+ 	go c.recv()
+ 
+@@ -344,6 +349,8 @@ func (c *xdnsServer) send() {
+ 					select {
+ 					case p = <-stash:
+ 					case p = <-ch:
++					case <-c.closeCh:
++						return
+ 					case <-timer.C:
+ 					case nextRec = <-c.recCh:
+ 					}
+@@ -421,17 +428,20 @@ func formatError(reply *dnsmessage.Message) dnsmessage.Message {
+ 	return formErr
+ }
+ 
+-func (c *xdnsServer) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
+-	packet, ok := <-c.readCh
+-	if ok {
+-		n = copy(p, packet.p)
+-		pool4K.Put(packet.p[:cap(packet.p)])
+-		return n, packet.addr, nil
++func (c *xdnsServer) ReadFrom(p []byte) (int, net.Addr, error) {
++	packet, err := finalmask.ReadPacket(c.readCh, c.closeCh, &c.readDeadline)
++	if err != nil {
++		return 0, nil, err
+ 	}
+-	return 0, nil, io.ErrClosedPipe
++	n := copy(p, packet.p)
++	pool4K.Put(packet.p[:cap(packet.p)])
++	return n, packet.addr, nil
+ }
+ 
+ func (c *xdnsServer) WriteTo(p []byte, addr net.Addr) (n int, err error) {
++	if err := c.writeDeadline.Check(c.closeCh); err != nil {
++		return 0, err
++	}
+ 	if c.closed() {
+ 		return 0, io.ErrClosedPipe
+ 	}
+@@ -447,18 +457,20 @@ func (c *xdnsServer) WriteTo(p []byte, addr net.Addr) (n int, err error) {
+ }
+ 
+ func (c *xdnsServer) Close() error {
+-	c.mu.Lock()
+-	defer c.mu.Unlock()
+-	if c.closed() {
+-		return nil
+-	}
+-	close(c.closeCh)
+-	_ = c.PacketConn.Close()
++	c.closeOnce.Do(func() {
++		close(c.closeCh)
++		_ = c.PacketConn.Close()
++		<-c.runDone
++	})
+ 	return nil
+ }
+ 
+-func (c *xdnsServer) SetDeadline(t time.Time) error { return nil }
++func (c *xdnsServer) SetDeadline(t time.Time) error {
++	c.readDeadline.Set(t)
++	c.writeDeadline.Set(t)
++	return nil
++}
+ 
+-func (c *xdnsServer) SetReadDeadline(t time.Time) error { return nil }
++func (c *xdnsServer) SetReadDeadline(t time.Time) error { c.readDeadline.Set(t); return nil }
+ 
+-func (c *xdnsServer) SetWriteDeadline(t time.Time) error { return nil }
++func (c *xdnsServer) SetWriteDeadline(t time.Time) error { c.writeDeadline.Set(t); return nil }
+diff --git a/transport/finalmask/xicmp/xicmp.go b/transport/finalmask/xicmp/xicmp.go
+index 4ac4dabf..115f61df 100644
+--- a/transport/finalmask/xicmp/xicmp.go
++++ b/transport/finalmask/xicmp/xicmp.go
+@@ -11,7 +11,6 @@ import (
+ 	"encoding/binary"
+ 	goerrors "errors"
+ 	"fmt"
+-	"io"
+ 	"net"
+ 	"net/netip"
+ 	"sync"
+@@ -114,18 +113,21 @@ var listenICMP = func(dgram bool) (icmpSocket, icmpSocket, error) {
+ }
+ 
+ type clientConn struct {
+-	icmp4    icmpSocket
+-	icmp6    icmpSocket
+-	udp      bool
+-	ips      []netip.Addr
+-	ip       net.IP
+-	clientID [8]byte
+-	id       int
+-	seq      int
+-	readCh   chan packet
+-	closeCh  chan struct{}
+-	wg       sync.WaitGroup
+-	mu       sync.Mutex
++	icmp4         icmpSocket
++	icmp6         icmpSocket
++	udp           bool
++	ips           []netip.Addr
++	ip            net.IP
++	clientID      [8]byte
++	id            int
++	seq           int
++	readCh        chan packet
++	closeCh       chan struct{}
++	wg            sync.WaitGroup
++	mu            sync.Mutex
++	closeOnce     sync.Once
++	readDeadline  finalmask.PacketDeadline
++	writeDeadline finalmask.PacketDeadline
+ }
+ 
+ func NewConnClient(c *Config, dest *finalmask.Destination) (net.PacketConn, error) {
+@@ -249,20 +251,25 @@ func (c *clientConn) recv(sock icmpSocket, proto int, reply icmp.Type) {
+ }
+ 
+ func (c *clientConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
+-	packet, ok := <-c.readCh
+-	if ok {
++	packet, err := finalmask.ReadPacket(c.readCh, c.closeCh, &c.readDeadline)
++	if err != nil {
++		return 0, nil, err
++	}
++	{
+ 		if packet.p != nil {
+ 			n = copy(p, packet.p)
+ 			pool.Put(packet.p[:cap(packet.p)])
+ 		}
+ 		return n, packet.addr, packet.err
+ 	}
+-	return 0, nil, io.EOF
+ }
+ 
+ // WriteTo sends p as an echo request to one of the server's addresses; the
+ // client ID in front of the data lets the server tell clients apart.
+ func (c *clientConn) WriteTo(p []byte, _ net.Addr) (n int, err error) {
++	if err := c.writeDeadline.Check(c.closeCh); err != nil {
++		return 0, err
++	}
+ 	if len(p)+16 > finalmask.UDPSize {
+ 		log.Debugln("[finalmask] xicmp: drop packet with size %d", len(p))
+ 		return 0, nil
+@@ -313,20 +320,17 @@ func (c *clientConn) WriteTo(p []byte, _ net.Addr) (n int, err error) {
+ }
+ 
+ func (c *clientConn) Close() error {
+-	c.mu.Lock()
+-	defer c.mu.Unlock()
+-	if c.closed() {
+-		return nil
+-	}
+-	close(c.closeCh)
+-	if c.icmp4 != nil {
+-		_ = c.icmp4.Close()
+-	}
+-	if c.icmp6 != nil {
+-		_ = c.icmp6.Close()
+-	}
+-	c.wg.Wait()
+-	close(c.readCh)
++	c.closeOnce.Do(func() {
++		close(c.closeCh)
++		if c.icmp4 != nil {
++			_ = c.icmp4.Close()
++		}
++		if c.icmp6 != nil {
++			_ = c.icmp6.Close()
++		}
++		c.wg.Wait()
++		close(c.readCh)
++	})
+ 	return nil
+ }
+ 
+@@ -345,14 +349,19 @@ func (c *clientConn) each(f func(icmpSocket) error) error {
+ }
+ 
+ func (c *clientConn) SetDeadline(t time.Time) error {
+-	return c.each(func(s icmpSocket) error { return s.SetDeadline(t) })
++	if err := c.SetReadDeadline(t); err != nil {
++		return err
++	}
++	return c.SetWriteDeadline(t)
+ }
+ 
+ func (c *clientConn) SetReadDeadline(t time.Time) error {
+-	return c.each(func(s icmpSocket) error { return s.SetReadDeadline(t) })
++	c.readDeadline.Set(t)
++	return nil
+ }
+ 
+ func (c *clientConn) SetWriteDeadline(t time.Time) error {
++	c.writeDeadline.Set(t)
+ 	return c.each(func(s icmpSocket) error { return s.SetWriteDeadline(t) })
+ }
+ 
+diff --git a/transport/finalmask/xicmp/xicmp_test.go b/transport/finalmask/xicmp/xicmp_test.go
+index 429ba5c2..17bed271 100644
+--- a/transport/finalmask/xicmp/xicmp_test.go
++++ b/transport/finalmask/xicmp/xicmp_test.go
+@@ -9,6 +9,7 @@ import (
+ 
+ 	"github.com/metacubex/mihomo/constant/features"
+ 	"github.com/metacubex/mihomo/transport/finalmask"
++	"github.com/metacubex/mihomo/transport/finalmask/internal/contract"
+ 
+ 	"github.com/stretchr/testify/require"
+ 	"golang.org/x/net/icmp"
+@@ -156,3 +157,13 @@ func TestRefusedUnderCMFA(t *testing.T) {
+ 	require.ErrorIs(t, err, errCMFA)
+ 	require.False(t, opened)
+ }
++
++func TestXICMPPacketContract(t *testing.T) {
++	old := listenICMP
++	socket := newFakeSocket(1)
++	listenICMP = func(bool) (icmpSocket, icmpSocket, error) { return socket, nil, nil }
++	defer func() { listenICMP = old }()
++	conn, err := NewConnClient(&Config{}, &finalmask.Destination{Host: "127.0.0.1", Port: 1})
++	require.NoError(t, err)
++	contract.Packet(t, conn)
++}

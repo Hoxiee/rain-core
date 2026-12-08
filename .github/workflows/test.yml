@@ -16,6 +16,15 @@ env:
   GO_VERSION: '1.27.1'
 
 jobs:
+  tooling:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - run: bash -n tool/*.sh && tool/patch_test.sh && python3 tool/provenance.py --check
+
   series:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -41,5 +50,33 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
-      - name: mux.cool interop against pinned Xray-core
+      - name: Mux.Cool and Finalmask interop against pinned Xray-core
         run: ./tool/xray_interop.sh
+
+  compile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - {os: linux, arch: amd64}
+          - {os: linux, arch: arm64}
+          - {os: windows, arch: amd64}
+          - {os: windows, arch: arm64}
+          - {os: darwin, arch: amd64}
+          - {os: darwin, arch: arm64}
+          - {os: android, arch: arm64}
+        tags: ['', with_gvisor]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - name: Cross-compile the full host profile
+        env:
+          GOOS: ${{ matrix.target.os }}
+          GOARCH: ${{ matrix.target.arch }}
+          BUILD_TAGS: ${{ matrix.tags }}
+        run: ./tool/compile.sh

@@ -116,8 +116,11 @@ tool/patch.sh check  ../mihomo --profile core
 tool/patch.sh revert ../mihomo --profile rainclash
 ```
 
-`apply` uses plain `git apply`. It skips patches that are already applied and stops at the first
-patch that does not apply, printing the `git apply --3way` command to resolve it. Do not commit
+`check`, `status`, `apply` and `revert` validate the ordered series in a disposable copy of the
+worktree, including nonignored untracked files. They reconstruct a compatible applied prefix and
+replay the whole profile before changing the target. This handles dependent patches and repeated
+`apply`; damaged or out-of-order trees fail before mutation. The target index is preserved.
+Profiles reject missing files, empty expansions, duplicate patches and include cycles. Do not commit
 applied patches into the mihomo checkout: the series is the source of truth.
 
 ## Test
@@ -133,8 +136,16 @@ tool/test.sh --profile rainclash --keep   # leave the checkout for inspection
 tool/test.sh --profile core --build     # also compile every patched package
 ```
 
-The packages are listed in `tool/packages.txt`. The build uses `with_gvisor`, the tag RainClash
-ships with. Tests that need an Xray binary or external network skip themselves.
+The packages are listed in `tool/packages.txt`. `tool/gofmt.sh` checks tracked and newly added Go
+files. `tool/race-packages.txt` covers Finalmask, XHTTP, XDRIVE, MASQUE, DNS, Provider, Tunnel,
+TLS, Vision, pingconfig and resource; Mux.Cool additionally runs twenty times under the race
+detector. The build uses `with_gvisor`, the tag RainClash ships with. Tests that need an Xray
+binary or external network skip themselves. `tool/patch_test.sh` exercises dependent series in
+disposable repositories.
+
+`tool/compile.sh` cross-compiles library packages for `GOOS`/`GOARCH` and `BUILD_TAGS`. CI covers
+Linux, Windows and macOS on amd64/arm64 plus Android arm64, with and without `with_gvisor`.
+Cross-compilation does not run tests on those operating systems.
 
 `tool/xray_interop.sh` runs the mux.cool interop test against a pinned Xray-core release. It
 downloads `Xray-linux-64.zip` for `XRAY_VERSION` (default 26.11.9), verifies `XRAY_SHA256`, clones
@@ -144,6 +155,10 @@ the base, applies the `core` profile and runs `TestXrayInterop`:
 tool/xray_interop.sh
 tool/xray_interop.sh --target ../RainClash/core/mihomo   # existing core-profile checkout
 ```
+
+The interop script also checks TCP/UDP Finalmask, live UDPHop and the working REALITY/Vision
+combinations under the race detector. Stock Xray 26.11.9 panics with REALITY and several server
+masks that lack `CloseWrite`; these combinations remain a documented peer limitation.
 
 CI runs the profile matrix with `--build` on the `core` profile and the same interop script in a
 separate job. Both reject a tag whose commit differs from `base.env`. Without `MIHOMO_XRAY_BIN`
@@ -174,11 +189,11 @@ the documented errors, and the goroutine count must return to its pre-run baseli
 
 ## Profiles
 
-| Profile | Patches | Contents |
-|---|---:|---|
-| `core` | 64 | xray 61 + diagnostics 3 |
-| `flclash` | 66 | core + FlClash host 1 + feature.Android adaptation 1 |
-| `rainclash` | 90 | flclash + RainClash 23 + xray/0065 |
+| Profile | Contents |
+|---|---|
+| `core` | Xray compatibility, transport hardening and diagnostics |
+| `flclash` | core + FlClash host integration and feature.Android adaptation |
+| `rainclash` | flclash + RainClash product patches and xray/0065 |
 
 `core` is independently usable by any mihomo host. `flclash` keeps the FlClash contract. `rainclash`
 is what the RainClash application consumes.
@@ -461,3 +476,26 @@ XDRIVE carries MPL-2.0 headers from Xray-core. Detailed credits are in [CREDITS.
 
 The patches are provided as-is. They are not a claim that the resulting binary is identical to
 stock mihomo: the host layers deliberately change lifecycle and can change the selected outbound.
+
+## Composition audit
+
+[AUDIT.md](AUDIT.md) records RC-001–RC-018, the additional lifecycle and Vision fixes, commands,
+source pins and the remaining stock-peer/platform limits. [provenance.toml](provenance.toml)
+records patch hashes, changed source files, the audited import revision and links to hardening
+patches. Comparison snapshots are pinned separately; an unrecorded historical donor revision
+remains unrecorded. Refresh patch metadata with `python3 tool/provenance.py --write` and check it
+with `python3 tool/provenance.py --check`.
+
+The same bounded probes can be run against a disposable patched tree, pristine mihomo and
+Prizrak; results include explicit unsupported capabilities and expected donor failures:
+
+```bash
+python3 tool/compare.py --rain-target /tmp/patched-mihomo --out /tmp/core-comparison
+```
+
+XHTTP accepts writes into a bounded relay (32 KiB per direction) so deadlines can expire and be
+cleared without destroying the HTTP session. A one-second graceful close reports incomplete
+upload/HTTP-response errors and aborts outstanding requests; ambiguous uploads are never retried.
+The public connection does not advertise half-close: packet-up has no independent FIN marker.
+Finalmask UDP handshakes share one waiter per destination, have a ten-second upper bound, and
+use cancellable waits. Captured variables stay scoped to their peer.

@@ -1,0 +1,12 @@
+./transport/finalmask/...
+./transport/xhttp/
+./transport/xdrive/
+./transport/masque/
+./transport/vless/muxcool/
+./dns/
+./adapter/provider/
+./tunnel/
+./component/tls/
+./component/pingconfig/
+./component/resource/
+./transport/vless/vision/

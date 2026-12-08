@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/series/tool" "$tmp/series/profiles" "$tmp/series/patches/test"
+cp "$ROOT/tool/patch.sh" "$tmp/series/tool/patch.sh"
+manager="$tmp/series/tool/patch.sh"
+target="$tmp/target"
+git init -q "$target"
+printf 'base\n' > "$target/value"
+printf 'logging enabled\n' > "$target/controller"
+git -C "$target" add value controller
+git -C "$target" -c user.name=fixture -c user.email=fixture@example.invalid commit -qm base
+printf 'first\n' > "$target/value"
+printf 'package fixture\n' > "$target/added.go"
+git -C "$target" add -N added.go
+git -C "$target" diff > "$tmp/series/patches/test/one.patch"
+git -C "$target" add value added.go
+printf 'package fixture\n\nvar Version = 2\n' > "$target/added.go"
+printf 'second\n' > "$target/value"
+git -C "$target" diff > "$tmp/series/patches/test/two.patch"
+git -C "$target" reset --hard -q HEAD
+printf 'test/one.patch\ntest/two.patch' > "$tmp/series/profiles/test.txt"
+printf 'logging disabled\n' > "$target/controller"
+git -C "$target" diff -- controller > "$tmp/series/patches/test/three.patch"
+git -C "$target" add controller
+printf 'logging enabled\n' > "$target/controller"
+git -C "$target" diff -- controller > "$tmp/series/patches/test/four.patch"
+git -C "$target" reset --hard -q HEAD
+printf 'include test.txt\ntest/three.patch\ntest/four.patch\n' > "$tmp/series/profiles/cancellation.txt"
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+reject() {
+  if "$manager" "$@" > "$tmp/output" 2>&1; then fail "accepted $*"; fi
+}
+snapshot() {
+  git -C "$target" diff --binary HEAD
+  git -C "$target" ls-files --stage
+  git -C "$target" ls-files --others --exclude-standard
+  cat "$target/value"
+}
+original=$(snapshot)
+"$manager" check "$target" --profile test >/dev/null
+"$manager" check "$target" --profile cancellation >/dev/null
+[ "$(snapshot)" = "$original" ] || fail 'check mutated target'
+"$manager" status "$target" --profile test > "$tmp/status"
+[ "$(grep -c '^pending' "$tmp/status")" = 2 ] || fail 'pending series'
+"$manager" apply "$target" --profile test >/dev/null
+[ "$(cat "$target/value")" = second ] || fail 'dependent apply'
+"$manager" apply "$target" --profile test >/dev/null
+"$manager" check "$target" --profile test >/dev/null
+"$manager" status "$target" --profile test > "$tmp/status"
+[ "$(grep -c '^applied' "$tmp/status")" = 2 ] || fail 'applied series'
+"$manager" revert "$target" --profile test >/dev/null
+[ "$(snapshot)" = "$original" ] || fail 'revert changed original state'
+git -C "$target" apply "$tmp/series/patches/test/one.patch"
+"$manager" apply "$target" --profile test >/dev/null
+printf 'corrupted\n' > "$target/value"
+corrupted=$(snapshot)
+reject check "$target" --profile test
+reject apply "$target" --profile test
+reject revert "$target" --profile test
+[ "$(snapshot)" = "$corrupted" ] || fail 'failed preflight mutated target'
+git -C "$target" reset --hard -q HEAD
+rm "$target/added.go"
+printf 'package unrelated\n' > "$target/untracked file.go"
+printf 'staged data\n' > "$target/staged.txt"
+git -C "$target" add value staged.txt
+before=$(snapshot)
+index_before=$(sha256sum "$target/.git/index")
+"$manager" check "$target" --profile test >/dev/null
+[ "$(snapshot)" = "$before" ] || fail 'untracked/index preservation'
+[ "$(sha256sum "$target/.git/index")" = "$index_before" ] || fail 'check wrote target index'
+reject list --profile missing
+: > "$tmp/series/profiles/empty.txt"
+reject list --profile empty
+printf 'include missing.txt\n' > "$tmp/series/profiles/broken.txt"
+reject list --profile broken
+printf 'include cycle.txt\n' > "$tmp/series/profiles/cycle.txt"
+reject list --profile cycle
+printf 'test/one.patch\ninclude test.txt\n' > "$tmp/series/profiles/duplicate.txt"
+reject list --profile duplicate
+printf 'test/absent.patch\n' > "$tmp/series/profiles/absent.txt"
+reject list --profile absent
+printf 'include ../test.txt\n' > "$tmp/series/profiles/escape.txt"
+reject list --profile escape
+printf 'test/one.patch\r\n# comment\r\n' > "$tmp/series/profiles/crlf.txt"
+[ "$("$manager" list --profile crlf)" = test/one.patch ] || fail 'CRLF profile'
+printf 'package fixture\nfunc  Bad( ){}\n' > "$target/new file.go"
+if (cd "$target" && "$ROOT/tool/gofmt.sh") > "$tmp/format-output" 2>&1; then fail 'gofmt skipped untracked file'; fi
+gofmt -w "$target/new file.go"
+rm "$target/untracked file.go"
+(cd "$target" && "$ROOT/tool/gofmt.sh")
+printf 'patch manager ok\n'

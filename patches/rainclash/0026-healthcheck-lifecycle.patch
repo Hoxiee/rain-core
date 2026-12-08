@@ -1,0 +1,355 @@
+rain-core: rainclash/0026-healthcheck-lifecycle
+Source: rain-core composition audit, RC hardening (2026-12-08).
+
+diff --git a/adapter/provider/healthcheck.go b/adapter/provider/healthcheck.go
+index 7d25c6c7..90df3ba2 100644
+--- a/adapter/provider/healthcheck.go
++++ b/adapter/provider/healthcheck.go
+@@ -42,7 +42,9 @@ type HealthCheck struct {
+ 	lastCheck      atomic.TypedValue[time.Time]
+ 	singleDo       *singledo.Single[struct{}]
+ 	scheduledDo    *singledo.Single[struct{}]
+-	pingWG         sync.WaitGroup
++	lifecycleMu    sync.Mutex
++	closing        bool
++	tasks          sync.WaitGroup
+ 	timeout        time.Duration
+ 	owner          string
+ }
+@@ -83,21 +85,29 @@ func hcTickDecision(suppressed, screenOff bool, sinceTouch, interval time.Durati
+ const backgroundInterval = 30 * time.Minute
+ 
+ func (hc *HealthCheck) process() {
+-	ticker := time.NewTicker(hc.interval)
+-	go hc.check()
++	if !hc.beginTask() {
++		return
++	}
++	defer hc.tasks.Done()
++	hc.mu.Lock()
++	interval := hc.interval
++	hc.mu.Unlock()
++	if interval <= 0 {
++		return
++	}
++	ticker := time.NewTicker(interval)
++	defer ticker.Stop()
++	hc.launch(hc.check)
+ 	for url, profile := range hc.profiledURLs() {
+ 		url, profile := url, profile
+-		hc.pingWG.Add(1)
+-		go func() {
+-			defer hc.pingWG.Done()
+-			hc.pingLoop(url, profile)
+-		}()
++		hc.launch(func() { hc.pingLoop(url, profile) })
+ 	}
+ 	var deferred bool
+ 	for {
++		wake := screenWake()
+ 		select {
+ 		case <-ticker.C:
+-			switch hcTickDecision(autoHealthCheckSuppressed(hc.owner), screenOff(), time.Since(hc.lastTouch.Load()), hc.interval, hc.lazy) {
++			switch hcTickDecision(autoHealthCheckSuppressed(hc.owner), screenOff(), time.Since(hc.lastTouch.Load()), interval, hc.lazy) {
+ 			case hcDefer:
+ 				deferred = true
+ 				log.Debugln("Defer health check until the screen comes back")
+@@ -106,12 +116,14 @@ func (hc *HealthCheck) process() {
+ 			default:
+ 				hc.scheduledCheck()
+ 			}
+-		case <-screenWake():
++		case <-wake:
+ 			if !deferred {
+ 				continue
+ 			}
+-			deferred = false
+-			hc.scheduledCheck()
++			if hcTickDecision(autoHealthCheckSuppressed(hc.owner), screenOff(), time.Since(hc.lastTouch.Load()), interval, hc.lazy) == hcRun {
++				deferred = false
++				hc.scheduledCheck()
++			}
+ 		case <-hc.ctx.Done():
+ 			ticker.Stop()
+ 			return
+@@ -128,7 +140,15 @@ func (hc *HealthCheck) scheduledCheck() {
+ }
+ 
+ func (hc *HealthCheck) setProxies(proxies []C.Proxy) {
+-	hc.proxies = proxies
++	hc.mu.Lock()
++	hc.proxies = append([]C.Proxy(nil), proxies...)
++	hc.mu.Unlock()
++}
++
++func (hc *HealthCheck) proxySnapshot() []C.Proxy {
++	hc.mu.Lock()
++	defer hc.mu.Unlock()
++	return hc.proxies
+ }
+ 
+ func (hc *HealthCheck) registerHealthCheckTask(url string, expectedStatus utils.IntRanges[uint16], filter string, interval uint) {
+@@ -179,6 +199,8 @@ func splitAndAddFiltersToExtra(filter string, option *extraOption) {
+ }
+ 
+ func (hc *HealthCheck) auto() bool {
++	hc.mu.Lock()
++	defer hc.mu.Unlock()
+ 	return hc.interval != 0
+ }
+ 
+@@ -195,7 +217,11 @@ func (hc *HealthCheck) check() {
+ // run checks the urls; without profiled, the ones a ping-config profile
+ // schedules itself are left to their own loop.
+ func (hc *HealthCheck) run(single *singledo.Single[struct{}], profiled bool) {
+-	if len(hc.proxies) == 0 {
++	if !hc.beginTask() {
++		return
++	}
++	defer hc.tasks.Done()
++	if len(hc.proxySnapshot()) == 0 {
+ 		return
+ 	}
+ 
+@@ -212,11 +238,9 @@ func (hc *HealthCheck) run(single *singledo.Single[struct{}], profiled bool) {
+ 		}
+ 
+ 		// execute extra health check
+-		if len(hc.extra) != 0 {
+-			for url, option := range hc.extra {
+-				if profiled || pingconfig.Lookup(url) == nil {
+-					hc.execute(b, url, id, option)
+-				}
++		for url, option := range hc.extraSnapshot() {
++			if profiled || pingconfig.Lookup(url) == nil {
++				hc.execute(b, url, id, option)
+ 			}
+ 		}
+ 		_ = b.Wait()
+@@ -239,7 +263,7 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
+ 		timeout = profile.CheckTimeout(hc.timeout)
+ 	}
+ 
+-	for _, proxy := range hc.proxies {
++	for _, proxy := range hc.proxySnapshot() {
+ 		// skip proxies that do not require health check
+ 		if filterReg != nil {
+ 			if match, _ := filterReg.MatchString(proxy.Name()); !match {
+@@ -259,9 +283,29 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
+ 	}
+ }
+ 
++func (hc *HealthCheck) beginTask() bool {
++	hc.lifecycleMu.Lock()
++	defer hc.lifecycleMu.Unlock()
++	if hc.closing {
++		return false
++	}
++	hc.tasks.Add(1)
++	return true
++}
++
++func (hc *HealthCheck) launch(task func()) {
++	if !hc.beginTask() {
++		return
++	}
++	go func() { defer hc.tasks.Done(); task() }()
++}
++
+ func (hc *HealthCheck) close() {
++	hc.lifecycleMu.Lock()
++	hc.closing = true
+ 	hc.ctxCancel()
+-	hc.pingWG.Wait()
++	hc.lifecycleMu.Unlock()
++	hc.tasks.Wait()
+ 	pingconfig.Release(hc)
+ }
+ 
+@@ -303,7 +347,7 @@ func (hc *HealthCheck) option(url string) *extraOption {
+ 	hc.mu.Lock()
+ 	defer hc.mu.Unlock()
+ 	if option, ok := hc.extra[url]; ok {
+-		return option
++		return option.snapshot()
+ 	}
+ 	return &extraOption{expectedStatus: hc.expectedStatus}
+ }
+@@ -354,12 +398,16 @@ func (hc *HealthCheck) pingCycleDue(cycle time.Duration) bool {
+ // (a manual test, a failed dial) less than half an interval ago is skipped
+ // once. own holds, per node, when the loop's own last check of it ends.
+ func (hc *HealthCheck) pingCycle(url string, profile *pingconfig.Profile, rnd *rand.Rand, sem chan struct{}, own map[C.Proxy]time.Time, start time.Time) {
++	if !hc.beginTask() {
++		return
++	}
++	defer hc.tasks.Done()
+ 	option := hc.option(url)
+ 	filterReg, expectedStatus := option.compile()
+ 
+ 	var nodes []C.Proxy
+ 	keep := map[any]struct{}{}
+-	for _, proxy := range hc.proxies {
++	for _, proxy := range hc.proxySnapshot() {
+ 		if filterReg != nil {
+ 			if match, _ := filterReg.MatchString(proxy.Name()); !match {
+ 				continue
+@@ -407,7 +455,12 @@ func (hc *HealthCheck) pingCycle(url string, profile *pingconfig.Profile, rnd *r
+ 		case <-hc.ctx.Done():
+ 			return
+ 		}
++		if !hc.beginTask() {
++			<-sem
++			return
++		}
+ 		go func() {
++			defer hc.tasks.Done()
+ 			defer func() { <-sem }()
+ 			ctx, cancel := context.WithTimeout(hc.ctx, timeout)
+ 			defer cancel()
+@@ -434,7 +487,7 @@ func NewHealthCheck(proxies []C.Proxy, url string, timeout uint, interval uint,
+ 	return &HealthCheck{
+ 		ctx:            ctx,
+ 		ctxCancel:      cancel,
+-		proxies:        proxies,
++		proxies:        append([]C.Proxy(nil), proxies...),
+ 		url:            url,
+ 		timeout:        time.Duration(timeout) * time.Millisecond,
+ 		extra:          map[string]*extraOption{},
+@@ -445,3 +498,21 @@ func NewHealthCheck(proxies []C.Proxy, url string, timeout uint, interval uint,
+ 		scheduledDo:    singledo.NewSingle[struct{}](time.Second),
+ 	}
+ }
++
++func (option *extraOption) snapshot() *extraOption {
++	copy := &extraOption{expectedStatus: append(utils.IntRanges[uint16](nil), option.expectedStatus...), filters: make(map[string]struct{}, len(option.filters))}
++	for filter := range option.filters {
++		copy.filters[filter] = struct{}{}
++	}
++	return copy
++}
++
++func (hc *HealthCheck) extraSnapshot() map[string]*extraOption {
++	hc.mu.Lock()
++	defer hc.mu.Unlock()
++	extra := make(map[string]*extraOption, len(hc.extra))
++	for url, option := range hc.extra {
++		extra[url] = option.snapshot()
++	}
++	return extra
++}
+diff --git a/adapter/provider/healthcheck_lifecycle_test.go b/adapter/provider/healthcheck_lifecycle_test.go
+new file mode 100644
+index 00000000..cfea4266
+--- /dev/null
++++ b/adapter/provider/healthcheck_lifecycle_test.go
+@@ -0,0 +1,110 @@
++package provider
++
++import (
++	"context"
++	"math/rand"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/common/utils"
++	C "github.com/metacubex/mihomo/constant"
++	"github.com/stretchr/testify/require"
++)
++
++type joinedPingProxy struct {
++	*pingProxy
++	started  chan struct{}
++	canceled chan struct{}
++	release  chan struct{}
++}
++
++func (p *joinedPingProxy) URLTest(ctx context.Context, _ string, _ utils.IntRanges[uint16]) (uint16, error) {
++	close(p.started)
++	<-ctx.Done()
++	close(p.canceled)
++	<-p.release
++	return 0, ctx.Err()
++}
++
++func TestHealthCheckCloseJoinsNestedWorkers(t *testing.T) {
++	p := &joinedPingProxy{pingProxy: newPingProxy("blocked"), started: make(chan struct{}), canceled: make(chan struct{}), release: make(chan struct{})}
++	hc := NewHealthCheck([]C.Proxy{p}, pingURL, 5000, 1, false, nil)
++	profile := pingProfile(pingURL, time.Millisecond, 1)
++	go hc.pingCycle(pingURL, profile, rand.New(rand.NewSource(1)), make(chan struct{}, maxPingChecks), map[C.Proxy]time.Time{}, time.Now())
++	select {
++	case <-p.started:
++	case <-time.After(time.Second):
++		t.Fatal("worker not started")
++	}
++	closed := make(chan struct{})
++	go func() { hc.close(); close(closed) }()
++	<-p.canceled
++	select {
++	case <-closed:
++		t.Fatal("close returned while URLTest still owned work")
++	default:
++	}
++	close(p.release)
++	select {
++	case <-closed:
++	case <-time.After(time.Second):
++		t.Fatal("close failed to join worker")
++	}
++	hc.check()
++	hc.process()
++}
++
++func TestHealthCheckUpdateSnapshotRace(t *testing.T) {
++	proxies, _ := pingProxies(4)
++	hc := NewHealthCheck(proxies, pingURL, 100, 1, false, nil)
++	var wg sync.WaitGroup
++	wg.Add(3)
++	go func() {
++		defer wg.Done()
++		for i := 0; i < 100; i++ {
++			hc.setProxies(proxies[:i%5])
++		}
++	}()
++	go func() {
++		defer wg.Done()
++		for i := 0; i < 100; i++ {
++			hc.check()
++		}
++	}()
++	go func() {
++		defer wg.Done()
++		for i := 0; i < 100; i++ {
++			hc.pingCycle(pingURL, pingProfile(pingURL, time.Microsecond, 1), rand.New(rand.NewSource(1)), make(chan struct{}, maxPingChecks), map[C.Proxy]time.Time{}, time.Now())
++		}
++	}()
++	wg.Wait()
++	hc.close()
++	for i := 0; i < 50; i++ {
++		wg.Add(1)
++		go func() { defer wg.Done(); hc.process(); hc.check(); hc.close() }()
++	}
++	wg.Wait()
++}
++
++func TestHealthWakeRechecksOwnSuppressionAndScreen(t *testing.T) {
++	for _, off := range []bool{false, true} {
++		p := newPingProxy("a")
++		hc := NewHealthCheck([]C.Proxy{p}, plainURL, 100, 1, false, nil)
++		hc.interval = 5 * time.Millisecond
++		hc.owner = "a"
++		SetScreenOff(off)
++		SetAutoHealthCheckSuppressed([]string{"a", "b"})
++		go hc.process()
++		require.Eventually(t, func() bool { return p.count(plainURL) == 1 }, time.Second, time.Millisecond)
++		time.Sleep(15 * time.Millisecond)
++		SetAutoHealthCheckSuppressed([]string{"a"})
++		require.Never(t, func() bool { return p.count(plainURL) > 1 }, 30*time.Millisecond, time.Millisecond)
++		SetAutoHealthCheckSuppressed(nil)
++		if off {
++			require.Never(t, func() bool { return p.count(plainURL) > 1 }, 30*time.Millisecond, time.Millisecond)
++		}
++		hc.close()
++		SetScreenOff(false)
++	}
++}

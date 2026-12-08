@@ -60,6 +60,13 @@ xray/0070-freedom-outbound.patch
 xray/0071-share-link-reality-password.patch
 xray/0072-share-link-validation.patch
 xray/0073-protocol-rule-ip-destination.patch
+xray/0074-finalmask-custom-lifecycle.patch
+xray/0075-xhttp-io-lifecycle.patch
+xray/0076-dns-stale-cancellation.patch
+xray/0077-xhttp-session-validation.patch
+xray/0078-finalmask-packet-contracts.patch
+xray/0079-xdrive-worker-shutdown.patch
+xray/0080-vision-concurrent-classification.patch
 diagnostics/0001-probe-error-details.patch
 diagnostics/0002-proxy-transfer-test.patch
 diagnostics/0003-proxy-transfer-export.patch

@@ -1,0 +1,169 @@
+rain-core: xray/0080-vision-concurrent-classification
+Source: rain-core composition audit, RC hardening (2026-12-08).
+
+diff --git a/adapter/finalmask_xray_test.go b/adapter/finalmask_xray_test.go
+index fd5dafde..7956440a 100644
+--- a/adapter/finalmask_xray_test.go
++++ b/adapter/finalmask_xray_test.go
+@@ -191,7 +191,7 @@ func startXray(t *testing.T, bin string, s xrayServer) {
+ 	}
+ 	t.Cleanup(func() {
+ 		_ = cmd.Process.Kill()
+-		_, _ = cmd.Process.Wait()
++		_ = cmd.Wait()
+ 		if t.Failed() {
+ 			log, _ := os.ReadFile(logFile)
+ 			t.Logf("xray config:\n%s\nxray output:\n%s\nxray log:\n%s", data, out.String(), log)
+diff --git a/transport/vless/vision/concurrency_test.go b/transport/vless/vision/concurrency_test.go
+new file mode 100644
+index 00000000..7f7ae84c
+--- /dev/null
++++ b/transport/vless/vision/concurrency_test.go
+@@ -0,0 +1,32 @@
++package vision
++
++import (
++	"io"
++	"sync"
++	"testing"
++
++	N "github.com/metacubex/mihomo/common/net"
++)
++
++func TestConcurrentTLSFilteringAndWrite(t *testing.T) {
++	c := &Conn{ExtendedWriter: N.NewExtendedWriter(io.Discard), packetsToFilter: 100000, writeFilterApplicationData: true}
++	hello := []byte{0x16, 0x03, 0x03, 0, 1, 1, 0, 0}
++	var wg sync.WaitGroup
++	wg.Add(2)
++	go func() {
++		defer wg.Done()
++		for i := 0; i < 1000; i++ {
++			c.FilterTLS(hello)
++		}
++	}()
++	go func() {
++		defer wg.Done()
++		for i := 0; i < 1000; i++ {
++			if _, err := c.Write(append([]byte(nil), hello...)); err != nil {
++				t.Error(err)
++				return
++			}
++		}
++	}()
++	wg.Wait()
++}
+diff --git a/transport/vless/vision/conn.go b/transport/vless/vision/conn.go
+index a4d236c1..d18e0723 100644
+--- a/transport/vless/vision/conn.go
++++ b/transport/vless/vision/conn.go
+@@ -7,6 +7,7 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"net"
++	"sync"
+ 	"unsafe"
+ 
+ 	"github.com/metacubex/mihomo/common/buf"
+@@ -31,6 +32,7 @@ type Conn struct {
+ 	input    *bytes.Reader // &tlsConn.input or nil
+ 	rawInput *bytes.Buffer // &tlsConn.rawInput or nil
+ 
++	tlsMu                      sync.Mutex
+ 	packetsToFilter            int
+ 	isTLS                      bool
+ 	isTLS12orAbove             bool
+@@ -105,7 +107,6 @@ func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
+ 	if vc.readProcess {
+ 		switch vc.readLastCommand {
+ 		case commandPaddingContinue:
+-			//if vc.isTLS || vc.packetsToFilter > 0 {
+ 			need := PaddingHeaderLen
+ 			if !vc.readFilterUUID {
+ 				need = PaddingHeaderLen - uuid.Size
+@@ -135,7 +136,6 @@ func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
+ 			log.Debugln("XTLS Vision read padding: command=%d, payloadLen=%d, paddingLen=%d",
+ 				vc.readLastCommand, vc.readRemainingContent, vc.readRemainingPadding)
+ 			return vc.ReadBuffer(buffer)
+-			//}
+ 		case commandPaddingEnd:
+ 			vc.readProcess = false
+ 			return vc.ReadBuffer(buffer)
+@@ -206,20 +206,21 @@ func (vc *Conn) WriteBuffer(buffer *buf.Buffer) (err error) {
+ 		for i, buffer := range buffers {
+ 			command := commandPaddingContinue
+ 			if applyPadding {
+-				if vc.isTLS && buffer.Len() > 6 && bytes.Equal(tlsApplicationDataStart, buffer.To(3)) {
++				state := vc.tlsState()
++				if state.isTLS && buffer.Len() > 6 && bytes.Equal(tlsApplicationDataStart, buffer.To(3)) {
+ 					command = commandPaddingEnd
+-					if vc.enableXTLS {
++					if state.enableXTLS {
+ 						command = commandPaddingDirect
+ 						vc.writeDirect = true
+ 					}
+ 					vc.writeFilterApplicationData = false
+ 					applyPadding = false
+-				} else if !vc.isTLS12orAbove && vc.packetsToFilter <= 1 {
++				} else if !state.isTLS12orAbove && state.packetsToFilter <= 1 {
+ 					command = commandPaddingEnd
+ 					vc.writeFilterApplicationData = false
+ 					applyPadding = false
+ 				}
+-				ApplyPadding(buffer, command, &vc.writeOnceUserUUID, vc.isTLS)
++				ApplyPadding(buffer, command, &vc.writeOnceUserUUID, state.isTLS)
+ 			}
+ 
+ 			err = vc.ExtendedWriter.WriteBuffer(buffer)
+@@ -230,14 +231,10 @@ func (vc *Conn) WriteBuffer(buffer *buf.Buffer) (err error) {
+ 			if command == commandPaddingDirect {
+ 				vc.ExtendedWriter = N.NewExtendedWriter(vc.netConn)
+ 				log.Debugln("XTLS Vision direct write start")
+-				//time.Sleep(5 * time.Millisecond)
+ 			}
+ 		}
+ 		return err
+ 	}
+-	/*if vc.writeDirect {
+-		log.Debugln("XTLS Vision Direct write, payloadLen=%d", buffer.Len())
+-	}*/
+ 	return vc.ExtendedWriter.WriteBuffer(buffer)
+ }
+ 
+diff --git a/transport/vless/vision/filter.go b/transport/vless/vision/filter.go
+index f5262e2f..89deb819 100644
+--- a/transport/vless/vision/filter.go
++++ b/transport/vless/vision/filter.go
+@@ -28,6 +28,8 @@ const (
+ )
+ 
+ func (vc *Conn) FilterTLS(buffer []byte) (index int) {
++	vc.tlsMu.Lock()
++	defer vc.tlsMu.Unlock()
+ 	if vc.packetsToFilter <= 0 {
+ 		return 0
+ 	}
+@@ -38,7 +40,6 @@ func (vc *Conn) FilterTLS(buffer []byte) (index int) {
+ 			if buffer[0] == 22 && buffer[1] == 3 && buffer[2] == 3 {
+ 				vc.isTLS = true
+ 				if buffer[5] == tlsHandshakeTypeServerHello {
+-					//log.Debugln("isTLS12orAbove")
+ 					vc.remainingServerHello = binary.BigEndian.Uint16(buffer[index+3:]) + 5
+ 					vc.isTLS12orAbove = true
+ 					if lenP-index >= 79 && vc.remainingServerHello >= 79 {
+@@ -91,3 +92,16 @@ func (vc *Conn) FilterTLS(buffer []byte) (index int) {
+ 	}
+ 	return
+ }
++
++type tlsState struct {
++	packetsToFilter int
++	isTLS           bool
++	isTLS12orAbove  bool
++	enableXTLS      bool
++}
++
++func (vc *Conn) tlsState() tlsState {
++	vc.tlsMu.Lock()
++	defer vc.tlsMu.Unlock()
++	return tlsState{packetsToFilter: vc.packetsToFilter, isTLS: vc.isTLS, isTLS12orAbove: vc.isTLS12orAbove, enableXTLS: vc.enableXTLS}
++}

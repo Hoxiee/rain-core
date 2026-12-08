@@ -24,3 +24,12 @@
 ./listener/
 ./listener/sing_tun/
 ./rules/...
+./component/fragment/
+./component/pingconfig/
+./component/proxydialer/
+./component/resource/
+./listener/inbound/
+./transport/openvpn/
+./transport/vless/muxcool/
+./transport/vmess/
+./transport/vless/vision/

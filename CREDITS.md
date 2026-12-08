@@ -62,3 +62,11 @@ kept wherever the source had them.
 
 If a patch file and this summary disagree, the patch header and the source file's SPDX header are
 authoritative.
+
+## Composition hardening
+
+Rain-core's RC audit is carried separately from the donor ports: `xray/0074`–`0080` and
+`rainclash/0026`–`0027`. These patches repair Finalmask lifecycle/deadlines, XHTTP I/O and
+session validation, DNS cancellation, provider ownership, internal Site Lock routing, XDRIVE
+worker joins and mihomo Vision classification. The donor source claims and exact patch hashes
+remain in `provenance.toml`; missing historical donor revisions are explicitly identified there.

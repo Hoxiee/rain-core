@@ -27,3 +27,5 @@ rainclash/0022-freedom-metadata.patch
 rainclash/0023-dial-failure-notify.patch
 rainclash/0024-wireguard-private-config.patch
 rainclash/0025-terminal-egress.patch
+rainclash/0026-healthcheck-lifecycle.patch
+rainclash/0027-site-lock-inner-bypass.patch

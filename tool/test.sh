@@ -53,26 +53,33 @@ printf 'base: %s (%s), profile: %s\n' "$MIHOMO_TAG" "$MIHOMO_COMMIT" "$profile"
 printf 'applied %d patches\n' "$("$ROOT/tool/patch.sh" list --profile "$profile" | wc -l)"
 
 cd "$tmp/mihomo"
-changed=$(git diff --name-only --diff-filter=ACM -- '*.go')
-if [ -n "$changed" ]; then
-  unformatted=$(printf '%s\n' "$changed" | xargs gofmt -l)
-  [ -z "$unformatted" ] || {
-    printf 'gofmt needed:\n%s\n' "$unformatted" >&2
-    exit 1
-  }
-fi
+"$ROOT/tool/gofmt.sh"
 # Patch 0006 imports metacubex/mldsa. The consuming application module carries
 # this requirement; the scratch checkout does the same here.
 go mod edit -require=github.com/metacubex/mldsa@v0.1.1
 export GOFLAGS=-mod=mod
 go mod download github.com/metacubex/mldsa
 
-# shellcheck disable=SC2046
-go test -tags with_gvisor -count=1 -timeout 600s $(cat "$ROOT/tool/packages.txt")
-# mux.cool is the one transport whose closes, timers and pools run on several
-# goroutines; repetition under the race detector is what catches a close that
-# only sometimes re-enters, or a session that leaks its goroutine.
-go test -race -count=20 -timeout 600s ./transport/muxcool/
+load_packages() {
+  selected_packages=()
+  local package
+  while IFS= read -r package; do
+    if [ -d "${package%/...}" ]; then
+      selected_packages+=("$package")
+    elif [ "$package" = './component/pingconfig/' ] && [ "$profile" != rainclash ]; then
+      printf 'optional package absent from %s: %s\n' "$profile" "$package"
+    else
+      printf 'missing test package: %s\n' "$package" >&2
+      return 1
+    fi
+  done < "$1"
+  [ "${#selected_packages[@]}" -gt 0 ]
+}
+load_packages "$ROOT/tool/packages.txt"
+go test -tags with_gvisor -count=1 -timeout 600s "${selected_packages[@]}"
+load_packages "$ROOT/tool/race-packages.txt"
+go test -race -tags with_gvisor -count=2 -timeout 600s "${selected_packages[@]}"
+go test -race -tags with_gvisor -count=20 -timeout 600s ./transport/muxcool/
 if [ "$build" -eq 1 ]; then
   go build -tags with_gvisor ./...
 fi

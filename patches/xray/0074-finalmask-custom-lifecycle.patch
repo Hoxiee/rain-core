@@ -1,0 +1,1070 @@
+rain-core: xray/0074-finalmask-custom-lifecycle
+Source: rain-core composition audit, RC hardening (2026-12-08).
+
+diff --git a/transport/finalmask/custom/lifecycle.go b/transport/finalmask/custom/lifecycle.go
+new file mode 100644
+index 00000000..e2b5f92a
+--- /dev/null
++++ b/transport/finalmask/custom/lifecycle.go
+@@ -0,0 +1,169 @@
++package custom
++
++import (
++	"net"
++	"os"
++	"sync"
++	"sync/atomic"
++	"time"
++)
++
++const customHandshakeTimeout = 10 * time.Second
++
++type waitDeadline struct {
++	mu      sync.Mutex
++	at      time.Time
++	changed chan struct{}
++}
++
++func (d *waitDeadline) set(t time.Time) {
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	d.at = t
++	if d.changed != nil {
++		close(d.changed)
++	}
++	d.changed = make(chan struct{})
++}
++
++func (d *waitDeadline) wait(ready, done <-chan struct{}) error {
++	for {
++		d.mu.Lock()
++		if d.changed == nil {
++			d.changed = make(chan struct{})
++		}
++		at, changed := d.at, d.changed
++		d.mu.Unlock()
++		select {
++		case <-done:
++			return net.ErrClosed
++		default:
++		}
++		if !at.IsZero() && !time.Now().Before(at) {
++			return os.ErrDeadlineExceeded
++		}
++		var timeout <-chan time.Time
++		var timer *time.Timer
++		if !at.IsZero() {
++			timer = time.NewTimer(time.Until(at))
++			timeout = timer.C
++		}
++		select {
++		case <-done:
++			if timer != nil {
++				timer.Stop()
++			}
++			return net.ErrClosed
++		case <-changed:
++			if timer != nil {
++				timer.Stop()
++			}
++		case <-timeout:
++			// Recheck the absolute deadline in case SetDeadline raced the timer.
++		case <-ready:
++			if timer != nil {
++				timer.Stop()
++			}
++			return nil
++		}
++	}
++}
++
++type tcpHandshake struct {
++	net.Conn
++	once          sync.Once
++	closeOnce     sync.Once
++	closeErr      error
++	terminalErr   error
++	ready         chan struct{}
++	done          chan struct{}
++	auth          atomic.Bool
++	started       atomic.Bool
++	readDeadline  waitDeadline
++	writeDeadline waitDeadline
++}
++
++func newTCPHandshake(raw net.Conn) *tcpHandshake {
++	return &tcpHandshake{Conn: raw, ready: make(chan struct{}), done: make(chan struct{})}
++}
++
++func (c *tcpHandshake) start(exchange func() bool) {
++	c.once.Do(func() {
++		c.started.Store(true)
++		go func() {
++			timer := time.AfterFunc(customHandshakeTimeout, func() {
++				select {
++				case <-c.ready:
++					return
++				default:
++					_ = c.terminate(os.ErrDeadlineExceeded)
++				}
++			})
++			defer timer.Stop()
++			c.auth.Store(exchange())
++			close(c.ready)
++		}()
++	})
++}
++
++func (c *tcpHandshake) wait(d *waitDeadline) error {
++	if err := d.wait(c.ready, c.done); err != nil {
++		if err == os.ErrDeadlineExceeded && c.started.Load() {
++			select {
++			case <-c.ready:
++			default:
++				// A partially consumed authentication stream cannot be resumed.
++				_ = c.terminate(err)
++			}
++		}
++		if err == net.ErrClosed {
++			return c.terminalErr
++		}
++		return err
++	}
++	if !c.auth.Load() {
++		return errHeaderAuth
++	}
++	return nil
++}
++
++func (c *tcpHandshake) Close() error { return c.terminate(net.ErrClosed) }
++
++func (c *tcpHandshake) terminate(err error) error {
++	c.closeOnce.Do(func() {
++		c.terminalErr = err
++		close(c.done)
++		c.readDeadline.set(time.Time{})
++		c.writeDeadline.set(time.Time{})
++		c.closeErr = c.Conn.Close()
++	})
++	return c.closeErr
++}
++
++func (c *tcpHandshake) SetReadDeadline(t time.Time) error {
++	c.readDeadline.set(t)
++	return c.Conn.SetReadDeadline(t)
++}
++
++func (c *tcpHandshake) SetWriteDeadline(t time.Time) error {
++	c.writeDeadline.set(t)
++	return c.Conn.SetWriteDeadline(t)
++}
++
++func (c *tcpHandshake) SetDeadline(t time.Time) error {
++	if err := c.SetReadDeadline(t); err != nil {
++		return err
++	}
++	return c.SetWriteDeadline(t)
++}
++
++func (c *tcpHandshake) pause(delay time.Duration) bool {
++	timer := time.NewTimer(delay)
++	defer timer.Stop()
++	select {
++	case <-timer.C:
++		return true
++	case <-c.done:
++		return false
++	}
++}
+diff --git a/transport/finalmask/custom/lifecycle_test.go b/transport/finalmask/custom/lifecycle_test.go
+new file mode 100644
+index 00000000..1747c16a
+--- /dev/null
++++ b/transport/finalmask/custom/lifecycle_test.go
+@@ -0,0 +1,202 @@
++package custom
++
++import (
++	"bytes"
++	"errors"
++	"net"
++	"os"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++)
++
++func awaitError(t *testing.T, result <-chan error) error {
++	t.Helper()
++	select {
++	case err := <-result:
++		return err
++	case <-time.After(2 * time.Second):
++		t.Fatal("operation did not finish")
++		return nil
++	}
++}
++
++func TestTCPHandshakeWaitClose(t *testing.T) {
++	for _, operation := range []string{"client-read", "server-write", "server-close-write"} {
++		t.Run(operation, func(t *testing.T) {
++			raw, peer := net.Pipe()
++			defer peer.Close()
++			var conn net.Conn
++			if operation == "client-read" {
++				conn, _ = NewConnClientTCP(&TCPConfig{}, raw)
++			} else {
++				conn, _ = NewConnServerTCP(&TCPConfig{}, raw)
++			}
++			result := make(chan error, 1)
++			go func() {
++				var err error
++				switch operation {
++				case "client-read":
++					_, err = conn.Read(make([]byte, 1))
++				case "server-write":
++					_, err = conn.Write([]byte("x"))
++				default:
++					err = conn.(interface{ CloseWrite() error }).CloseWrite()
++				}
++				result <- err
++			}()
++			require.NoError(t, conn.Close())
++			require.ErrorIs(t, awaitError(t, result), net.ErrClosed)
++		})
++	}
++}
++
++func TestTCPReadBeforeWriteDeadline(t *testing.T) {
++	raw, peer := net.Pipe()
++	defer peer.Close()
++	conn, _ := NewConnClientTCP(&TCPConfig{}, raw)
++	defer conn.Close()
++	result := make(chan error, 1)
++	go func() { _, err := conn.Read(make([]byte, 1)); result <- err }()
++	require.NoError(t, conn.SetReadDeadline(time.Now().Add(10*time.Millisecond)))
++	require.ErrorIs(t, awaitError(t, result), os.ErrDeadlineExceeded)
++	require.NoError(t, conn.SetReadDeadline(time.Time{}))
++	go func() { _, err := conn.Write([]byte("a")); result <- err }()
++	_, err := peer.Read(make([]byte, 1))
++	require.NoError(t, err)
++	require.NoError(t, awaitError(t, result))
++	go func() { _, err := peer.Write([]byte("x")); result <- err }()
++	b := make([]byte, 1)
++	n, err := conn.Read(b)
++	require.NoError(t, err)
++	require.Equal(t, 1, n)
++	require.NoError(t, awaitError(t, result))
++}
++
++func TestConcurrentHandshakeAndClose(t *testing.T) {
++	cfg := &TCPConfig{Clients: []*TCPSequence{{Sequence: []*TCPItem{{Packet: []byte("hello"), DelayMin: 10000, DelayMax: 10000}}}}}
++	for i := 0; i < 40; i++ {
++		raw, peer := net.Pipe()
++		conn, _ := NewConnClientTCP(cfg, raw)
++		var wg sync.WaitGroup
++		for i := 0; i < 3; i++ {
++			wg.Add(1)
++			go func() { defer wg.Done(); _, _ = conn.Write([]byte("payload")) }()
++		}
++		require.NoError(t, conn.Close())
++		done := make(chan error, 1)
++		go func() { wg.Wait(); done <- nil }()
++		require.NoError(t, awaitError(t, done))
++		peer.Close()
++	}
++}
++
++func TestUDPReadBufferBounds(t *testing.T) {
++	for _, standalone := range []bool{false, true} {
++		for _, size := range []int{0, 8, 128} {
++			raw, sender := listenUDP(t), listenUDP(t)
++			var conn net.PacketConn
++			if standalone {
++				conn, _ = NewConnServerUDPStandalone(&UDPStandaloneConfig{}, raw)
++			} else {
++				conn, _ = NewConnServerUDP(&UDPConfig{}, raw)
++			}
++			require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
++			payload := bytes.Repeat([]byte("p"), 128)
++			_, err := sender.WriteTo(payload, raw.LocalAddr())
++			require.NoError(t, err)
++			b := make([]byte, size)
++			n, _, err := conn.ReadFrom(b)
++			require.NoError(t, err)
++			require.Equal(t, size, n)
++			require.Equal(t, payload[:size], b[:n])
++		}
++	}
++}
++
++func TestUDPStandaloneConcurrentHandshake(t *testing.T) {
++	raw, server := listenUDP(t), listenUDP(t)
++	cfg := &UDPStandaloneConfig{Client: []*UDPItem{{Packet: []byte("hello")}}, Server: []*UDPItem{{Packet: []byte("ready")}}}
++	conn, err := NewConnClientUDPStandalone(cfg, raw)
++	require.NoError(t, err)
++	defer conn.Close()
++	require.NoError(t, conn.SetWriteDeadline(time.Now().Add(time.Second)))
++	require.NoError(t, server.SetReadDeadline(time.Now().Add(time.Second)))
++	results := make(chan error, 32)
++	for i := 0; i < 32; i++ {
++		go func() { _, err := conn.WriteTo([]byte("payload"), server.LocalAddr()); results <- err }()
++	}
++	b := make([]byte, 64)
++	n, addr, err := server.ReadFrom(b)
++	require.NoError(t, err)
++	require.Equal(t, "hello", string(b[:n]))
++	_, err = server.WriteTo([]byte("ready"), addr)
++	require.NoError(t, err)
++	for i := 0; i < 32; i++ {
++		require.NoError(t, awaitError(t, results))
++	}
++	for i := 0; i < 32; i++ {
++		n, _, err := server.ReadFrom(b)
++		require.NoError(t, err)
++		require.Equal(t, "payload", string(b[:n]))
++	}
++}
++
++func TestUDPStandaloneDeadlinesAndClose(t *testing.T) {
++	raw, server := listenUDP(t), listenUDP(t)
++	conn, _ := NewConnClientUDPStandalone(&UDPStandaloneConfig{Server: []*UDPItem{{Packet: []byte("reply")}}}, raw)
++	require.NoError(t, conn.SetReadDeadline(time.Now().Add(10*time.Millisecond)))
++	_, _, err := conn.ReadFrom(make([]byte, 8))
++	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
++	require.NoError(t, conn.SetReadDeadline(time.Time{}))
++	results := make(chan error, 16)
++	for i := 0; i < 16; i++ {
++		go func() { _, err := conn.WriteTo([]byte("p"), server.LocalAddr()); results <- err }()
++	}
++	require.NoError(t, conn.SetWriteDeadline(time.Now().Add(10*time.Millisecond)))
++	for i := 0; i < 16; i++ {
++		require.True(t, errors.Is(awaitError(t, results), os.ErrDeadlineExceeded))
++	}
++	require.NoError(t, conn.SetWriteDeadline(time.Time{}))
++	for i := 0; i < 64; i++ {
++		_, err = server.WriteTo([]byte("queue"), raw.LocalAddr())
++		require.NoError(t, err)
++	}
++	closed := make(chan error, 1)
++	go func() { closed <- conn.Close() }()
++	require.NoError(t, awaitError(t, closed))
++	_, _, err = conn.ReadFrom(make([]byte, 8))
++	require.ErrorIs(t, err, net.ErrClosed)
++}
++
++func TestUDPPeerStateIsolation(t *testing.T) {
++	raw, a, b := listenUDP(t), listenUDP(t), listenUDP(t)
++	cfg := &UDPConfig{Client: []*UDPItem{{Rand: 1, Save: "token"}}, Server: []*UDPItem{{Var: "token"}}}
++	conn, err := NewConnServerUDP(cfg, raw)
++	require.NoError(t, err)
++	require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
++	_, err = a.WriteTo([]byte{42, 1}, raw.LocalAddr())
++	require.NoError(t, err)
++	_, _, err = conn.ReadFrom(make([]byte, 8))
++	require.NoError(t, err)
++	n, _ := conn.WriteTo([]byte("secret"), b.LocalAddr())
++	require.Zero(t, n)
++	var wg sync.WaitGroup
++	wg.Add(2)
++	go func() {
++		defer wg.Done()
++		for i := 0; i < 100; i++ {
++			_, _ = a.WriteTo([]byte{42, 1}, raw.LocalAddr())
++			_, _, _ = conn.ReadFrom(make([]byte, 8))
++		}
++	}()
++	go func() {
++		defer wg.Done()
++		for i := 0; i < 100; i++ {
++			_, _ = conn.WriteTo([]byte("p"), a.LocalAddr())
++		}
++	}()
++	wg.Wait()
++}
+diff --git a/transport/finalmask/custom/tcp.go b/transport/finalmask/custom/tcp.go
+index f4431d24..6b309457 100644
+--- a/transport/finalmask/custom/tcp.go
++++ b/transport/finalmask/custom/tcp.go
+@@ -6,8 +6,6 @@ import (
+ 	"errors"
+ 	"io"
+ 	"net"
+-	"sync"
+-	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/metacubex/mihomo/transport/finalmask"
+@@ -32,18 +30,13 @@ type tcpCustomClient struct {
+ // tcpCustomClientConn runs the exchange on the first Write and lets the
+ // stream through once the server answered as scripted.
+ type tcpCustomClientConn struct {
+-	net.Conn
++	*tcpHandshake
+ 	header *tcpCustomClient
+-
+-	auth     bool
+-	finished atomic.Bool
+-	wg       sync.WaitGroup
+-	once     sync.Once
+ }
+ 
+ func NewConnClientTCP(c *TCPConfig, raw net.Conn) (net.Conn, error) {
+ 	conn := &tcpCustomClientConn{
+-		Conn: raw,
++		tcpHandshake: newTCPHandshake(raw),
+ 		header: &tcpCustomClient{
+ 			clients: c.Clients,
+ 			servers: c.Servers,
+@@ -51,8 +44,6 @@ func NewConnClientTCP(c *TCPConfig, raw net.Conn) (net.Conn, error) {
+ 		},
+ 	}
+ 
+-	conn.wg.Add(1)
+-
+ 	return conn, nil
+ }
+ 
+@@ -77,37 +68,33 @@ func (c *tcpCustomClientConn) Upstream() any { return c.Conn }
+ 
+ // Once the exchange went through, the relay may copy to and from the raw
+ // connection directly.
+-func (c *tcpCustomClientConn) ReaderReplaceable() bool { return c.finished.Load() && c.auth }
++func (c *tcpCustomClientConn) ReaderReplaceable() bool { return c.auth.Load() }
+ 
+-func (c *tcpCustomClientConn) WriterReplaceable() bool { return c.finished.Load() && c.auth }
++func (c *tcpCustomClientConn) WriterReplaceable() bool { return c.auth.Load() }
+ 
+ func (c *tcpCustomClientConn) Read(p []byte) (n int, err error) {
+-	c.wg.Wait()
+-
+-	if !c.auth {
+-		return 0, errHeaderAuth
++	if err := c.wait(&c.readDeadline); err != nil {
++		return 0, err
+ 	}
+ 
+ 	return c.Conn.Read(p)
+ }
+ 
+ func (c *tcpCustomClientConn) Write(p []byte) (n int, err error) {
+-	c.once.Do(func() {
+-		defer c.wg.Done()
+-		defer c.finished.Store(true)
++	c.start(func() bool {
+ 		ctx := newEvalContextWithAddrs(c.LocalAddr(), c.RemoteAddr())
+ 		if vars, ok := c.header.state.get(tcpStateKey(c.LocalAddr(), c.RemoteAddr())); ok {
+ 			ctx.vars = cloneVars(vars)
+ 		}
+ 		j := 0
+ 		for i := range c.header.clients {
+-			if !writeSequenceWithContext(c.Conn, c.header.clients[i], ctx) {
+-				return
++			if !writeSequenceWithContext(c.tcpHandshake, c.header.clients[i], ctx) {
++				return false
+ 			}
+ 
+ 			if j < len(c.header.servers) {
+ 				if !readSequenceWithContext(c.Conn, c.header.servers[j], ctx) {
+-					return
++					return false
+ 				}
+ 				j++
+ 			}
+@@ -115,19 +102,17 @@ func (c *tcpCustomClientConn) Write(p []byte) (n int, err error) {
+ 
+ 		for j < len(c.header.servers) {
+ 			if !readSequenceWithContext(c.Conn, c.header.servers[j], ctx) {
+-				return
++				return false
+ 			}
+ 			j++
+ 		}
+ 
+ 		c.header.state.set(tcpStateKey(c.LocalAddr(), c.RemoteAddr()), ctx.vars)
+-		c.auth = true
++		return true
+ 	})
+ 
+-	c.wg.Wait()
+-
+-	if !c.auth {
+-		return 0, errHeaderAuth
++	if err := c.wait(&c.writeDeadline); err != nil {
++		return 0, err
+ 	}
+ 
+ 	return c.Conn.Write(p)
+@@ -141,17 +126,13 @@ type tcpCustomServer struct {
+ }
+ 
+ type tcpCustomServerConn struct {
+-	net.Conn
++	*tcpHandshake
+ 	header *tcpCustomServer
+-
+-	auth bool
+-	wg   sync.WaitGroup
+-	once sync.Once
+ }
+ 
+ func NewConnServerTCP(c *TCPConfig, raw net.Conn) (net.Conn, error) {
+ 	conn := &tcpCustomServerConn{
+-		Conn: raw,
++		tcpHandshake: newTCPHandshake(raw),
+ 		header: &tcpCustomServer{
+ 			clients: c.Clients,
+ 			servers: c.Servers,
+@@ -160,13 +141,13 @@ func NewConnServerTCP(c *TCPConfig, raw net.Conn) (net.Conn, error) {
+ 		},
+ 	}
+ 
+-	conn.wg.Add(1)
+-
+ 	return conn, nil
+ }
+ 
+ func (c *tcpCustomServerConn) CloseWrite() error {
+-	c.wg.Wait()
++	if err := c.wait(&c.writeDeadline); err != nil {
++		return err
++	}
+ 	if closeWriter, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+ 		return closeWriter.CloseWrite()
+ 	}
+@@ -180,8 +161,7 @@ func (c *tcpCustomServerConn) RawConn() net.Conn { return c.Conn }
+ func (c *tcpCustomServerConn) Splice() bool { return true }
+ 
+ func (c *tcpCustomServerConn) Read(p []byte) (n int, err error) {
+-	c.once.Do(func() {
+-		defer c.wg.Done()
++	c.start(func() bool {
+ 		ctx := newEvalContextWithAddrs(c.LocalAddr(), c.RemoteAddr())
+ 		if vars, ok := c.header.state.get(tcpStateKey(c.LocalAddr(), c.RemoteAddr())); ok {
+ 			ctx.vars = cloneVars(vars)
+@@ -190,44 +170,40 @@ func (c *tcpCustomServerConn) Read(p []byte) (n int, err error) {
+ 		for i := range c.header.clients {
+ 			if !readSequenceWithContext(c.Conn, c.header.clients[i], ctx) {
+ 				if i < len(c.header.errors) {
+-					writeSequenceWithContext(c.Conn, c.header.errors[i], ctx)
++					writeSequenceWithContext(c.tcpHandshake, c.header.errors[i], ctx)
+ 				}
+-				return
++				return false
+ 			}
+ 
+ 			if j < len(c.header.servers) {
+-				if !writeSequenceWithContext(c.Conn, c.header.servers[j], ctx) {
+-					return
++				if !writeSequenceWithContext(c.tcpHandshake, c.header.servers[j], ctx) {
++					return false
+ 				}
+ 				j++
+ 			}
+ 		}
+ 
+ 		for j < len(c.header.servers) {
+-			if !writeSequenceWithContext(c.Conn, c.header.servers[j], ctx) {
+-				return
++			if !writeSequenceWithContext(c.tcpHandshake, c.header.servers[j], ctx) {
++				return false
+ 			}
+ 			j++
+ 		}
+ 
+ 		c.header.state.set(tcpStateKey(c.LocalAddr(), c.RemoteAddr()), ctx.vars)
+-		c.auth = true
++		return true
+ 	})
+ 
+-	c.wg.Wait()
+-
+-	if !c.auth {
+-		return 0, errHeaderAuth
++	if err := c.wait(&c.readDeadline); err != nil {
++		return 0, err
+ 	}
+ 
+ 	return c.Conn.Read(p)
+ }
+ 
+ func (c *tcpCustomServerConn) Write(p []byte) (n int, err error) {
+-	c.wg.Wait()
+-
+-	if !c.auth {
+-		return 0, errHeaderAuth
++	if err := c.wait(&c.writeDeadline); err != nil {
++		return 0, err
+ 	}
+ 
+ 	return c.Conn.Write(p)
+@@ -282,13 +258,16 @@ func writeSequenceWithContext(w io.Writer, sequence *TCPSequence, ctx *evalConte
+ 	for _, item := range sequence.Sequence {
+ 		if item.DelayMax > 0 {
+ 			if len(merged) > 0 {
+-				_, err := w.Write(merged)
+-				if err != nil {
++				n, err := w.Write(merged)
++				if err != nil || n != len(merged) {
+ 					return false
+ 				}
+ 				merged = nil
+ 			}
+-			time.Sleep(time.Duration(finalmask.RandBetween(item.DelayMin, item.DelayMax)) * time.Millisecond)
++			delay := time.Duration(finalmask.RandBetween(item.DelayMin, item.DelayMax)) * time.Millisecond
++			if !w.(*tcpHandshake).pause(delay) {
++				return false
++			}
+ 		}
+ 		evaluated, err := evaluateItem(item.Rand, item.RandMin, item.RandMax, item.Packet, item.Save, item.Var, item.Expr, ctx)
+ 		if err != nil {
+@@ -297,8 +276,8 @@ func writeSequenceWithContext(w io.Writer, sequence *TCPSequence, ctx *evalConte
+ 		merged = append(merged, evaluated...)
+ 	}
+ 	if len(merged) > 0 {
+-		_, err := w.Write(merged)
+-		if err != nil {
++		n, err := w.Write(merged)
++		if err != nil || n != len(merged) {
+ 			return false
+ 		}
+ 	}
+diff --git a/transport/finalmask/custom/udp.go b/transport/finalmask/custom/udp.go
+index e0e7e938..ceaa3505 100644
+--- a/transport/finalmask/custom/udp.go
++++ b/transport/finalmask/custom/udp.go
+@@ -3,7 +3,10 @@ package custom
+ import (
+ 	"bytes"
+ 	"context"
++	"fmt"
++	"io"
+ 	"net"
++	"os"
+ 	"sync"
+ 	"time"
+ 
+@@ -38,7 +41,6 @@ type udpHeader struct {
+ 	merged []byte
+ 	read   int
+ 	state  *stateStore
+-	vars   map[string][]byte
+ }
+ 
+ func (h *udpHeader) match(b []byte, addr net.Addr) bool {
+@@ -48,7 +50,6 @@ func (h *udpHeader) match(b []byte, addr net.Addr) bool {
+ 	}
+ 	vars, ok := matchUDPItems(h.peer, b, h.read, initial)
+ 	if ok {
+-		h.vars = vars
+ 		if h.state != nil {
+ 			h.state.set(udpStateKey(addr), vars)
+ 		}
+@@ -80,7 +81,6 @@ func newUDPCustomConn(raw net.PacketConn, client, server []*UDPItem, isClient bo
+ 			own:   own,
+ 			peer:  peer,
+ 			state: newStateStore(5 * time.Second),
+-			vars:  make(map[string][]byte),
+ 		},
+ 	}
+ 	// A variable the client captures in its own header is known to the
+@@ -125,7 +125,7 @@ func (c *udpCustomConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
+ 	for {
+ 		n, addr, err := c.PacketConn.ReadFrom(b)
+ 		if err != nil {
+-			return n, addr, err
++			return 0, addr, err
+ 		}
+ 
+ 		if !c.header.match(b[:n], addr) {
+@@ -133,8 +133,7 @@ func (c *udpCustomConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
+ 			continue
+ 		}
+ 
+-		copy(p, b[c.header.read:n])
+-		return n - c.header.read, addr, nil
++		return copy(p, b[c.header.read:n]), addr, nil
+ 	}
+ }
+ 
+@@ -145,26 +144,28 @@ func (c *udpCustomConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
+ 	ctx := newEvalContextWithAddrs(c.PacketConn.LocalAddr(), addr)
+ 	if vars, ok := c.header.state.get(udpStateKey(addr)); ok {
+ 		ctx.vars = cloneVars(vars)
+-	} else if len(c.header.vars) > 0 {
+-		ctx.vars = cloneVars(c.header.vars)
++
+ 	}
+ 	evaluated, err := evaluateUDPItemsWithContext(c.header.own, ctx)
+ 	if err != nil {
+ 		log.Debugln("[finalmask] header-custom: drop packet to %s with size %d: %v", addr, len(p), err)
+-		return 0, nil
++		return 0, err
+ 	}
+ 	if len(evaluated) != len(c.header.merged) {
+ 		log.Debugln("[finalmask] header-custom: drop packet to %s with size %d: header size mismatch", addr, len(p))
+-		return 0, nil
++		return 0, fmt.Errorf("finalmask: header size mismatch")
+ 	}
+ 	if len(evaluated)+len(p) > len(buf) {
+ 		log.Debugln("[finalmask] header-custom: drop packet to %s with size %d: too large", addr, len(p))
+-		return 0, nil
++		return 0, fmt.Errorf("finalmask: datagram too large")
+ 	}
+ 	c.header.state.set(udpStateKey(addr), ctx.vars)
+ 	copy(buf, evaluated)
+ 	copy(buf[len(evaluated):], p)
+-	_, err = c.PacketConn.WriteTo(buf[:len(evaluated)+len(p)], addr)
++	written, err := c.PacketConn.WriteTo(buf[:len(evaluated)+len(p)], addr)
++	if err == nil && written != len(evaluated)+len(p) {
++		err = io.ErrShortWrite
++	}
+ 	if err != nil {
+ 		return 0, err
+ 	}
+@@ -230,25 +231,32 @@ func udpStateKey(addr net.Addr) string {
+ // its own before the first payload to a peer and waits for the server's.
+ type udpCustomStandaloneClientConn struct {
+ 	net.PacketConn
+-	client []*UDPItem
+-	server []*UDPItem
+-	state  *stateStore
+-	read   int
+-	mu     sync.Mutex
+-	once   sync.Once
+-	queue  chan udpStandalonePacket
+-	wait   map[string]*udpStandaloneWaiter
++	client        []*UDPItem
++	server        []*UDPItem
++	state         *stateStore
++	read          int
++	mu            sync.Mutex
++	closeOnce     sync.Once
++	closeErr      error
++	done          chan struct{}
++	readerDone    chan struct{}
++	readErr       error
++	readDeadline  waitDeadline
++	writeDeadline waitDeadline
++	queue         chan udpStandalonePacket
++	wait          map[string]*udpStandaloneWaiter
+ }
+ 
+ type udpStandalonePacket struct {
+ 	data []byte
+ 	addr net.Addr
+-	err  error
+ }
+ 
+ type udpStandaloneWaiter struct {
+-	vars map[string][]byte
+-	done chan error
++	vars  map[string][]byte
++	done  chan struct{}
++	err   error
++	timer *time.Timer
+ }
+ 
+ func NewConnClientUDPStandalone(c *UDPStandaloneConfig, raw net.PacketConn) (net.PacketConn, error) {
+@@ -258,7 +266,7 @@ func NewConnClientUDPStandalone(c *UDPStandaloneConfig, raw net.PacketConn) (net
+ 		return nil, err
+ 	}
+ 
+-	return &udpCustomStandaloneClientConn{
++	conn := &udpCustomStandaloneClientConn{
+ 		PacketConn: raw,
+ 		client:     c.Client,
+ 		server:     c.Server,
+@@ -266,128 +274,204 @@ func NewConnClientUDPStandalone(c *UDPStandaloneConfig, raw net.PacketConn) (net
+ 		read:       read,
+ 		queue:      make(chan udpStandalonePacket, 16),
+ 		wait:       make(map[string]*udpStandaloneWaiter),
+-	}, nil
++		done:       make(chan struct{}),
++		readerDone: make(chan struct{}),
++	}
++	go conn.readerLoop()
++	return conn, nil
+ }
+ 
+-func (c *udpCustomStandaloneClientConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
+-	c.ensureReader()
+-	packet, ok := <-c.queue
+-	if !ok {
+-		return 0, nil, net.ErrClosed
+-	}
+-	if packet.err != nil {
+-		return 0, packet.addr, packet.err
+-	}
+-	if len(packet.data) > len(p) {
+-		copy(p, packet.data[:len(p)])
+-		return len(p), packet.addr, nil
++func (c *udpCustomStandaloneClientConn) ReadFrom(p []byte) (int, net.Addr, error) {
++	for {
++		c.readDeadline.mu.Lock()
++		if c.readDeadline.changed == nil {
++			c.readDeadline.changed = make(chan struct{})
++		}
++		at, changed := c.readDeadline.at, c.readDeadline.changed
++		c.readDeadline.mu.Unlock()
++		select {
++		case <-c.done:
++			return 0, nil, c.terminalError()
++		default:
++		}
++		if !at.IsZero() && !time.Now().Before(at) {
++			return 0, nil, os.ErrDeadlineExceeded
++		}
++		var timer *time.Timer
++		var timeout <-chan time.Time
++		if !at.IsZero() {
++			timer = time.NewTimer(time.Until(at))
++			timeout = timer.C
++		}
++		select {
++		case packet := <-c.queue:
++			if timer != nil {
++				timer.Stop()
++			}
++			return copy(p, packet.data), packet.addr, nil
++		case <-c.done:
++			if timer != nil {
++				timer.Stop()
++			}
++			return 0, nil, c.terminalError()
++		case <-changed:
++			if timer != nil {
++				timer.Stop()
++			}
++		case <-timeout:
++		}
+ 	}
+-	copy(p, packet.data)
+-	return len(packet.data), packet.addr, nil
+ }
+ 
+-func (c *udpCustomStandaloneClientConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
+-	c.ensureReader()
++func (c *udpCustomStandaloneClientConn) WriteTo(p []byte, addr net.Addr) (int, error) {
++	if err := c.writeDeadline.wait(closedSignal, c.done); err != nil {
++		return 0, err
++	}
+ 	key := udpStateKey(addr)
+-	if _, ok := c.state.get(key); !ok {
+-		var localAddr net.Addr
+-		if c.PacketConn != nil {
+-			localAddr = c.PacketConn.LocalAddr()
+-		}
+-
+-		ctx := newEvalContextWithAddrs(localAddr, addr)
+-		request, err := evaluateUDPItemsWithContext(c.client, ctx)
++	c.mu.Lock()
++	select {
++	case <-c.done:
++		c.mu.Unlock()
++		return 0, net.ErrClosed
++	default:
++	}
++	if _, ok := c.state.get(key); ok {
++		c.mu.Unlock()
++		return c.PacketConn.WriteTo(p, addr)
++	}
++	waiter, exists := c.wait[key]
++	var request []byte
++	if !exists {
++		ctx := newEvalContextWithAddrs(c.PacketConn.LocalAddr(), addr)
++		var err error
++		request, err = evaluateUDPItemsWithContext(c.client, ctx)
+ 		if err != nil {
++			c.mu.Unlock()
+ 			return 0, err
+ 		}
+-		waiter := c.registerWaiter(key, ctx.vars)
++		waiter = &udpStandaloneWaiter{vars: cloneVars(ctx.vars), done: make(chan struct{})}
++		c.wait[key] = waiter
++		waiter.timer = time.AfterFunc(customHandshakeTimeout, func() {
++			c.completeHandshake(key, waiter, nil, os.ErrDeadlineExceeded)
++		})
++	}
++	c.mu.Unlock()
++	if !exists {
+ 		if _, err := c.PacketConn.WriteTo(request, addr); err != nil {
+-			c.unregisterWaiter(key, waiter)
+-			return 0, err
+-		}
+-		if err := <-waiter.done; err != nil {
+-			return 0, err
++			c.completeHandshake(key, waiter, nil, err)
+ 		}
+ 	}
+-
++	if err := c.writeDeadline.wait(waiter.done, c.done); err != nil {
++		c.completeHandshake(key, waiter, nil, err)
++		return 0, err
++	}
++	if waiter.err != nil {
++		return 0, waiter.err
++	}
+ 	return c.PacketConn.WriteTo(p, addr)
+ }
+ 
+-func (c *udpCustomStandaloneClientConn) ensureReader() {
+-	c.once.Do(func() {
+-		go c.readerLoop(c.queue)
+-	})
+-}
+-
+-func (c *udpCustomStandaloneClientConn) registerWaiter(key string, vars map[string][]byte) *udpStandaloneWaiter {
+-	waiter := &udpStandaloneWaiter{
+-		vars: cloneVars(vars),
+-		done: make(chan error, 1),
+-	}
+-	c.mu.Lock()
+-	c.wait[key] = waiter
+-	c.mu.Unlock()
+-	return waiter
+-}
++var closedSignal = func() <-chan struct{} { ch := make(chan struct{}); close(ch); return ch }()
+ 
+-func (c *udpCustomStandaloneClientConn) unregisterWaiter(key string, waiter *udpStandaloneWaiter) {
++func (c *udpCustomStandaloneClientConn) completeHandshake(key string, waiter *udpStandaloneWaiter, vars map[string][]byte, err error) {
+ 	c.mu.Lock()
+-	if c.wait[key] == waiter {
+-		delete(c.wait, key)
++	defer c.mu.Unlock()
++	if c.wait[key] != waiter {
++		return
+ 	}
+-	c.mu.Unlock()
++	if err == nil {
++		c.state.set(key, vars)
++	}
++	delete(c.wait, key)
++	waiter.timer.Stop()
++	waiter.err = err
++	close(waiter.done)
+ }
+ 
+-func (c *udpCustomStandaloneClientConn) readerLoop(queue chan udpStandalonePacket) {
+-	buf := make([]byte, udpStandaloneBufferSize)
++func (c *udpCustomStandaloneClientConn) readerLoop() {
++	defer close(c.readerDone)
++	buf := make([]byte, finalmask.UDPSize)
+ 	for {
+ 		n, addr, err := c.PacketConn.ReadFrom(buf)
+ 		if err != nil {
+-			c.failWaiters(err)
+-			queue <- udpStandalonePacket{addr: addr, err: err}
+-			close(queue)
++			c.shutdown(err)
+ 			return
+ 		}
+-		data := append([]byte(nil), buf[:n]...)
+-		if c.tryCompleteHandshake(addr, data) {
++		if c.tryCompleteHandshake(addr, buf[:n]) {
+ 			continue
+ 		}
+-		queue <- udpStandalonePacket{data: data, addr: addr}
++		packet := udpStandalonePacket{data: append([]byte(nil), buf[:n]...), addr: addr}
++		select {
++		case <-c.done:
++			return
++		case c.queue <- packet:
++		default:
++			// UDP may drop datagrams; a slow consumer must not block handshakes.
++		}
+ 	}
+ }
+ 
+ func (c *udpCustomStandaloneClientConn) tryCompleteHandshake(addr net.Addr, data []byte) bool {
+ 	key := udpStateKey(addr)
+ 	c.mu.Lock()
+-	waiter, ok := c.wait[key]
++	waiter := c.wait[key]
+ 	c.mu.Unlock()
+-	if !ok || len(data) != c.read {
++	if waiter == nil || len(data) != c.read {
+ 		return false
+ 	}
+-
+ 	vars, matched := matchUDPItems(c.server, data, c.read, waiter.vars)
+ 	if !matched {
+ 		return false
+ 	}
+-
+-	c.state.set(key, vars)
+-	c.mu.Lock()
+-	if c.wait[key] == waiter {
+-		delete(c.wait, key)
+-	}
+-	c.mu.Unlock()
+-	waiter.done <- nil
++	c.completeHandshake(key, waiter, vars, nil)
+ 	return true
+ }
+ 
+-func (c *udpCustomStandaloneClientConn) failWaiters(err error) {
++func (c *udpCustomStandaloneClientConn) terminalError() error {
+ 	c.mu.Lock()
+-	waiters := c.wait
+-	c.wait = make(map[string]*udpStandaloneWaiter)
+-	c.mu.Unlock()
+-	for _, waiter := range waiters {
+-		waiter.done <- err
++	defer c.mu.Unlock()
++	return c.readErr
++}
++
++func (c *udpCustomStandaloneClientConn) shutdown(err error) {
++	c.closeOnce.Do(func() {
++		c.mu.Lock()
++		c.readErr = err
++		close(c.done)
++		for key, waiter := range c.wait {
++			delete(c.wait, key)
++			waiter.timer.Stop()
++			waiter.err = err
++			close(waiter.done)
++		}
++		c.mu.Unlock()
++		c.readDeadline.set(time.Time{})
++		c.writeDeadline.set(time.Time{})
++		c.closeErr = c.PacketConn.Close()
++	})
++}
++
++func (c *udpCustomStandaloneClientConn) Close() error {
++	c.shutdown(net.ErrClosed)
++	<-c.readerDone
++	return c.closeErr
++}
++
++func (c *udpCustomStandaloneClientConn) SetReadDeadline(t time.Time) error {
++	c.readDeadline.set(t)
++	return nil
++}
++
++func (c *udpCustomStandaloneClientConn) SetWriteDeadline(t time.Time) error {
++	c.writeDeadline.set(t)
++	return c.PacketConn.SetWriteDeadline(t)
++}
++
++func (c *udpCustomStandaloneClientConn) SetDeadline(t time.Time) error {
++	if err := c.SetReadDeadline(t); err != nil {
++		return err
+ 	}
++	return c.SetWriteDeadline(t)
+ }
+ 
+ // udpCustomStandaloneServerConn answers a client sequence with the server
+@@ -450,7 +534,7 @@ func (c *udpCustomStandaloneServerConn) ReadFrom(p []byte) (n int, addr net.Addr
+ 		}
+ 
+ 		if copyBack {
+-			copy(p, buf[:n])
++			n = copy(p, buf[:n])
+ 		}
+ 		return n, addr, nil
+ 	}

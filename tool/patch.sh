@@ -21,16 +21,22 @@ usage() {
 }
 
 read_profile() {
-  local file="$ROOT/profiles/$1"
-  [ -f "$file" ] || die "profile not found: $1"
-  local line
-  while IFS= read -r line; do
+  local name=$1 stack=${2:-:} file line
+  [[ "$name" =~ ^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.txt$ ]] || die "invalid profile: $name"
+  [[ "$stack" != *":$name:"* ]] || die "profile include cycle: $name"
+  file="$ROOT/profiles/$name"
+  [ -f "$file" ] || die "profile not found: $name"
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
     case "$line" in
       ''|\#*) continue ;;
-      include\ *)
-        read_profile "${line#include }"
-        ;;
+      include\ *) read_profile "${line#include }" "$stack$name:" || return 1 ;;
       *)
+        [[ "$line" =~ ^[a-zA-Z0-9_-][a-zA-Z0-9_./-]*\.patch$ ]] || die "invalid patch path: $line"
+        case "/$line/" in */../*|*/./*|*//*) die "invalid patch path: $line" ;; esac
+        [ -f "$ROOT/patches/$line" ] || die "patch not found: $line"
         printf '%s\n' "$line"
         ;;
     esac
@@ -65,7 +71,14 @@ while [ $# -gt 0 ]; do
   esac
 done
 target=${target:-${MIHOMO_DIR:-}}
-mapfile -t patches < <(read_profile "$profile.txt")
+profile_text=$(read_profile "$profile.txt") || die "cannot load profile: $profile"
+[ -n "$profile_text" ] || die "empty profile: $profile"
+mapfile -t patches <<< "$profile_text"
+declare -A seen=()
+for patch in "${patches[@]}"; do
+  [ -z "${seen[$patch]:-}" ] || die "duplicate patch: $patch"
+  seen[$patch]=1
+done
 
 patch_path() {
   printf '%s/patches/%s' "$ROOT" "$1"
@@ -78,12 +91,49 @@ needs_target() {
     die "target is not a git worktree: $target"
 }
 
-is_applied() {
-  git -C "$target" apply --reverse --check "$(patch_path "$1")" >/dev/null 2>&1
-}
-
-is_pending() {
-  git -C "$target" apply --check "$(patch_path "$1")" >/dev/null 2>&1
+prepare_series() {
+  needs_target
+  target=$(cd "$target" && pwd)
+  [ -z "$(git -C "$target" rev-parse --show-prefix)" ] || die 'target must be the git worktree root'
+  scratch=$(mktemp -d)
+  trap 'rm -rf "$scratch"' EXIT
+  git -c advice.detachedHead=false clone --quiet --shared -- "$target" "$scratch/tree"
+  git -C "$target" diff --binary HEAD -- > "$scratch/changes.patch"
+  if [ -s "$scratch/changes.patch" ]; then
+    git -C "$scratch/tree" apply "$scratch/changes.patch"
+  fi
+  git -C "$target" ls-files --others --exclude-standard -z > "$scratch/untracked"
+  if [ -s "$scratch/untracked" ]; then
+    tar -C "$target" --null -T "$scratch/untracked" -cf "$scratch/untracked.tar"
+    tar -C "$scratch/tree" -xf "$scratch/untracked.tar"
+  fi
+  git -C "$scratch/tree" add -A
+  local snapshot candidate i p valid
+  snapshot=$(git -C "$scratch/tree" write-tree)
+  for ((candidate=${#patches[@]}; candidate>=0; candidate--)); do
+    git -C "$scratch/tree" read-tree --reset -u "$snapshot"
+    git -C "$scratch/tree" clean -fdq
+    valid=1
+    for ((i=candidate-1; i>=0; i--)); do
+      p=${patches[$i]}
+      if ! git -C "$scratch/tree" apply --reverse "$(patch_path "$p")" >/dev/null 2>&1; then
+        valid=0
+        break
+      fi
+    done
+    [ "$valid" -eq 1 ] || continue
+    for p in "${patches[@]}"; do
+      if ! git -C "$scratch/tree" apply "$(patch_path "$p")" >/dev/null 2>&1; then
+        valid=0
+        break
+      fi
+    done
+    if [ "$valid" -eq 1 ]; then
+      applied=$candidate
+      return
+    fi
+  done
+  die "damaged or out-of-order series for $profile; target unchanged"
 }
 
 case "$cmd" in
@@ -92,72 +142,31 @@ case "$cmd" in
     ;;
 
   status)
-    needs_target
-    conflicts=0
-    for p in "${patches[@]}"; do
-      if is_applied "$p"; then
-        printf 'applied  %s\n' "$p"
-      elif is_pending "$p"; then
-        printf 'pending  %s\n' "$p"
-      else
-        printf 'CONFLICT %s\n' "$p"
-        conflicts=$((conflicts + 1))
-      fi
+    prepare_series
+    for ((i=0; i<${#patches[@]}; i++)); do
+      if [ "$i" -lt "$applied" ]; then state=applied; else state=pending; fi
+      printf '%-8s %s\n' "$state" "${patches[$i]}"
     done
-    [ "$conflicts" -eq 0 ] || exit 1
     ;;
-
   check)
-    needs_target
-    conflicts=0
-    for p in "${patches[@]}"; do
-      if ! is_applied "$p" && ! is_pending "$p"; then
-        printf 'CONFLICT %s\n' "$p" >&2
-        conflicts=$((conflicts + 1))
-      fi
-    done
-    if [ "$conflicts" -ne 0 ]; then
-      die "$conflicts patch(es) do not apply to $target"
-    fi
-    printf 'all %d patches apply or are already applied\n' "${#patches[@]}"
+    prepare_series
+    printf 'validated %d ordered patches (%d applied)\n' "${#patches[@]}" "$applied"
     ;;
-
   apply)
-    needs_target
-    for p in "${patches[@]}"; do
-      if is_applied "$p"; then
-        printf 'already  %s\n' "$p"
-        continue
-      fi
-      if is_pending "$p"; then
-        git -C "$target" apply "$(patch_path "$p")"
-        printf 'applied  %s\n' "$p"
-        continue
-      fi
-      printf 'FAILED   %s\n' "$p" >&2
-      printf '\nResolve it on top of the current tree:\n' >&2
-      printf '  git -C %q apply --3way %q\n' "$target" "$(patch_path "$p")" >&2
-      printf 'Fix the conflicts, commit the result, then regenerate the patch\n' >&2
-      printf 'against the new parent (see README, "When a patch stops applying").\n' >&2
-      exit 1
-    done
-    ;;
-
-  revert)
-    needs_target
-    for ((i=${#patches[@]}-1; i>=0; i--)); do
+    prepare_series
+    for ((i=applied; i<${#patches[@]}; i++)); do
       p=${patches[$i]}
-      if is_applied "$p"; then
-        git -C "$target" apply --reverse "$(patch_path "$p")"
-        printf 'reverted %s\n' "$p"
-      else
-        printf 'skipped  %s\n' "$p"
-      fi
+      git -C "$target" apply "$(patch_path "$p")"
+      printf 'applied  %s\n' "$p"
     done
     ;;
-
-  *)
-    usage
-    die "unknown command: $cmd"
+  revert)
+    prepare_series
+    for ((i=applied-1; i>=0; i--)); do
+      p=${patches[$i]}
+      git -C "$target" apply --reverse "$(patch_path "$p")"
+      printf 'reverted %s\n' "$p"
+    done
     ;;
+  *) usage; die "unknown command: $cmd" ;;
 esac

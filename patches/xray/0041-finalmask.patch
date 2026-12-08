@@ -970,9 +970,9 @@ index 0000000..8651daa
 +	"net"
 +
 +	C "github.com/metacubex/mihomo/constant"
++	"github.com/metacubex/mihomo/log"
 +	"github.com/metacubex/mihomo/transport/finalmask"
 +	"github.com/metacubex/mihomo/transport/finalmask/option"
-+	"github.com/metacubex/mihomo/log"
 +	"github.com/metacubex/mihomo/transport/tuic/common"
 +
 +	"github.com/metacubex/quic-go"
