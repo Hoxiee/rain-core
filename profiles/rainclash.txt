@@ -25,3 +25,4 @@ rainclash/0021-ping-loop-safety.patch
 rainclash/0022-freedom-metadata.patch
 
 rainclash/0023-dial-failure-notify.patch
+rainclash/0024-wireguard-private-config.patch

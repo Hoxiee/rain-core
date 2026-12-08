@@ -1,0 +1,14 @@
+rain-core: keep WireGuard keys out of debug traces
+
+diff --git a/adapter/outbound/wireguard.go b/adapter/outbound/wireguard.go
+--- a/adapter/outbound/wireguard.go
++++ b/adapter/outbound/wireguard.go
+@@ -581,7 +581,7 @@
+ 	}()
+ 
+ 	if debug.Enabled {
+-		log.SingLogger.Trace(fmt.Sprintf("[WG](%s) created wireguard ipc conf: \n %s", w.option.Name, ipcConf))
++		log.SingLogger.Trace(fmt.Sprintf("[WG](%s) prepared peer configuration", w.option.Name))
+ 	}
+ 	err = wgDevice.IpcSet(ipcConf)
+ 	if err != nil {
