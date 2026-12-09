@@ -346,11 +346,11 @@
     },
     {
       "target": "core/0050-xdrive.patch",
-      "sha256": "967c1bbad4c1ce42ec5a25f9c8a38163797109e16a40107d7d09c095f963f338",
+      "sha256": "e42a7d04695a13e505c2f84f95fd1a25696189d1ec535c759d477f2d44ecb406",
       "components": [
         {
           "path": "core/0050-xdrive.patch",
-          "sha256": "967c1bbad4c1ce42ec5a25f9c8a38163797109e16a40107d7d09c095f963f338",
+          "sha256": "e42a7d04695a13e505c2f84f95fd1a25696189d1ec535c759d477f2d44ecb406",
           "source_claim": "consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.",
           "files": [
             "adapter/outbound/vless.go",
@@ -362,22 +362,38 @@
             "transport/vless/muxcool/client.go",
             "transport/vless/muxcool/client_test.go",
             "transport/xdrive/LICENSE",
+            "transport/xdrive/accept_close_test.go",
             "transport/xdrive/client.go",
             "transport/xdrive/client_ca_test.go",
+            "transport/xdrive/close_contract_test.go",
+            "transport/xdrive/close_grace_test.go",
             "transport/xdrive/config.go",
             "transport/xdrive/config_local_test.go",
             "transport/xdrive/conn.go",
             "transport/xdrive/drive.go",
+            "transport/xdrive/drive_cache_test.go",
+            "transport/xdrive/drive_pages_test.go",
             "transport/xdrive/drive_test.go",
+            "transport/xdrive/drive_token_test.go",
             "transport/xdrive/jsonpath.go",
             "transport/xdrive/lifecycle_test.go",
+            "transport/xdrive/listing_budget_test.go",
+            "transport/xdrive/listing_integration_test.go",
             "transport/xdrive/local.go",
+            "transport/xdrive/local_legacy.go",
+            "transport/xdrive/local_limit_test.go",
+            "transport/xdrive/local_listing_budget_test.go",
+            "transport/xdrive/local_root_test.go",
             "transport/xdrive/params.go",
+            "transport/xdrive/read_deadline_test.go",
             "transport/xdrive/session.go",
+            "transport/xdrive/stall_timer_test.go",
             "transport/xdrive/storage.go",
             "transport/xdrive/template.go",
             "transport/xdrive/template_test.go",
+            "transport/xdrive/template_token_test.go",
             "transport/xdrive/wal.go",
+            "transport/xdrive/wal_conflict_test.go",
             "transport/xdrive/writer.go",
             "transport/xdrive/xdrive_test.go"
           ],
@@ -454,44 +470,6 @@
           "own_fixes": []
         },
         {
-          "path": "xray/0030-xdrive-muxcool-citrus-fixes.patch",
-          "sha256": "407dbf7ad6cc860d1e4f415f1c0882512e2fa012825107f2f88d330018bac7c9",
-          "source_claim": "ClashFest core patch 0030 (GPL-3.0), ported to the core series.",
-          "files": [
-            "transport/vless/muxcool/client.go",
-            "transport/vless/muxcool/client_test.go",
-            "transport/xdrive/client.go",
-            "transport/xdrive/client_ca_test.go"
-          ],
-          "imported_patch_revision": "97c6d3ee76c83b50ecf9795d7aad5d1b15acc30f",
-          "imported_patch_sha256": "407dbf7ad6cc860d1e4f415f1c0882512e2fa012825107f2f88d330018bac7c9",
-          "own_fixes": [
-            "xray/0079-xdrive-worker-shutdown.patch"
-          ]
-        }
-      ]
-    },
-    {
-      "target": "core/0051-xdrive-lifecycle.patch",
-      "sha256": "aec02d2c69f19fe85c3f3906d62939b6c85c380c71a60e7dddbff7e584df8522",
-      "components": [
-        {
-          "path": "core/0051-xdrive-lifecycle.patch",
-          "sha256": "aec02d2c69f19fe85c3f3906d62939b6c85c380c71a60e7dddbff7e584df8522",
-          "source_claim": "consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.",
-          "files": [
-            "transport/xdrive/accept_close_test.go",
-            "transport/xdrive/close_contract_test.go",
-            "transport/xdrive/close_grace_test.go",
-            "transport/xdrive/drive_token_test.go",
-            "transport/xdrive/stall_timer_test.go",
-            "transport/xdrive/template_token_test.go"
-          ],
-          "imported_patch_revision": "",
-          "imported_patch_sha256": "",
-          "own_fixes": []
-        },
-        {
           "path": "xray/0079-xdrive-worker-shutdown.patch",
           "sha256": "ed80bc1c601b82140d9828c6c40a353ac7e7fe6957f22ad0cc2728cf6f610fee",
           "source_claim": "rain-core composition audit, RC hardening (2026-12-08).",
@@ -557,71 +535,6 @@
           "own_fixes": []
         },
         {
-          "path": "xray/0099-xdrive-accept-after-close.patch",
-          "sha256": "614b9591f68616e220c0f834ca1372b6b1d023677ba825430e523503f79ed688",
-          "source_claim": "Rain Core imported XDRIVE lifecycle fix (MPL-2.0).",
-          "files": [
-            "transport/xdrive/session.go",
-            "transport/xdrive/accept_close_test.go"
-          ],
-          "imported_patch_revision": "",
-          "imported_patch_sha256": "",
-          "own_fixes": []
-        },
-        {
-          "path": "xray/0117-xdrive-close-contract.patch",
-          "sha256": "09e2f64e67f9d477390fa2180f186d355b40eeb10b98286d60a060578b9ea62b",
-          "source_claim": "Rain Core XDRIVE close-contract fix (MPL-2.0).",
-          "files": [
-            "transport/xdrive/close_contract_test.go",
-            "transport/xdrive/conn.go",
-            "transport/xdrive/session.go",
-            "transport/xdrive/wal.go"
-          ],
-          "imported_patch_revision": "",
-          "imported_patch_sha256": "",
-          "own_fixes": []
-        },
-        {
-          "path": "xray/0119-xdrive-shutdown-bounds.patch",
-          "sha256": "c63aa94621a8dcdeb75a79b2b40ff648d9de77d9430dd8003386b11650d5efcd",
-          "source_claim": "Rain Core XDRIVE lifecycle fix (MPL-2.0).",
-          "files": [
-            "transport/xdrive/close_contract_test.go",
-            "transport/xdrive/conn.go",
-            "transport/xdrive/session.go"
-          ],
-          "imported_patch_revision": "",
-          "imported_patch_sha256": "",
-          "own_fixes": []
-        }
-      ]
-    },
-    {
-      "target": "core/0052-xdrive-storage.patch",
-      "sha256": "18732a3d5538f0685d88e51bbeebef54310ff35c7a2824cf6aa7dfce2e4b61e9",
-      "components": [
-        {
-          "path": "core/0052-xdrive-storage.patch",
-          "sha256": "18732a3d5538f0685d88e51bbeebef54310ff35c7a2824cf6aa7dfce2e4b61e9",
-          "source_claim": "consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.",
-          "files": [
-            "transport/xdrive/drive_cache_test.go",
-            "transport/xdrive/drive_pages_test.go",
-            "transport/xdrive/listing_budget_test.go",
-            "transport/xdrive/listing_integration_test.go",
-            "transport/xdrive/local_legacy.go",
-            "transport/xdrive/local_limit_test.go",
-            "transport/xdrive/local_listing_budget_test.go",
-            "transport/xdrive/local_root_test.go",
-            "transport/xdrive/read_deadline_test.go",
-            "transport/xdrive/wal_conflict_test.go"
-          ],
-          "imported_patch_revision": "",
-          "imported_patch_sha256": "",
-          "own_fixes": []
-        },
-        {
           "path": "xray/0096-xdrive-wal-conflicting-objects.patch",
           "sha256": "da5b05d9dab36656b0de389bd879e65b08b4b8af17811cf0f7adb60d5a32441b",
           "source_claim": "Rain Core imported XDRIVE integrity fix (MPL-2.0).",
@@ -652,6 +565,18 @@
           "files": [
             "transport/xdrive/conn.go",
             "transport/xdrive/read_deadline_test.go"
+          ],
+          "imported_patch_revision": "",
+          "imported_patch_sha256": "",
+          "own_fixes": []
+        },
+        {
+          "path": "xray/0099-xdrive-accept-after-close.patch",
+          "sha256": "614b9591f68616e220c0f834ca1372b6b1d023677ba825430e523503f79ed688",
+          "source_claim": "Rain Core imported XDRIVE lifecycle fix (MPL-2.0).",
+          "files": [
+            "transport/xdrive/session.go",
+            "transport/xdrive/accept_close_test.go"
           ],
           "imported_patch_revision": "",
           "imported_patch_sha256": "",
@@ -710,6 +635,49 @@
           "imported_patch_revision": "",
           "imported_patch_sha256": "",
           "own_fixes": []
+        },
+        {
+          "path": "xray/0117-xdrive-close-contract.patch",
+          "sha256": "09e2f64e67f9d477390fa2180f186d355b40eeb10b98286d60a060578b9ea62b",
+          "source_claim": "Rain Core XDRIVE close-contract fix (MPL-2.0).",
+          "files": [
+            "transport/xdrive/close_contract_test.go",
+            "transport/xdrive/conn.go",
+            "transport/xdrive/session.go",
+            "transport/xdrive/wal.go"
+          ],
+          "imported_patch_revision": "",
+          "imported_patch_sha256": "",
+          "own_fixes": []
+        },
+        {
+          "path": "xray/0119-xdrive-shutdown-bounds.patch",
+          "sha256": "c63aa94621a8dcdeb75a79b2b40ff648d9de77d9430dd8003386b11650d5efcd",
+          "source_claim": "Rain Core XDRIVE lifecycle fix (MPL-2.0).",
+          "files": [
+            "transport/xdrive/close_contract_test.go",
+            "transport/xdrive/conn.go",
+            "transport/xdrive/session.go"
+          ],
+          "imported_patch_revision": "",
+          "imported_patch_sha256": "",
+          "own_fixes": []
+        },
+        {
+          "path": "xray/0030-xdrive-muxcool-citrus-fixes.patch",
+          "sha256": "407dbf7ad6cc860d1e4f415f1c0882512e2fa012825107f2f88d330018bac7c9",
+          "source_claim": "ClashFest core patch 0030 (GPL-3.0), ported to the core series.",
+          "files": [
+            "transport/vless/muxcool/client.go",
+            "transport/vless/muxcool/client_test.go",
+            "transport/xdrive/client.go",
+            "transport/xdrive/client_ca_test.go"
+          ],
+          "imported_patch_revision": "97c6d3ee76c83b50ecf9795d7aad5d1b15acc30f",
+          "imported_patch_sha256": "407dbf7ad6cc860d1e4f415f1c0882512e2fa012825107f2f88d330018bac7c9",
+          "own_fixes": [
+            "xray/0079-xdrive-worker-shutdown.patch"
+          ]
         }
       ]
     },
@@ -1963,18 +1931,6 @@
           "imported_patch_revision": "97c6d3ee76c83b50ecf9795d7aad5d1b15acc30f",
           "imported_patch_sha256": "9f8caf5ac6940db486588352d29938b134f1ad9a74d0634d041b9afdd7703041",
           "own_fixes": []
-        },
-        {
-          "path": "xray/0089-openvpn-subject-rdn.patch",
-          "sha256": "9fdd7e2d0b3ffa323e4a9126fa03b8c54b6dcbbcfc802d067d7efe31d0b49439",
-          "source_claim": "Rain Core compatibility fix against OpenVPN OpenSSL subject rendering (GPL-3.0).",
-          "files": [
-            "transport/openvpn/identity.go",
-            "transport/openvpn/identity_test.go"
-          ],
-          "imported_patch_revision": "",
-          "imported_patch_sha256": "",
-          "own_fixes": []
         }
       ]
     },
@@ -2538,18 +2494,6 @@
           ],
           "imported_patch_revision": "97c6d3ee76c83b50ecf9795d7aad5d1b15acc30f",
           "imported_patch_sha256": "64137e0adde60a63667968b2a43308e8cc558faeefb505bed557cc213905ed7e",
-          "own_fixes": []
-        },
-        {
-          "path": "diagnostics/0004-transfer-duration-bounds.patch",
-          "sha256": "4a0113845d51e737e60c8d055238522ef91e62554e0a63583c6ba9c35a6bd0b1",
-          "source_claim": "Rain Core transfer diagnostics fix (GPL-3.0).",
-          "files": [
-            "hub/route/proxy_transfer.go",
-            "hub/route/proxy_transfer_test.go"
-          ],
-          "imported_patch_revision": "",
-          "imported_patch_sha256": "",
           "own_fixes": []
         }
       ]
@@ -3464,16 +3408,18 @@
     },
     {
       "target": "rainclash/0080-product-config.patch",
-      "sha256": "6db25dcac25d9cc69791a845556e6d11b5016f176b22b0024c96ea2ecd2276b6",
+      "sha256": "a29c63e7c1e8b30625ed752db9d7d60def4673c1428b0193822dd20c8d9ded64",
       "components": [
         {
           "path": "rainclash/0080-product-config.patch",
-          "sha256": "6db25dcac25d9cc69791a845556e6d11b5016f176b22b0024c96ea2ecd2276b6",
+          "sha256": "a29c63e7c1e8b30625ed752db9d7d60def4673c1428b0193822dd20c8d9ded64",
           "source_claim": "consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.",
           "files": [
             "adapter/adapter.go",
+            "adapter/outbound/freedom.go",
             "adapter/outbound/reality.go",
             "adapter/outbound/reality_password_test.go",
+            "adapter/outbound/wireguard.go",
             "adapter/outboundgroup/fallback.go",
             "adapter/outboundgroup/groupbase.go",
             "adapter/outboundgroup/loadbalance.go",
@@ -3593,24 +3539,6 @@
           "own_fixes": [
             "rainclash/0026-healthcheck-lifecycle.patch"
           ]
-        }
-      ]
-    },
-    {
-      "target": "rainclash/0081-outbound-config.patch",
-      "sha256": "35862b26a88f2d5ec6dc81bb007f55afb20b5223bc91562a5cec8a547627e706",
-      "components": [
-        {
-          "path": "rainclash/0081-outbound-config.patch",
-          "sha256": "35862b26a88f2d5ec6dc81bb007f55afb20b5223bc91562a5cec8a547627e706",
-          "source_claim": "consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.",
-          "files": [
-            "adapter/outbound/freedom.go",
-            "adapter/outbound/wireguard.go"
-          ],
-          "imported_patch_revision": "",
-          "imported_patch_sha256": "",
-          "own_fixes": []
         },
         {
           "path": "rainclash/0020-trusttunnel-quic.patch",

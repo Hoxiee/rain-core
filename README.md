@@ -6,7 +6,7 @@ client for Android, Windows, macOS and Linux. It is a reviewable patch series th
 mihomo checkout into the proxy engine the application ships, adding client-side Xray compatibility
 (VLESS REALITY, Vision, XHTTP, mux.cool), diagnostics and RainClash host integration. The upstream
 tree stays unmodified and every behaviour is a component patch that can be rebased or deleted on
-its own. The active series is 40 patches consolidated from the historical 152-patch development
+its own. The active series is 37 patches consolidated from the historical 152-patch development
 series (tag `series-152`); `consolidation.json` maps each component back to its sources.
 
 | | |
@@ -94,6 +94,7 @@ profiles/
 tool/
   patch.sh                  list / status / check / apply / revert
   test.sh                   fresh checkout + apply + go test
+  equivalence.sh            replay series-152 and the active series, compare trees
   packages.txt              packages exercised by test.sh
 base.env                    upstream pin
 ```
@@ -145,7 +146,8 @@ files. `tool/race-packages.txt` covers Finalmask, XHTTP, XDRIVE, MASQUE, DNS, Pr
 TLS, Vision, pingconfig and resource; Mux.Cool additionally runs twenty times under the race
 detector. The build uses `with_gvisor`, the tag RainClash ships with. Tests that need an Xray
 binary or external network skip themselves. `tool/patch_test.sh` exercises dependent series in
-disposable repositories.
+disposable repositories. `tool/equivalence.sh` replays the historical tag and the active series and
+requires the same `git write-tree` for every profile; CI runs it against the tag.
 
 `tool/compile.sh` cross-compiles library packages for `GOOS`/`GOARCH` and `BUILD_TAGS`. CI covers
 Linux, Windows and macOS on amd64/arm64 plus Android arm64, with and without `with_gvisor`.
@@ -283,8 +285,7 @@ The former `feat: support ReClash` commit is grouped by product area:
 | `rainclash/0050-provider-health` | health-check scheduling, ping loop and admission |
 | `rainclash/0060-provider-fallback` | fallback mirrors, credentials and read budgets |
 | `rainclash/0070-xhttp-extensions` | HTTP/2 flow governor, session bounds and dial coalescing |
-| `rainclash/0080-product-config` | geo digest, listener plumbing, controller log, ML-KEM, REALITY password and ping config |
-| `rainclash/0081-outbound-config` | TrustTunnel QUIC, freedom metadata and WireGuard private config |
+| `rainclash/0080-product-config` | geo digest, listener plumbing, controller log, ML-KEM, REALITY password, ping config, TrustTunnel QUIC, freedom metadata and WireGuard private config |
 
 ### Xray coverage
 

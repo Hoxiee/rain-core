@@ -68,9 +68,10 @@ authoritative.
 
 ## Composition hardening
 
-Rain-core's RC audit is carried separately from the donor ports: `core/0051`–`0052`,
+Rain-core's RC audit is carried separately from the donor ports: `core/0050`,
 `core/0061`, `core/0071`, `core/0081`, `core/0090`–`0091`, `core/0100`, `core/0120` and
-`rainclash/0020`, `rainclash/0040`–`0041`, `rainclash/0050`. These patches repair Finalmask
+`rainclash/0020`, `rainclash/0040`–`0041`, `rainclash/0050` and
+`rainclash/0080`. These patches repair Finalmask
 lifecycle/deadlines, XHTTP I/O and session validation, DNS cancellation and request scope,
 provider ownership, internal Site Lock routing, XDRIVE worker joins and close bounds, and
 mihomo Vision classification across TCP reads and TLS records. The DNS ECS cache key follows Citrus at `648e4eb7`; the donor

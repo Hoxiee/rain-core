@@ -9,4 +9,3 @@ rainclash/0050-provider-health.patch
 rainclash/0060-provider-fallback.patch
 rainclash/0070-xhttp-extensions.patch
 rainclash/0080-product-config.patch
-rainclash/0081-outbound-config.patch

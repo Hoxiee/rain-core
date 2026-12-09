@@ -6,7 +6,7 @@ Baseline: rain-core `97c6d3ee76c83b50ecf9795d7aad5d1b15acc30f` on mihomo
 and `0116` for enrollment control-body bounds; the series that followed had 152
 and is archived at tag `series-152`.
 Patch ids below name the historical series that was current when each pass ran;
-`consolidation.json` maps every historical patch to the 40-patch component
+`consolidation.json` maps every historical patch to the 37-patch component
 series that replaced it, and the consolidated trees are byte-identical.
 The broad matrix below tested 139 patches; focused `0116` acceptance is
 recorded separately below. An independent pass against `fce67462` reported
@@ -286,8 +286,8 @@ checksum `b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82`.
 
 ## Consolidation to component patches
 
-The 152-patch development series was regrouped into 40 component patches
-(28 core, 2 flclash, 10 rainclash) without changing a source byte. The
+The 152-patch development series was regrouped into 37 component patches
+(26 core, 2 flclash, 9 rainclash) without changing a source byte. The
 historical series is the annotated tag `series-152`; `consolidation.json`
 records every component patch with the hashes, files and source claims of the
 historical patches that formed it.
@@ -303,3 +303,13 @@ checkout with the profile applied. A hunk belongs to the component that owns
 most of its final lines; `xray/0030` is the only historical patch split across
 two components (XDRIVE and Mux.Cool). The layer order
 core -> flclash -> rainclash is unchanged, and so are the tests.
+
+## Fourth pass (RC-044..RC-045)
+
+A review of the consolidation itself reported two metadata defects. Neither
+changes the engine; the applied trees below are the same.
+
+| ID | Fix | Evidence |
+|---|---|---|
+| RC-044 | `consolidation.json` listed `xray/0089` and `diagnostics/0004`, which never existed in the repository or in `series-152`; both records were removed. `tool/provenance.py --check` now verifies the historical inventory against the tag: the unique component count equals `historical_patches`, every component's SHA-256 and file list match `series-152:patches/...`, and a cross-group duplicate is allowed only where `split_components` declares it. `tool/equivalence.sh` and a CI step replay both series and compare `git write-tree` per profile. | The check passes on the 152 real patches; a tampered component hash, a wrong count and an undeclared duplicate each fail it. `tool/equivalence.sh`: core `547a9170…`, flclash `f7672ed3…`, rainclash `3126fee9…`. |
+| RC-045 | XDRIVE's three patches collapsed into `core/0050-xdrive.patch`: `0051` was tests only and `0052` held one implementation file, so a shutdown fix would have touched several patches that claimed separate ownership. The RainClash product bucket collapsed into `rainclash/0080-product-config.patch` for the same reason. | Trees unchanged; the same three hashes above. |

@@ -75,33 +75,13 @@ consolidated_from = ["xray/0009-ech-xray-forms.patch"]
 
 [[patch]]
 path = "core/0050-xdrive.patch"
-sha256 = "967c1bbad4c1ce42ec5a25f9c8a38163797109e16a40107d7d09c095f963f338"
+sha256 = "e42a7d04695a13e505c2f84f95fd1a25696189d1ec535c759d477f2d44ecb406"
 source_claim = "consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json."
-files = ["adapter/outbound/vless.go", "adapter/outbound/vless_xdrive.go", "adapter/outbound/vless_xdrive_http_test.go", "adapter/outbound/vless_xdrive_test.go", "adapter/parser.go", "adapter/xdrive_test.go", "transport/vless/muxcool/client.go", "transport/vless/muxcool/client_test.go", "transport/xdrive/LICENSE", "transport/xdrive/client.go", "transport/xdrive/client_ca_test.go", "transport/xdrive/config.go", "transport/xdrive/config_local_test.go", "transport/xdrive/conn.go", "transport/xdrive/drive.go", "transport/xdrive/drive_test.go", "transport/xdrive/jsonpath.go", "transport/xdrive/lifecycle_test.go", "transport/xdrive/local.go", "transport/xdrive/params.go", "transport/xdrive/session.go", "transport/xdrive/storage.go", "transport/xdrive/template.go", "transport/xdrive/template_test.go", "transport/xdrive/wal.go", "transport/xdrive/writer.go", "transport/xdrive/xdrive_test.go"]
+files = ["adapter/outbound/vless.go", "adapter/outbound/vless_xdrive.go", "adapter/outbound/vless_xdrive_http_test.go", "adapter/outbound/vless_xdrive_test.go", "adapter/parser.go", "adapter/xdrive_test.go", "transport/vless/muxcool/client.go", "transport/vless/muxcool/client_test.go", "transport/xdrive/LICENSE", "transport/xdrive/accept_close_test.go", "transport/xdrive/client.go", "transport/xdrive/client_ca_test.go", "transport/xdrive/close_contract_test.go", "transport/xdrive/close_grace_test.go", "transport/xdrive/config.go", "transport/xdrive/config_local_test.go", "transport/xdrive/conn.go", "transport/xdrive/drive.go", "transport/xdrive/drive_cache_test.go", "transport/xdrive/drive_pages_test.go", "transport/xdrive/drive_test.go", "transport/xdrive/drive_token_test.go", "transport/xdrive/jsonpath.go", "transport/xdrive/lifecycle_test.go", "transport/xdrive/listing_budget_test.go", "transport/xdrive/listing_integration_test.go", "transport/xdrive/local.go", "transport/xdrive/local_legacy.go", "transport/xdrive/local_limit_test.go", "transport/xdrive/local_listing_budget_test.go", "transport/xdrive/local_root_test.go", "transport/xdrive/params.go", "transport/xdrive/read_deadline_test.go", "transport/xdrive/session.go", "transport/xdrive/stall_timer_test.go", "transport/xdrive/storage.go", "transport/xdrive/template.go", "transport/xdrive/template_test.go", "transport/xdrive/template_token_test.go", "transport/xdrive/wal.go", "transport/xdrive/wal_conflict_test.go", "transport/xdrive/writer.go", "transport/xdrive/xdrive_test.go"]
 imported_patch_revision = ""
 imported_patch_sha256 = ""
 own_fixes = []
-consolidated_from = ["xray/0003-vless-xdrive.patch", "xray/0064-xdrive-license-headers.patch", "xray/0030-xdrive-muxcool-citrus-fixes.patch"]
-
-[[patch]]
-path = "core/0051-xdrive-lifecycle.patch"
-sha256 = "aec02d2c69f19fe85c3f3906d62939b6c85c380c71a60e7dddbff7e584df8522"
-source_claim = "consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json."
-files = ["transport/xdrive/accept_close_test.go", "transport/xdrive/close_contract_test.go", "transport/xdrive/close_grace_test.go", "transport/xdrive/drive_token_test.go", "transport/xdrive/stall_timer_test.go", "transport/xdrive/template_token_test.go"]
-imported_patch_revision = ""
-imported_patch_sha256 = ""
-own_fixes = []
-consolidated_from = ["xray/0079-xdrive-worker-shutdown.patch", "xray/0088-xdrive-close-drain.patch", "xray/0092-xdrive-token-cancellation.patch", "xray/0094-xdrive-stall-timer-lifecycle.patch", "xray/0095-xdrive-template-token-cancellation.patch", "xray/0099-xdrive-accept-after-close.patch", "xray/0117-xdrive-close-contract.patch", "xray/0119-xdrive-shutdown-bounds.patch"]
-
-[[patch]]
-path = "core/0052-xdrive-storage.patch"
-sha256 = "18732a3d5538f0685d88e51bbeebef54310ff35c7a2824cf6aa7dfce2e4b61e9"
-source_claim = "consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json."
-files = ["transport/xdrive/drive_cache_test.go", "transport/xdrive/drive_pages_test.go", "transport/xdrive/listing_budget_test.go", "transport/xdrive/listing_integration_test.go", "transport/xdrive/local_legacy.go", "transport/xdrive/local_limit_test.go", "transport/xdrive/local_listing_budget_test.go", "transport/xdrive/local_root_test.go", "transport/xdrive/read_deadline_test.go", "transport/xdrive/wal_conflict_test.go"]
-imported_patch_revision = ""
-imported_patch_sha256 = ""
-own_fixes = []
-consolidated_from = ["xray/0096-xdrive-wal-conflicting-objects.patch", "xray/0097-xdrive-local-read-limit.patch", "xray/0098-xdrive-buffered-read-deadline.patch", "xray/0100-xdrive-drive-pagination-cycle.patch", "xray/0101-xdrive-drive-id-cache-bound.patch", "xray/0104-xdrive-local-root-isolation.patch", "xray/0109-xdrive-listing-budgets.patch"]
+consolidated_from = ["xray/0003-vless-xdrive.patch", "xray/0064-xdrive-license-headers.patch", "xray/0079-xdrive-worker-shutdown.patch", "xray/0088-xdrive-close-drain.patch", "xray/0092-xdrive-token-cancellation.patch", "xray/0094-xdrive-stall-timer-lifecycle.patch", "xray/0095-xdrive-template-token-cancellation.patch", "xray/0096-xdrive-wal-conflicting-objects.patch", "xray/0097-xdrive-local-read-limit.patch", "xray/0098-xdrive-buffered-read-deadline.patch", "xray/0099-xdrive-accept-after-close.patch", "xray/0100-xdrive-drive-pagination-cycle.patch", "xray/0101-xdrive-drive-id-cache-bound.patch", "xray/0104-xdrive-local-root-isolation.patch", "xray/0109-xdrive-listing-budgets.patch", "xray/0117-xdrive-close-contract.patch", "xray/0119-xdrive-shutdown-bounds.patch", "xray/0030-xdrive-muxcool-citrus-fixes.patch"]
 
 [[patch]]
 path = "core/0060-muxcool.patch"
@@ -221,7 +201,7 @@ files = ["adapter/outbound/openvpn.go", "transport/openvpn/client.go", "transpor
 imported_patch_revision = ""
 imported_patch_sha256 = ""
 own_fixes = []
-consolidated_from = ["xray/0010-openvpn-server-identity.patch", "xray/0068-openvpn-subject-exact.patch", "xray/0089-openvpn-subject-rdn.patch"]
+consolidated_from = ["xray/0010-openvpn-server-identity.patch", "xray/0068-openvpn-subject-exact.patch"]
 
 [[patch]]
 path = "core/0120-share-links.patch"
@@ -311,7 +291,7 @@ files = ["hub/route/proxies.go", "hub/route/proxies_delay_test.go", "hub/route/p
 imported_patch_revision = ""
 imported_patch_sha256 = ""
 own_fixes = []
-consolidated_from = ["diagnostics/0001-probe-error-details.patch", "diagnostics/0002-proxy-transfer-test.patch", "diagnostics/0003-proxy-transfer-export.patch", "diagnostics/0004-transfer-duration-bounds.patch"]
+consolidated_from = ["diagnostics/0001-probe-error-details.patch", "diagnostics/0002-proxy-transfer-test.patch", "diagnostics/0003-proxy-transfer-export.patch"]
 
 [[patch]]
 path = "flclash/0010-host.patch"
@@ -415,20 +395,10 @@ consolidated_from = ["rainclash/0016-xhttp-h2-flow.patch", "rainclash/0019-xhttp
 
 [[patch]]
 path = "rainclash/0080-product-config.patch"
-sha256 = "6db25dcac25d9cc69791a845556e6d11b5016f176b22b0024c96ea2ecd2276b6"
+sha256 = "a29c63e7c1e8b30625ed752db9d7d60def4673c1428b0193822dd20c8d9ded64"
 source_claim = "consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json."
-files = ["adapter/adapter.go", "adapter/outbound/reality.go", "adapter/outbound/reality_password_test.go", "adapter/outboundgroup/fallback.go", "adapter/outboundgroup/groupbase.go", "adapter/outboundgroup/loadbalance.go", "adapter/outboundgroup/parser.go", "adapter/outboundgroup/selector.go", "adapter/outboundgroup/urltest.go", "adapter/pingconfig.go", "adapter/provider/healthcheck.go", "adapter/provider/healthcheck_ping_test.go", "component/pingconfig/connectivity.go", "component/pingconfig/plan.go", "component/pingconfig/profile.go", "component/pingconfig/profile_test.go", "component/pingconfig/registry.go", "component/tls/chrome155.go", "component/tls/randomized_test.go", "component/tls/reality.go", "component/tls/utls.go", "component/updater/patch.go", "component/updater/update_geo.go", "config/config.go", "config/ping_config_test.go", "hub/executor/executor.go", "listener/sing_tun/server.go"]
+files = ["adapter/adapter.go", "adapter/outbound/freedom.go", "adapter/outbound/reality.go", "adapter/outbound/reality_password_test.go", "adapter/outbound/wireguard.go", "adapter/outboundgroup/fallback.go", "adapter/outboundgroup/groupbase.go", "adapter/outboundgroup/loadbalance.go", "adapter/outboundgroup/parser.go", "adapter/outboundgroup/selector.go", "adapter/outboundgroup/urltest.go", "adapter/pingconfig.go", "adapter/provider/healthcheck.go", "adapter/provider/healthcheck_ping_test.go", "component/pingconfig/connectivity.go", "component/pingconfig/plan.go", "component/pingconfig/profile.go", "component/pingconfig/profile_test.go", "component/pingconfig/registry.go", "component/tls/chrome155.go", "component/tls/randomized_test.go", "component/tls/reality.go", "component/tls/utls.go", "component/updater/patch.go", "component/updater/update_geo.go", "config/config.go", "config/ping_config_test.go", "hub/executor/executor.go", "listener/sing_tun/server.go"]
 imported_patch_revision = ""
 imported_patch_sha256 = ""
 own_fixes = []
-consolidated_from = ["rainclash/0010-geo-digest.patch", "rainclash/0011-listener-plumbing.patch", "rainclash/0012-controller-serve-log.patch", "rainclash/0014-random-mlkem.patch", "rainclash/0017-reality-password.patch", "rainclash/0018-ping-config.patch"]
-
-[[patch]]
-path = "rainclash/0081-outbound-config.patch"
-sha256 = "35862b26a88f2d5ec6dc81bb007f55afb20b5223bc91562a5cec8a547627e706"
-source_claim = "consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json."
-files = ["adapter/outbound/freedom.go", "adapter/outbound/wireguard.go"]
-imported_patch_revision = ""
-imported_patch_sha256 = ""
-own_fixes = []
-consolidated_from = ["rainclash/0020-trusttunnel-quic.patch", "rainclash/0022-freedom-metadata.patch", "rainclash/0024-wireguard-private-config.patch"]
+consolidated_from = ["rainclash/0010-geo-digest.patch", "rainclash/0011-listener-plumbing.patch", "rainclash/0012-controller-serve-log.patch", "rainclash/0014-random-mlkem.patch", "rainclash/0017-reality-password.patch", "rainclash/0018-ping-config.patch", "rainclash/0020-trusttunnel-quic.patch", "rainclash/0022-freedom-metadata.patch", "rainclash/0024-wireguard-private-config.patch"]

@@ -20,10 +20,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version: ${{ env.GO_VERSION }}
       - run: bash -n tool/*.sh && tool/patch_test.sh && python3 tool/provenance.py --check
+      - name: Replay the historical series and compare trees
+        run: ./tool/equivalence.sh
 
   series:
     runs-on: ubuntu-latest

@@ -2,6 +2,7 @@
 """Record patch bytes and source claims without inventing missing donor history."""
 import argparse
 import hashlib
+import collections
 import json
 from pathlib import Path
 import re
@@ -43,6 +44,16 @@ def consolidated_from():
     history = json.loads(consolidation.read_text())
     return {group['target']: [component['path'] for component in group['components'][1:]]
             for group in history['groups']}
+
+
+def historical_facts(tag, name):
+    data = subprocess.run(['git', 'show', f'{tag}:patches/{name}'], cwd=ROOT, capture_output=True)
+    if data.returncode != 0:
+        raise ValueError(f'{name}: not in {tag}; fetch the tag with `git fetch --tags`')
+    names = subprocess.run(['git', 'apply', '--numstat', '-z'], cwd=ROOT, input=data.stdout,
+                           capture_output=True, check=True).stdout
+    files = [entry.split(b'\t', 2)[2].decode() for entry in names.split(b'\0') if entry]
+    return hashlib.sha256(data.stdout).hexdigest(), files
 
 
 def write_manifest(path):
@@ -88,15 +99,17 @@ def check_manifest(path):
     for source in manifest['comparison_source']:
         if not re.fullmatch('[0-9a-f]{40}', source['commit']):
             raise ValueError(f'invalid comparison source: {source["id"]}')
-    components = consolidated_from()
+    links = consolidated_from()
     for name in expected:
-        if actual[name].get('consolidated_from', []) != components.get(name, []):
+        if actual[name].get('consolidated_from', []) != links.get(name, []):
             raise ValueError(f'{name}: stale consolidation link')
     consolidation = ROOT / 'consolidation.json'
     if consolidation.exists():
         history = json.loads(consolidation.read_text())
         if history.get('format') != 1:
             raise ValueError('unsupported consolidation format')
+        tag = history.get('historical_tag', '')
+        declared = history.get('split_components', {})
         targets = set()
         for group in history['groups']:
             target = group['target']
@@ -105,15 +118,39 @@ def check_manifest(path):
             targets.add(target)
             if group['sha256'] != expected[target]['sha256']:
                 raise ValueError(f'{target}: stale consolidation hash')
-            components = group['components']
-            if len(components) < 2 or components[0]['path'] != target:
+            group_components = group['components']
+            if len(group_components) < 2 or group_components[0]['path'] != target:
                 raise ValueError(f'{target}: invalid consolidation components')
-            names = [component['path'] for component in components]
+            names = [component['path'] for component in group_components]
             if len(set(names)) != len(names) or any(name in expected for name in names[1:]):
                 raise ValueError(f'{target}: duplicate or still active component')
-            for component in components:
+            for component in group_components:
                 if not re.fullmatch('[0-9a-f]{64}', component['sha256']):
                     raise ValueError(f'{target}: invalid component hash')
+        historical = [component['path'] for group in history['groups']
+                      for component in group['components'][1:]]
+        counts = collections.Counter(historical)
+        if len(counts) != history.get('historical_patches'):
+            raise ValueError(f'historical patch count: {len(counts)} != {history.get("historical_patches")}')
+        for name, count in counts.items():
+            if count != len(declared.get(name, [name])):
+                raise ValueError(f'{name}: {count} component references, expected {len(declared.get(name, [name]))}')
+        for name, split_targets in declared.items():
+            if name not in counts:
+                raise ValueError(f'{name}: split component is unused')
+            listed = sorted(group['target'] for group in history['groups']
+                            if any(component['path'] == name for component in group['components'][1:]))
+            if listed != sorted(split_targets):
+                raise ValueError(f'{name}: split targets {listed} != {split_targets}')
+        if not tag:
+            raise ValueError('missing historical_tag')
+        for group in history['groups']:
+            for component in group['components'][1:]:
+                digest, files = historical_facts(tag, component['path'])
+                if digest != component['sha256']:
+                    raise ValueError(f'{component["path"]}: historical hash mismatch')
+                if files != component['files']:
+                    raise ValueError(f'{component["path"]}: historical file list mismatch')
     print(f'provenance ok: {len(actual)} patches')
 
 

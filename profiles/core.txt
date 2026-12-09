@@ -4,8 +4,6 @@ core/0020-reality-mlkem.patch
 core/0030-tls.patch
 core/0040-ech.patch
 core/0050-xdrive.patch
-core/0051-xdrive-lifecycle.patch
-core/0052-xdrive-storage.patch
 core/0060-muxcool.patch
 core/0061-muxcool-lifecycle.patch
 core/0070-xhttp.patch
