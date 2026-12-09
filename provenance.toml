@@ -274,7 +274,7 @@ source_claim = "RainClash review (2026-11-25); fix health-check scheduling hazar
 files = ["adapter/provider/healthcheck.go", "adapter/provider/healthcheck_ping_test.go"]
 imported_patch_revision = "97c6d3ee76c83b50ecf9795d7aad5d1b15acc30f"
 imported_patch_sha256 = "339708e75a32c82c2e80a1466ec0f65a9817e7b700992525fe62a9e87f6fc259"
-own_fixes = ["rainclash/0026-healthcheck-lifecycle.patch", "rainclash/0028-healthcheck-release-idle-claims.patch"]
+own_fixes = ["rainclash/0026-healthcheck-lifecycle.patch", "rainclash/0028-healthcheck-release-idle-claims.patch", "rainclash/0034-healthcheck-slot-suppression.patch"]
 
 [[patch]]
 path = "rainclash/0022-freedom-metadata.patch"
@@ -310,7 +310,7 @@ source_claim = ""
 files = ["adapter/adapter.go", "adapter/outbound/base.go", "adapter/outbound/dns.go", "adapter/outbound/hysteria.go", "adapter/outbound/wireguard.go", "adapter/patch.go", "component/dialer/dialer.go", "component/dialer/options.go", "component/egress/domain.go", "component/http/http.go", "component/resolver/relay.go", "component/resolver/service.go", "component/resource/fetcher.go", "component/resource/vehicle.go", "component/updater/update_geo.go", "constant/adapters.go", "constant/metadata.go", "context/conn.go", "dns/resolver.go", "dns/server.go", "dns/service.go", "dns/system.go", "hub/route/common.go", "hub/route/connections.go", "hub/route/doh.go", "hub/route/server.go", "listener/inner/tcp.go", "listener/patch.go", "listener/sing/sing.go", "listener/sing_tun/dns.go", "transport/finalmask/xicmp/xicmp.go", "transport/hysteria/transport/client.go", "transport/shadowquic/dial.go", "transport/tuic/common/dial.go", "transport/xdrive/client.go", "tunnel/connection.go", "tunnel/dns_dialer.go", "tunnel/tunnel.go"]
 imported_patch_revision = ""
 imported_patch_sha256 = ""
-own_fixes = []
+own_fixes = ["rainclash/0032-egress-ownership.patch", "rainclash/0033-dns-listener-owner.patch"]
 
 [[patch]]
 path = "rainclash/0026-healthcheck-lifecycle.patch"
@@ -358,6 +358,42 @@ imported_patch_sha256 = ""
 own_fixes = []
 
 [[patch]]
+path = "rainclash/0031-dns-request-scope.patch"
+sha256 = "5b8f9ab8a9b49cf95cb7fc762ac7eb51c84487ec195918577dcb888543528547"
+source_claim = "own composition hardening of inherited mihomo DNS caching; the ECS key follows Citrus at 648e4eb7 (GPL-3.0)."
+files = ["dns/patch_test.go", "dns/request_scope_test.go", "dns/resolver.go", "dns/serve_expired_test.go", "dns/util.go"]
+imported_patch_revision = ""
+imported_patch_sha256 = ""
+own_fixes = []
+
+[[patch]]
+path = "rainclash/0032-egress-ownership.patch"
+sha256 = "f11d0e695482d7f16e255a0f812a126a55e5a0660398c10c682d89f9925b89ce"
+source_claim = "Rain Core terminal egress ownership fix (GPL-3.0)."
+files = ["adapter/outbound/base.go", "component/dialer/dialer.go", "component/dialer/egress_test.go", "component/dialer/options.go", "component/egress/domain.go"]
+imported_patch_revision = ""
+imported_patch_sha256 = ""
+own_fixes = []
+
+[[patch]]
+path = "rainclash/0033-dns-listener-owner.patch"
+sha256 = "71581bab857bf15acdbfcbb796ed60879a19b47ca6ff33e47079ba186f2006ca"
+source_claim = "Rain Core DNS listener lifecycle fix (GPL-3.0)."
+files = ["dns/server.go", "dns/server_owner_test.go"]
+imported_patch_revision = ""
+imported_patch_sha256 = ""
+own_fixes = []
+
+[[patch]]
+path = "rainclash/0034-healthcheck-slot-suppression.patch"
+sha256 = "63a939ff698c4638aae98ce57c2e17961ef7a59c48a5c65c7abb2c8ddec736db"
+source_claim = "Rain Core health-check scheduling fix (GPL-3.0)."
+files = ["adapter/provider/healthcheck.go", "adapter/provider/healthcheck_ping_test.go"]
+imported_patch_revision = ""
+imported_patch_sha256 = ""
+own_fixes = []
+
+[[patch]]
 path = "xray/0001-reality-configurable-client-version.patch"
 sha256 = "01dd5a77e4244a87968147a5c14abe1cc61fe154c0ec8fc9f1045b9f2d61960d"
 source_claim = "ClashFest core patch 0001 (GPL-3.0), ported to the core series."
@@ -382,7 +418,7 @@ source_claim = "ClashFest core patch 0003 (GPL-3.0), ported to the core series."
 files = ["adapter/outbound/vless.go", "adapter/outbound/vless_xdrive.go", "adapter/outbound/vless_xdrive_http_test.go", "adapter/outbound/vless_xdrive_test.go", "adapter/parser.go", "adapter/xdrive_test.go", "transport/vless/muxcool/client.go", "transport/vless/muxcool/client_test.go", "transport/xdrive/LICENSE", "transport/xdrive/client.go", "transport/xdrive/config.go", "transport/xdrive/config_local_test.go", "transport/xdrive/conn.go", "transport/xdrive/drive.go", "transport/xdrive/drive_test.go", "transport/xdrive/jsonpath.go", "transport/xdrive/lifecycle_test.go", "transport/xdrive/local.go", "transport/xdrive/params.go", "transport/xdrive/session.go", "transport/xdrive/storage.go", "transport/xdrive/template.go", "transport/xdrive/template_test.go", "transport/xdrive/wal.go", "transport/xdrive/writer.go", "transport/xdrive/xdrive_test.go"]
 imported_patch_revision = "97c6d3ee76c83b50ecf9795d7aad5d1b15acc30f"
 imported_patch_sha256 = "bdc4c77088e001b0fe580f2c48d0f8e7dd15edc26312dcebe5a5104bc61109e2"
-own_fixes = ["xray/0079-xdrive-worker-shutdown.patch", "xray/0088-xdrive-close-drain.patch", "xray/0092-xdrive-token-cancellation.patch", "xray/0094-xdrive-stall-timer-lifecycle.patch", "xray/0095-xdrive-template-token-cancellation.patch", "xray/0096-xdrive-wal-conflicting-objects.patch", "xray/0097-xdrive-local-read-limit.patch", "xray/0098-xdrive-buffered-read-deadline.patch", "xray/0099-xdrive-accept-after-close.patch", "xray/0100-xdrive-drive-pagination-cycle.patch", "xray/0101-xdrive-drive-id-cache-bound.patch", "xray/0104-xdrive-local-root-isolation.patch"]
+own_fixes = ["xray/0079-xdrive-worker-shutdown.patch", "xray/0088-xdrive-close-drain.patch", "xray/0092-xdrive-token-cancellation.patch", "xray/0094-xdrive-stall-timer-lifecycle.patch", "xray/0095-xdrive-template-token-cancellation.patch", "xray/0096-xdrive-wal-conflicting-objects.patch", "xray/0097-xdrive-local-read-limit.patch", "xray/0098-xdrive-buffered-read-deadline.patch", "xray/0099-xdrive-accept-after-close.patch", "xray/0100-xdrive-drive-pagination-cycle.patch", "xray/0101-xdrive-drive-id-cache-bound.patch", "xray/0104-xdrive-local-root-isolation.patch", "xray/0117-xdrive-close-contract.patch"]
 
 [[patch]]
 path = "xray/0004-reality-per-proxy-client-version.patch"
@@ -472,7 +508,7 @@ source_claim = "ClashFest core patch 0014 (GPL-3.0), ported to the core series."
 files = ["config/config.go", "dns/resolver.go", "dns/serve_expired_test.go", "hub/executor/executor.go"]
 imported_patch_revision = "97c6d3ee76c83b50ecf9795d7aad5d1b15acc30f"
 imported_patch_sha256 = "6ac9b597273301ca014179439f06c74eef4568fb88dba8f348eecc742ab4db0a"
-own_fixes = ["xray/0076-dns-stale-cancellation.patch"]
+own_fixes = ["xray/0076-dns-stale-cancellation.patch", "rainclash/0031-dns-request-scope.patch"]
 
 [[patch]]
 path = "xray/0023-reality-pq-browser-hellos.patch"
@@ -625,7 +661,7 @@ source_claim = "ClashFest core patch 0041 (GPL-3.0), ported to the core series."
 files = ["adapter/finalmask_xray_test.go", "adapter/outbound/finalmask.go", "adapter/outbound/finalmask_test.go", "adapter/outbound/trojan.go", "adapter/outbound/vless.go", "adapter/outbound/vless_xdrive.go", "adapter/parser_finalmask_test.go", "config/finalmask_test.go", "listener/config/trojan.go", "listener/config/vless.go", "listener/inbound/finalmask_test.go", "listener/inbound/trojan.go", "listener/inbound/vless.go", "listener/sing_vless/server.go", "listener/trojan/server.go", "transport/finalmask/custom/config.go", "transport/finalmask/custom/custom_test.go", "transport/finalmask/custom/evaluator.go", "transport/finalmask/custom/option.go", "transport/finalmask/custom/state.go", "transport/finalmask/custom/tcp.go", "transport/finalmask/custom/udp.go", "transport/finalmask/finalmask.go", "transport/finalmask/finalmask_test.go", "transport/finalmask/fragment/fragment.go", "transport/finalmask/noise/noise.go", "transport/finalmask/noise/noise_test.go", "transport/finalmask/noise/option.go", "transport/finalmask/option/option.go", "transport/finalmask/option/option_test.go", "transport/finalmask/sudoku/codec.go", "transport/finalmask/sudoku/config.go", "transport/finalmask/sudoku/conn_tcp.go", "transport/finalmask/sudoku/conn_tcp_packed.go", "transport/finalmask/sudoku/conn_udp.go", "transport/finalmask/sudoku/sudoku_test.go", "transport/finalmask/sudoku/table.go", "transport/finalmask/udphop/udphop.go", "transport/finalmask/udphop/udphop_test.go", "transport/finalmask/util.go", "transport/finalmask/xdns/client.go", "transport/finalmask/xdns/config.go", "transport/finalmask/xdns/domain.go", "transport/finalmask/xdns/frag.go", "transport/finalmask/xdns/resolver.go", "transport/finalmask/xdns/resp.go", "transport/finalmask/xdns/server.go", "transport/finalmask/xdns/xdns_test.go", "transport/finalmask/xicmp/xicmp.go", "transport/finalmask/xicmp/xicmp_test.go", "transport/finalmask/xmc/cfb8.go", "transport/finalmask/xmc/client.go", "transport/finalmask/xmc/config.go", "transport/finalmask/xmc/deadline.go", "transport/finalmask/xmc/derivation.go", "transport/finalmask/xmc/packet_stream.go", "transport/finalmask/xmc/padding.go", "transport/finalmask/xmc/padding_preset.go", "transport/finalmask/xmc/profile.go", "transport/finalmask/xmc/protocol.go", "transport/finalmask/xmc/server.go", "transport/finalmask/xmc/stream.go", "transport/finalmask/xmc/xmc_test.go"]
 imported_patch_revision = "97c6d3ee76c83b50ecf9795d7aad5d1b15acc30f"
 imported_patch_sha256 = "bc80aa628a97209700c17aec218718eb8079b77a59bf3d6e4ed8fb336429205b"
-own_fixes = ["xray/0074-finalmask-custom-lifecycle.patch", "xray/0078-finalmask-packet-contracts.patch", "xray/0080-vision-concurrent-classification.patch", "xray/0084-udphop-unconnected-remote-only.patch", "xray/0087-finalmask-noise-lifecycle.patch"]
+own_fixes = ["xray/0074-finalmask-custom-lifecycle.patch", "xray/0078-finalmask-packet-contracts.patch", "xray/0080-vision-concurrent-classification.patch", "xray/0084-udphop-unconnected-remote-only.patch", "xray/0087-finalmask-noise-lifecycle.patch", "xray/0118-vision-serverhello-reassembly.patch"]
 
 [[patch]]
 path = "xray/0042-finalmask-xdns-compact.patch"
@@ -1289,6 +1325,24 @@ path = "xray/0116-tlsmirror-control-body-bounds.patch"
 sha256 = "e6d794917daa8f104a2cbcba1645103c5dff132de037792d0e2bcb08931563bc"
 source_claim = "own composition hardening of carried TLSMirror control HTTP handling."
 files = ["transport/tlsmirror/enrollment.go", "transport/tlsmirror/enrollment_resource_test.go"]
+imported_patch_revision = ""
+imported_patch_sha256 = ""
+own_fixes = []
+
+[[patch]]
+path = "xray/0117-xdrive-close-contract.patch"
+sha256 = "09e2f64e67f9d477390fa2180f186d355b40eeb10b98286d60a060578b9ea62b"
+source_claim = "Rain Core XDRIVE close-contract fix (MPL-2.0)."
+files = ["transport/xdrive/close_contract_test.go", "transport/xdrive/conn.go", "transport/xdrive/session.go", "transport/xdrive/wal.go"]
+imported_patch_revision = ""
+imported_patch_sha256 = ""
+own_fixes = []
+
+[[patch]]
+path = "xray/0118-vision-serverhello-reassembly.patch"
+sha256 = "d6d355f43f0e1ea16f53abbdfbe5c2a1bbfc7cc50683f9f67e7c97ea8fcc6a3a"
+source_claim = "own composition hardening of inherited mihomo Vision TLS classification (GPL-3.0)."
+files = ["transport/vless/vision/concurrency_test.go", "transport/vless/vision/conn.go", "transport/vless/vision/filter.go", "transport/vless/vision/filter_test.go"]
 imported_patch_revision = ""
 imported_patch_sha256 = ""
 own_fixes = []

@@ -1,4 +1,5 @@
 ./component/tls/
+./component/dialer/
 ./component/ca/
 ./component/sniffer/
 ./component/sockopt/

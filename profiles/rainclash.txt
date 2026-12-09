@@ -32,3 +32,7 @@ rainclash/0027-site-lock-inner-bypass.patch
 rainclash/0028-healthcheck-release-idle-claims.patch
 rainclash/0029-flow-evidence-connected-leaf.patch
 rainclash/0030-rejected-tracker-progress.patch
+rainclash/0031-dns-request-scope.patch
+rainclash/0032-egress-ownership.patch
+rainclash/0033-dns-listener-owner.patch
+rainclash/0034-healthcheck-slot-suppression.patch

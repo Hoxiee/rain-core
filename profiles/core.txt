@@ -102,6 +102,8 @@ xray/0113-tlsmirror-control-watcher.patch
 xray/0114-xhttp-handler-resource-budgets.patch
 xray/0115-smux-queued-payload-ownership.patch
 xray/0116-tlsmirror-control-body-bounds.patch
+xray/0117-xdrive-close-contract.patch
+xray/0118-vision-serverhello-reassembly.patch
 diagnostics/0001-probe-error-details.patch
 diagnostics/0002-proxy-transfer-test.patch
 diagnostics/0003-proxy-transfer-export.patch

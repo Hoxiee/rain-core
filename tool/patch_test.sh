@@ -63,6 +63,23 @@ reject revert "$target" --profile test
 [ "$(snapshot)" = "$corrupted" ] || fail 'failed preflight mutated target'
 git -C "$target" reset --hard -q HEAD
 rm "$target/added.go"
+printf 'ignored.go\n' > "$target/.gitignore"
+git -C "$target" add .gitignore
+git -C "$target" -c user.name=fixture -c user.email=fixture@example.invalid commit -qm ignore
+printf 'package fixture\n' > "$target/ignored.go"
+cat > "$tmp/series/patches/test/ignored.patch" <<'PATCH'
+diff --git a/ignored.go b/ignored.go
+new file mode 100644
+--- /dev/null
++++ b/ignored.go
+@@ -0,0 +1 @@
++package created
+PATCH
+printf 'test/ignored.patch\n' > "$tmp/series/profiles/ignored.txt"
+before_ignored=$(snapshot)
+reject check "$target" --profile ignored
+[ "$(snapshot)" = "$before_ignored" ] || fail 'ignored preflight mutated target'
+rm "$target/ignored.go"
 printf 'package unrelated\n' > "$target/untracked file.go"
 printf 'staged data\n' > "$target/staged.txt"
 git -C "$target" add value staged.txt

@@ -2,12 +2,14 @@
 
 Baseline: rain-core `97c6d3ee76c83b50ecf9795d7aad5d1b15acc30f` on mihomo
 `0455d0d28c4526937380505153e65a843d8612e8` (`v1.19.34`). The current series has
-140 patches, including `xray/0115` for caller-buffer ownership in pinned smux
+146 patches, including `xray/0115` for caller-buffer ownership in pinned smux
 and `0116` for enrollment control-body bounds. The broad matrix below tested
 139 patches; focused `0116` acceptance is recorded separately below.
-RC-001..RC-018 are fixed. Evidence is bounded regression/build evidence, not an
-exhaustive audit of every donor patch, peer, or platform. No commit, push,
-deploy, or production rollout was made.
+An independent pass against `fce67462` reported RC-019..RC-028; that set is
+triaged and closed below. RC-001..RC-028 are fixed or answered with evidence.
+Evidence is bounded regression/build evidence, not an exhaustive audit of every
+donor patch, peer, or platform. No commit, push, deploy, or production rollout
+was made.
 
 ## Findings
 
@@ -17,6 +19,36 @@ deploy, or production rollout was made.
 | RC-006..009 | `xray/0075-0076` | `TestConnChecksAbsoluteDeadline`, `TestConnWriteTimeoutKeepsAcceptedPrefixAndPeerAlive`, `TestConnDeadlineResetAcrossHTTPModes`. `TestPacketUpResponseBodyErrorIsTerminal`: a truncated HTTP 200 body cancels upload and is not retried. `TestPacketUpConcurrentCloseDrainsAndJoins`. `TestServeExpiredHonorsCancellation`: canceled calls skip refresh; waiters share one refresh and observe cancellation. |
 | RC-010..014 | `rainclash/0026-0027`, `xray/0077` | `TestHealthWakeRechecksOwnSuppressionAndScreen`: another provider cannot bypass suppression or screen-off. `TestHealthCheckCloseJoinsNestedWorkers`. `TestHealthCheckUpdateSnapshotRace`. `TestSiteLockSkipsInnerWithoutSpecialProxy`: INNER bypasses the hook. `TestSessionAlphabetValidation`: duplicate symbols and unsafe placement fail; predefined alphabets remain valid. |
 | RC-015..018 | `tool/patch.sh`, `tool/gofmt.sh`, `tool/test.sh`, package lists, CI | Patch fixture covers dependent edits, cancellation pairs, partial prefixes, repeat apply, read-only checks, damaged-tree/missing/empty/cyclic/duplicate profile rejection, missing patches, traversal, CRLF, and a final line without newline. Go format fixture rejects an unformatted untracked file; expanded formatting corrected `xray/0041`. Critical families run under `-race`; mux.cool runs twenty times; CI adds fourteen cross-builds and pinned peer checks. |
+
+## Second pass (RC-019..RC-028)
+
+The pass at `fce67462` reported ten IDs across DNS, XDRIVE, terminal egress,
+health checks, Vision and the patch tool. Each was checked against the current
+146-patch tree. RC-020 was already held by `xray/0098`, and the RC-024 missing
+assignment it described is present in `rainclash/0025`; the real gaps are
+closed as follows.
+
+| ID | Carried fix | Regression evidence |
+|---|---|---|
+| RC-019 | `rainclash/0031` | Cache, singleflight and stale refresh key answers and flights by the client subnet (`cacheKey` includes a masked ECS prefix). `TestCacheSeparatesECS`, `TestSingleflightSeparatesECS`, `TestStaleRefreshSeparatesECS`. |
+| RC-020 | already `xray/0098` | `TestBufferedReadHonorsExpiredDeadlineAndReset`: buffered bytes are not returned after the read deadline. |
+| RC-021..022 | `xray/0117` | A stuck storage cannot hold `Conn.Close` past the grace and abort bounds; `Client.Close`/`Listener.Close` drain connections on the live context, then cancel and close storage, joining every connection and storage error. `TestConnCloseBoundedWithStuckStorage`, `TestClientCloseFlushesBeforeCanceling`, `TestClientCloseJoinsConnectionErrors`, `TestListenerCloseFlushesBeforeCanceling`. |
+| RC-023 | `rainclash/0032` | A missing snapshot no longer reads as an owned transport: `NewDialer`, `WithDomain(nil)` and a pre-owner adapter still run `CheckUnowned`, and dial options skip a nil owner. `TestMissingOwnerStillChecksUnowned`. |
+| RC-024 | `rainclash/0033` | The described missing `address = addr` is not in the series. The listener is now reused only for the same egress owner, and the configured address is kept only when both binds succeed, so a failed bind retries. `TestReCreateServerReusesOnlyTheSameOwner`, `TestReCreateServerRetriesFailedBind`. |
+| RC-025 | `rainclash/0034` | A running cycle rechecks screen and provider suppression before acquiring a slot and before launching a check, so a mid-cycle change stops the remaining slots. `TestPingCycleStopsOnSuppressionAndScreenOff`. |
+| RC-026 | `xray/0118` | The server direction reassembles a bounded TLS record from the stream start and parses the ServerHello structurally; classification is independent of TCP boundaries and stale per-buffer state is gone. `TestServerHelloClassificationIgnoresTCPBoundaries`, `TestServerHelloTLS12DoesNotEnableDirect`, `TestClientHelloDoesNotEnableDirect`, `TestServerHelloStopsAtFilterBudget`. |
+| RC-027 | `tool/patch.sh`, `tool/patch_test.sh` | Preflight checks paths created by every pending patch against the real target, so an ignored file that would collide fails before mutation. The patch fixture covers an ignored path and target preservation. |
+| RC-028 | `rainclash/0031` | The caller's DNS message is copied before a background refresh or singleflight owns it; `TestBackgroundRefreshOwnsMessage` holds under `-race`. |
+
+Focused closure ran on fresh core and rainclash trees: `go test -race` passed
+for `./dns`, `./transport/xdrive`, `./transport/vless/vision`,
+`./adapter/provider` and `./component/dialer` in the rainclash tree, and for
+`./dns`, `./transport/xdrive`, `./transport/vless/vision` in the core tree.
+`tool/patch_test.sh`, `tool/provenance.py --check` and `tool/gofmt.sh` pass;
+the rainclash profile gate (`tool/test.sh --profile rainclash --build`) ends in
+`series ok`. Pinned Xray 26.11.9 interop passed on the core profile: mux.cool
+(0.553s), Finalmask/XHTTP under race (61.453s) and the REALITY/Vision subset
+(2.897s).
 
 ## Current verification (139 patches, wave 34)
 
@@ -111,7 +143,9 @@ isolated snapshot; unrelated tracked/staged/untracked work is preserved.
   limit and true/false replies retain compatibility. Applied-patch regressions
   passed race x100, the full transport race x10, live enrollment both ways
   x10, and the full stock-V2Ray TLSMirror interop matrix under race x3 (47.249s).
-  These focused checks do not extend the prior 42-build matrix to 140 patches.
+  The isolated 140-patch engine gate also passed transport race x3, smux race
+  x100 and full inbound XHTTP race x3 with an unchanged 211-file fingerprint.
+  These checks do not extend the prior 42-build matrix to 140 patches.
 - `rainclash/0028-0030`, `flclash/0003`, `diagnostics/0002`: idle health checks
   release shared ping claims; flow evidence uses the dialed leaf; rejected
   trackers publish no progress; initial rule-provider loads precede `OnRunning`

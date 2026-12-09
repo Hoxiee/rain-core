@@ -1,0 +1,394 @@
+Isolate DNS cache and flights by client subnet and request owner
+
+Source: own composition hardening of inherited mihomo DNS caching; the ECS key follows Citrus at 648e4eb7 (GPL-3.0).
+
+diff --git a/dns/patch_test.go b/dns/patch_test.go
+index 41c3c3d7..2c00562f 100644
+--- a/dns/patch_test.go
++++ b/dns/patch_test.go
+@@ -257,7 +257,7 @@ func TestClearAllDropsEveryCachedAnswer(t *testing.T) {
+ 
+ 	question := D.Question{Name: "cached.example.", Qtype: D.TypeA, Qclass: D.ClassINET}
+ 	for name, r := range map[string]*Resolver{"default-nameserver": bootstrap, "main": main, "proxy": proxy} {
+-		if _, _, hit := getMsgFromCache(r.cache, question); hit {
++		if _, _, hit := getMsgFromCache(r.cache, question.String()); hit {
+ 			t.Errorf("the %s answer outlived ClearAll", name)
+ 		}
+ 	}
+diff --git a/dns/request_scope_test.go b/dns/request_scope_test.go
+new file mode 100644
+index 00000000..7789dac5
+--- /dev/null
++++ b/dns/request_scope_test.go
+@@ -0,0 +1,192 @@
++package dns
++
++import (
++	"context"
++	"errors"
++	"net/netip"
++	"sync"
++	"testing"
++	"time"
++
++	D "github.com/miekg/dns"
++	"github.com/stretchr/testify/require"
++)
++
++var (
++	subnetA = netip.MustParsePrefix("198.51.100.0/24")
++	subnetB = netip.MustParsePrefix("203.0.113.0/24")
++)
++
++func ecsQuery(name string, subnet netip.Prefix) *D.Msg {
++	query := new(D.Msg)
++	query.SetQuestion(name, D.TypeA)
++	setEdns0Subnet(query, subnet, true)
++	return query
++}
++
++// ecsUpstream answers with the queried client subnet, so a shared cache entry
++// becomes visible as the wrong address.
++type ecsUpstream struct {
++	mu    sync.Mutex
++	calls int
++	gate  <-chan struct{}
++}
++
++func newECSUpstream(gate <-chan struct{}) *ecsUpstream {
++	return &ecsUpstream{gate: gate}
++}
++
++func (u *ecsUpstream) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) {
++	u.mu.Lock()
++	u.calls++
++	u.mu.Unlock()
++	if u.gate != nil {
++		select {
++		case <-u.gate:
++		case <-ctx.Done():
++			return nil, ctx.Err()
++		}
++	}
++	source := netip.MustParseAddr("192.0.2.1")
++	if opt := m.IsEdns0(); opt != nil {
++		for _, option := range opt.Option {
++			if subnet, ok := option.(*D.EDNS0_SUBNET); ok {
++				if addr, ok := netip.AddrFromSlice(subnet.Address); ok {
++					source = addr.Unmap()
++				}
++			}
++		}
++	}
++	return expiredAnswer(m, source), nil
++}
++
++func (u *ecsUpstream) Address() string  { return "fake://ecs" }
++func (u *ecsUpstream) ResetConnection() {}
++
++func (u *ecsUpstream) count() int {
++	u.mu.Lock()
++	defer u.mu.Unlock()
++	return u.calls
++}
++
++func lookupIPs(t *testing.T, r *Resolver, query *D.Msg) []netip.Addr {
++	t.Helper()
++	msg, err := r.ExchangeContext(context.Background(), query)
++	require.NoError(t, err)
++	return msgToIP(msg)
++}
++
++func requireCallback(t *testing.T, upstream *ecsUpstream, want int) {
++	t.Helper()
++	require.Eventually(t, func() bool { return upstream.count() >= want }, 2*time.Second, time.Millisecond)
++}
++
++func TestCacheSeparatesECS(t *testing.T) {
++	upstream := newECSUpstream(nil)
++	r := NewResolverFromClient(upstream)
++
++	first := lookupIPs(t, r, ecsQuery("ecs.example.", subnetA))
++	second := lookupIPs(t, r, ecsQuery("ecs.example.", subnetB))
++	require.NotEqual(t, first, second, "one client subnet's answer served another")
++	require.Equal(t, 2, upstream.count())
++
++	cached := lookupIPs(t, r, ecsQuery("ecs.example.", subnetA))
++	require.Equal(t, first, cached)
++	require.Equal(t, 2, upstream.count(), "an unchanged subnet did not hit its cache entry")
++}
++
++func TestSingleflightSeparatesECS(t *testing.T) {
++	gate := make(chan struct{})
++	upstream := newECSUpstream(gate)
++	r := NewResolverFromClient(upstream)
++
++	type reply struct {
++		ips []netip.Addr
++		err error
++	}
++	replies := make(chan reply, 2)
++	for _, query := range []*D.Msg{
++		ecsQuery("flight.example.", subnetA),
++		ecsQuery("flight.example.", subnetB),
++	} {
++		go func(query *D.Msg) {
++			msg, err := r.ExchangeContext(context.Background(), query)
++			if err != nil {
++				replies <- reply{err: err}
++				return
++			}
++			replies <- reply{ips: msgToIP(msg)}
++		}(query)
++	}
++	requireCallback(t, upstream, 2)
++	close(gate)
++
++	seen := map[netip.Addr]bool{}
++	for i := 0; i < 2; i++ {
++		got := <-replies
++		require.NoError(t, got.err)
++		require.Len(t, got.ips, 1)
++		seen[got.ips[0]] = true
++	}
++	require.Len(t, seen, 2, "concurrent subnets shared one answer")
++}
++
++func TestStaleRefreshSeparatesECS(t *testing.T) {
++	gate := make(chan struct{})
++	upstream := newECSUpstream(gate)
++	r := NewResolverFromClient(upstream)
++	r.serveExpiredClientTimeout = 5 * time.Millisecond
++
++	for _, query := range []*D.Msg{
++		ecsQuery("stale-ecs.example.", subnetA),
++		ecsQuery("stale-ecs.example.", subnetB),
++	} {
++		r.cache.SetWithExpire(cacheKey(query), expiredAnswer(query, staleIP), time.Now().Add(-time.Second))
++	}
++	t.Cleanup(func() { close(gate) })
++
++	lookupIPs(t, r, ecsQuery("stale-ecs.example.", subnetA))
++	lookupIPs(t, r, ecsQuery("stale-ecs.example.", subnetB))
++	requireCallback(t, upstream, 2)
++}
++
++// A refresh that outlives the caller must not read the caller's message after
++// it is free to reuse it; the race detector holds this test.
++func TestBackgroundRefreshOwnsMessage(t *testing.T) {
++	upstream := &blockingUpstream{entered: make(chan struct{}), release: make(chan struct{})}
++	r := NewResolverFromClient(upstream)
++	query := new(D.Msg)
++	query.SetQuestion("owned.example.", D.TypeA)
++
++	ctx, cancel := context.WithCancel(context.Background())
++	go func() {
++		<-upstream.entered
++		cancel()
++	}()
++	_, err := r.ExchangeContext(ctx, query)
++	require.True(t, errors.Is(err, context.Canceled), "exchange error: %v", err)
++
++	key := cacheKey(query)
++	query.Question[0].Name = "reused.example."
++	close(upstream.release)
++
++	require.Eventually(t, func() bool {
++		_, _, hit := getMsgFromCache(r.cache, key)
++		return hit
++	}, 2*time.Second, time.Millisecond)
++}
++
++type blockingUpstream struct {
++	entered chan struct{}
++	release chan struct{}
++	once    sync.Once
++}
++
++func (u *blockingUpstream) ExchangeContext(_ context.Context, m *D.Msg) (*D.Msg, error) {
++	u.once.Do(func() { close(u.entered) })
++	<-u.release
++	return expiredAnswer(m, staleIP), nil
++}
++
++func (u *blockingUpstream) Address() string  { return "fake://blocking" }
++func (u *blockingUpstream) ResetConnection() {}
+diff --git a/dns/resolver.go b/dns/resolver.go
+index e8a03ddd..a460b468 100644
+--- a/dns/resolver.go
++++ b/dns/resolver.go
+@@ -187,17 +187,21 @@ func (r *Resolver) exchangeCached(ctx context.Context, m *D.Msg) (msg *D.Msg, er
+ 	refreshing := false
+ 	defer func() {
+ 		if !refreshing && (continueFetch || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
++			// The refresh outlives this call; its own copy keeps the caller free
++			// to reuse or mutate its message.
++			background := m.Copy()
+ 			go func() {
+ 				ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
+ 				defer cancel()
+-				_, _ = r.exchangeWithoutCache(ctx, m) // ignore result, just for putMsgToCache
++				_, _ = r.exchangeWithoutCache(ctx, background) // ignore result, just for putMsgToCache
+ 			}()
+ 		}
+ 	}()
+ 
+ 	q := m.Question[0]
+ 	domain := msgToDomain(m)
+-	msg, expireTime, hit := getMsgFromCache(r.cache, q)
++	key := cacheKey(m)
++	msg, expireTime, hit := getMsgFromCache(r.cache, key)
+ 	if hit {
+ 		log.Debugln("[DNS] cache hit %s --> %s, expire at %s", domain, msgToLogString(msg), expireTime.Format("2006-01-02 15:04:05"))
+ 		r.traceCacheHit(ctx, q, msg)
+@@ -229,7 +233,7 @@ func (r *Resolver) exchangeWithExpired(ctx context.Context, query, expired *D.Ms
+ 		return nil, err
+ 	}
+ 	query = query.Copy()
+-	refreshCh := r.refreshGroup.DoChan(query.Question[0].String(), func() (*D.Msg, error) {
++	refreshCh := r.refreshGroup.DoChan(cacheKey(query), func() (*D.Msg, error) {
+ 		refreshCtx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
+ 		defer cancel()
+ 		return r.exchangeWithoutCache(refreshCtx, query)
+@@ -258,7 +262,11 @@ func (r *Resolver) exchangeWithExpired(ctx context.Context, query, expired *D.Ms
+ 
+ // ExchangeWithoutCache a batch of dns request, and it do NOT GET from cache
+ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
++	// The singleflight function may outlive the caller, which may then reuse or
++	// mutate its message; the flight owns this copy instead.
++	m = m.Copy()
+ 	q := m.Question[0]
++	key := cacheKey(m)
+ 
+ 	retryNum := 0
+ 	retryMax := 3
+@@ -278,7 +286,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
+ 			}
+ 
+ 			if cache {
+-				putMsgToCache(r.cache, q, result)
++				putMsgToCache(r.cache, q, key, result)
+ 			}
+ 		}()
+ 		defer func() { trace.finish(result, err) }()
+@@ -307,7 +315,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
+ 		}
+ 		return
+ 	}
+-	ch := r.group.DoChan(q.String(), fn)
++	ch := r.group.DoChan(key, fn)
+ 
+ 	var result singleflight.Result[*D.Msg]
+ 
+@@ -323,7 +331,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
+ 				result := <-ch
+ 				ret, err, shared := result.Val, result.Err, result.Shared
+ 				if err != nil && !shared && ret.Opcode < retryMax { // retry
+-					r.group.DoChan(q.String(), fn)
++					r.group.DoChan(key, fn)
+ 				}
+ 			}()
+ 			return nil, ctx.Err()
+@@ -332,7 +340,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
+ 
+ 	ret, err, shared := result.Val, result.Err, result.Shared
+ 	if err != nil && !shared && ret.Opcode < retryMax { // retry
+-		r.group.DoChan(q.String(), fn)
++		r.group.DoChan(key, fn)
+ 	}
+ 
+ 	if err == nil {
+diff --git a/dns/serve_expired_test.go b/dns/serve_expired_test.go
+index 962457c5..e770923a 100644
+--- a/dns/serve_expired_test.go
++++ b/dns/serve_expired_test.go
+@@ -88,10 +88,10 @@ func TestServeExpired(t *testing.T) {
+ 			}
+ 			t.Cleanup(func() {
+ 				require.Eventually(t, func() bool { return up.calls.Load() > 0 }, 2*time.Second, time.Millisecond)
+-				_, _, _ = r.refreshGroup.Do(query.Question[0].String(), func() (*D.Msg, error) { return nil, nil })
+-				_, _, _ = r.group.Do(query.Question[0].String(), func() (*D.Msg, error) { return nil, nil })
++				_, _, _ = r.refreshGroup.Do(cacheKey(query), func() (*D.Msg, error) { return nil, nil })
++				_, _, _ = r.group.Do(cacheKey(query), func() (*D.Msg, error) { return nil, nil })
+ 			})
+-			r.cache.SetWithExpire(query.Question[0].String(), expiredAnswer(query, staleIP), time.Now().Add(-expiredFor))
++			r.cache.SetWithExpire(cacheKey(query), expiredAnswer(query, staleIP), time.Now().Add(-expiredFor))
+ 
+ 			msg, err := r.ExchangeContext(context.Background(), query)
+ 			if err != nil {
+@@ -130,7 +130,7 @@ func TestServeExpiredHonorsCancellation(t *testing.T) {
+ 		r := NewResolverFromClient(up)
+ 		r.cache = Config{}.newCache()
+ 		r.serveExpiredClientTimeout = timeout
+-		r.cache.SetWithExpire(query.Question[0].String(), expiredAnswer(query, staleIP), time.Now().Add(-time.Second))
++		r.cache.SetWithExpire(cacheKey(query), expiredAnswer(query, staleIP), time.Now().Add(-time.Second))
+ 		ctx, cancel := context.WithCancel(context.Background())
+ 		cancel()
+ 		msg, err := r.ExchangeContext(ctx, query)
+@@ -147,7 +147,7 @@ func TestServeExpiredHonorsCancellation(t *testing.T) {
+ 			if !errors.Is(err, context.DeadlineExceeded) || msg != nil {
+ 				t.Fatalf("expired caller received %v, %v", msg, err)
+ 			}
+-			_, _, _ = r.refreshGroup.Do(query.Question[0].String(), func() (*D.Msg, error) { return nil, nil })
++			_, _, _ = r.refreshGroup.Do(cacheKey(query), func() (*D.Msg, error) { return nil, nil })
+ 		}
+ 	}
+ }
+diff --git a/dns/util.go b/dns/util.go
+index 71dcaf06..765c162f 100644
+--- a/dns/util.go
++++ b/dns/util.go
+@@ -45,10 +45,33 @@ func updateTTL(records []D.RR, ttl uint32) {
+ 	}
+ }
+ 
++// cacheKey keys answers and in-flight queries by question and, when the client
++// sent an EDNS Client Subnet option, that subnet: an upstream may tailor its
++// answer to the subnet, so one subnet's answer must not serve another's query.
++func cacheKey(m *D.Msg) string {
++	key := m.Question[0].String()
++	if opt := m.IsEdns0(); opt != nil {
++		for _, option := range opt.Option {
++			if subnet, ok := option.(*D.EDNS0_SUBNET); ok {
++				addr, ok := netip.AddrFromSlice(subnet.Address)
++				if !ok {
++					return key + "\x00ecs=invalid"
++				}
++				prefix, err := addr.Unmap().Prefix(int(subnet.SourceNetmask))
++				if err != nil {
++					return key + "\x00ecs=invalid"
++				}
++				return key + "\x00ecs=" + prefix.String()
++			}
++		}
++	}
++	return key
++}
++
+ // getMsgFromCache returns a cached dns message if it exists, otherwise returns nil.
+ // the returned msg is a copy of the original msg, so it can be modified without affecting the original msg.
+-func getMsgFromCache(c dnsCache, q D.Question) (*D.Msg, time.Time, bool) {
+-	msg, expireTime, hit := c.GetWithExpire(q.String())
++func getMsgFromCache(c dnsCache, key string) (*D.Msg, time.Time, bool) {
++	msg, expireTime, hit := c.GetWithExpire(key)
+ 	if msg != nil {
+ 		msg = msg.Copy() // never modify the original msg
+ 	}
+@@ -57,7 +80,7 @@ func getMsgFromCache(c dnsCache, q D.Question) (*D.Msg, time.Time, bool) {
+ 
+ // putMsgToCache puts a dns message into the cache.
+ // the msg is copied before being stored in the cache, so it can be modified without affecting the original msg.
+-func putMsgToCache(c dnsCache, q D.Question, msg *D.Msg) {
++func putMsgToCache(c dnsCache, q D.Question, key string, msg *D.Msg) {
+ 	// skip dns cache for acme challenge
+ 	if q.Qtype == D.TypeTXT && strings.HasPrefix(q.Name, "_acme-challenge.") {
+ 		log.Debugln("[DNS] dns cache ignored because of acme challenge for: %s", q.Name)
+@@ -83,7 +106,7 @@ func putMsgToCache(c dnsCache, q D.Question, msg *D.Msg) {
+ 		return
+ 	}
+ 
+-	c.SetWithExpire(q.String(), msg, time.Now().Add(time.Duration(ttl)*time.Second))
++	c.SetWithExpire(key, msg, time.Now().Add(time.Duration(ttl)*time.Second))
+ }
+ 
+ func setMsgTTL(msg *D.Msg, ttl uint32) {

@@ -130,6 +130,19 @@ prepare_series() {
     done
     if [ "$valid" -eq 1 ]; then
       applied=$candidate
+      # The scratch tree has tracked files and nonignored untracked files, but
+      # not ignored ones. A patch that creates a path already present as
+      # ignored would pass here and fail on the real tree, so check those.
+      local path
+      for ((i=applied; i<${#patches[@]}; i++)); do
+        p=${patches[$i]}
+        while IFS= read -r path; do
+          [ -n "$path" ] || continue
+          [ ! -e "$target/$path" ] ||
+            die "patch $p creates $path, which already exists in the target"
+        done < <(git -C "$target" apply --summary "$(patch_path "$p")" 2>/dev/null |
+          sed -n 's/^ create mode [0-9]* //p')
+      done
       return
     fi
   done
@@ -154,9 +167,18 @@ case "$cmd" in
     ;;
   apply)
     prepare_series
+    applied_now=()
     for ((i=applied; i<${#patches[@]}; i++)); do
       p=${patches[$i]}
-      git -C "$target" apply "$(patch_path "$p")"
+      if ! git -C "$target" apply "$(patch_path "$p")"; then
+        printf 'rain-core: %s failed to apply; rolling back\n' "$p" >&2
+        for ((j=${#applied_now[@]}-1; j>=0; j--)); do
+          git -C "$target" apply --reverse "$(patch_path "${applied_now[$j]}")" ||
+            printf 'rain-core: cannot reverse %s\n' "${applied_now[$j]}" >&2
+        done
+        exit 1
+      fi
+      applied_now+=("$p")
       printf 'applied  %s\n' "$p"
     done
     ;;
