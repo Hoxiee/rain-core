@@ -12,6 +12,7 @@ its own.
 |---|---|
 | What it is | A patch series on a pinned mihomo base, not an unmergeable fork |
 | Consumed by | RainClash; the `core` profile also applies to any mihomo host |
+| Verified by | the [rain-lab](https://github.com/Hoxiee/RainClash/tree/dev/tool/rain_lab) harness: import -> Core parse/apply -> TCP and UDP against stock Xray and sing-box peers |
 | Upstream base | mihomo `v1.19.34`; the exact commit is pinned in `base.env` |
 | Update cadence | A new upstream tag is rebased, tested and released within 1–3 days |
 | License | GPL-3.0, like mihomo |
@@ -350,12 +351,12 @@ the former fork's comment-only edit to `component/process/process.go`; it had no
 
 ## Verification
 
-`tool/rain_lab/` in the RainClash repository is the reproducible lab for the
-import paths and the Xray surfaces. It generates ephemeral keys and peer configs, starts stock Xray
-26.11.9 and sing-box 1.13 peers, converts a subscription corpus through the
-Dart importer, and drives every node through the Core's own
-parse/apply/listener path. A node passes only when TCP returns
-`200 RAIN-ORIGIN-OK` and UDP returns the echo payload.
+[`tool/rain_lab/`](https://github.com/Hoxiee/RainClash/tree/dev/tool/rain_lab) in the RainClash
+repository is the reproducible lab for the import paths and the Xray surfaces. It generates
+ephemeral keys and peer configs, starts stock Xray 26.11.9 and sing-box 1.13 peers, converts a
+subscription corpus through the Dart importer, and drives every node through the Core's own
+parse/apply/listener path. A node passes only when TCP returns `200 RAIN-ORIGIN-OK` and UDP returns
+the echo payload.
 
 ```bash
 SINGBOX_BIN=/path/to/sing-box python3 tool/rain_lab/run.py all
@@ -367,7 +368,8 @@ blocked-peer control that stops both transports. Historical external peer
 observations relied on temporary fixtures that were not retained.
 
 Current engine checks and open limits are summarized in [AUDIT.md](AUDIT.md);
-`tool/rain_lab/RESULTS.md` separates them from historical importer results.
+[`tool/rain_lab/RESULTS.md`](https://github.com/Hoxiee/RainClash/blob/dev/tool/rain_lab/RESULTS.md)
+separates them from historical importer results.
 `tool/test.sh --profile NAME --build` includes transport race checks, nested
 smux ownership regressions and the complete XHTTP inbound race matrix. Native
 runtime and unresolved TLSMirror enrollment are not implied by green builds.
