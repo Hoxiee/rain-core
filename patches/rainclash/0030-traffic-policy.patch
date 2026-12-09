@@ -1,0 +1,433 @@
+Policy hooks, site lock, direct split and UDP/443 rejection
+
+Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
+
+diff --git a/adapter/outbound/base.go b/adapter/outbound/base.go
+index dfd37bf..1fbe7ba 100644
+--- a/adapter/outbound/base.go
++++ b/adapter/outbound/base.go
+@@ -198,6 +210,7 @@ type BasicOption struct {
+ 	RoutingMark int         `proxy:"routing-mark,omitempty"`
+ 	IPVersion   C.DNSPrefer `proxy:"ip-version,omitempty"`
+ 	DialerProxy string      `proxy:"dialer-proxy,omitempty"` // don't apply this option into groups, but can set a group name in a proxy
++	Udp443      string      `proxy:"udp-443,omitempty"`      // "allow" (default) or "reject": send UDP port 443 (QUIC) traffic into REJECT
+ 
+ 	// FragmentOpts splits the first TLS ClientHello of every TCP connection of
+ 	// this proxy (ClashFest core patch 0033, from Rerowros/veles); off when empty.
+diff --git a/adapter/outbound/udp443.go b/adapter/outbound/udp443.go
+new file mode 100644
+index 0000000..7653c1b
+--- /dev/null
++++ b/adapter/outbound/udp443.go
+@@ -0,0 +1,34 @@
++package outbound
++
++import (
++	"context"
++
++	C "github.com/metacubex/mihomo/constant"
++)
++
++// udp-443 option values.
++const (
++	Udp443Allow  = "allow"  // default, do nothing
++	Udp443Reject = "reject" // send UDP port 443 traffic (e.g. QUIC) that would go through this proxy into REJECT
++)
++
++// Udp443 is a ProxyAdapter wrapper controlled by the `udp-443` option.
++type Udp443 struct {
++	ProxyAdapter
++	mode string
++}
++
++// ListenPacketContext implements C.ProxyAdapter.
++func (u *Udp443) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
++	if u.mode == Udp443Reject && metadata.NetWork == C.UDP && metadata.DstPort == 443 {
++		return NewReject().ListenPacketContext(ctx, metadata)
++	}
++	return u.ProxyAdapter.ListenPacketContext(ctx, metadata)
++}
++
++func NewUdp443(adapter ProxyAdapter, mode string) *Udp443 {
++	return &Udp443{
++		ProxyAdapter: adapter,
++		mode:         mode,
++	}
++}
+diff --git a/adapter/parser_udp443_test.go b/adapter/parser_udp443_test.go
+new file mode 100644
+index 0000000..39c914e
+--- /dev/null
++++ b/adapter/parser_udp443_test.go
+@@ -0,0 +1,117 @@
++package adapter
++
++import (
++	"context"
++	"net/netip"
++	"strings"
++	"testing"
++
++	C "github.com/metacubex/mihomo/constant"
++)
++
++// dialTestUDP opens a test packet conn through the proxy on the given dst port
++// and returns the outbound chain it ends up on.
++func dialTestUDP(t *testing.T, proxy C.Proxy, port uint16) (string, error) {
++	t.Helper()
++	metadata := &C.Metadata{
++		NetWork: C.UDP,
++		DstIP:   netip.MustParseAddr("127.0.0.1"),
++		DstPort: port,
++	}
++	pc, err := proxy.ListenPacketContext(context.Background(), metadata)
++	if err != nil {
++		return "", err
++	}
++	defer func() { _ = pc.Close() }()
++	return pc.Chains().String(), nil
++}
++
++// Default (allow): traffic passes through to the outbound untouched.
++func TestParseProxyUdp443DefaultAllow(t *testing.T) {
++	proxy, err := ParseProxy(map[string]any{"name": "d", "type": "direct"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	chain, err := dialTestUDP(t, proxy, 443)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if strings.Contains(chain, "REJECT") {
++		t.Fatalf("udp-443 default \"allow\" must route through the outbound, chain: %s", chain)
++	}
++}
++
++// udp-443: reject and its `quic` alias send UDP 443 into REJECT and leave
++// other ports alone.
++func TestParseProxyUdp443Reject(t *testing.T) {
++	for _, mapping := range []map[string]any{
++		{"name": "d", "type": "direct", "udp-443": "reject"},
++		{"name": "d", "type": "direct", "quic": "reject"},
++		// the `quic` alias agrees with udp-443
++		{"name": "d", "type": "direct", "udp-443": "reject", "quic": "reject"},
++		// the structure decoder replaces "_" with "-" in keys
++		{"name": "d", "type": "direct", "udp_443": "reject"},
++	} {
++		proxy, err := ParseProxy(mapping)
++		if err != nil {
++			t.Fatal(err)
++		}
++		chain, err := dialTestUDP(t, proxy, 443)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if !strings.Contains(chain, "REJECT") {
++			t.Fatalf("option %v: UDP 443 must go to REJECT, chain: %s", mapping, chain)
++		}
++
++		chain, err = dialTestUDP(t, proxy, 853)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if strings.Contains(chain, "REJECT") {
++			t.Fatalf("option %v: UDP not on port 443 must pass through, chain: %s", mapping, chain)
++		}
++	}
++}
++
++// quic: allow explicitly keeps the default behavior.
++func TestParseProxyUdp443ExplicitAllow(t *testing.T) {
++	for _, key := range []string{"udp-443", "quic"} {
++		proxy, err := ParseProxy(map[string]any{"name": "d", "type": "direct", key: "allow"})
++		if err != nil {
++			t.Fatal(err)
++		}
++		chain, err := dialTestUDP(t, proxy, 443)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if strings.Contains(chain, "REJECT") {
++			t.Fatalf("%s: allow must route through the outbound, chain: %s", key, chain)
++		}
++	}
++}
++
++// TrustTunnel has its own bool `quic` option; the udp-443 alias must not make
++// the shared BasicOption decoder reject that existing proxy type.
++func TestParseProxyTrustTunnelQuicBool(t *testing.T) {
++	if _, err := ParseProxy(map[string]any{
++		"name": "tt", "type": "trusttunnel", "server": "example.com", "port": 443,
++		"username": "u", "password": "p", "quic": true,
++	}); err != nil {
++		t.Fatalf("TrustTunnel quic bool must decode: %v", err)
++	}
++}
++
++func TestParseProxyUdp443Invalid(t *testing.T) {
++	for _, mapping := range []map[string]any{
++		{"name": "d", "type": "direct", "udp-443": "drop"},
++		{"name": "d", "type": "direct", "quic": "drop"},
++		// conflicting alias values
++		{"name": "d", "type": "direct", "udp-443": "reject", "quic": "allow"},
++		{"name": "d", "type": "direct", "udp-443": "allow", "quic": "reject"},
++	} {
++		if _, err := ParseProxy(mapping); err == nil {
++			t.Fatalf("invalid option must be rejected: %v", mapping)
++		}
++	}
++}
+diff --git a/adapter/provider/override.go b/adapter/provider/override.go
+index f4353c4..a68ecb5 100644
+--- a/adapter/provider/override.go
++++ b/adapter/provider/override.go
+@@ -20,6 +20,8 @@ type overrideSchema struct {
+ 	Interface      *string `provider:"interface-name,omitempty"`
+ 	RoutingMark    *int    `provider:"routing-mark,omitempty"`
+ 	IPVersion      *string `provider:"ip-version,omitempty"`
++	Udp443         *string `provider:"udp-443,omitempty"`
++	Quic           *string `provider:"quic,omitempty"` // alias of udp-443
+ 
+ 	AdditionalPrefix *string                   `provider:"additional-prefix,omitempty"`
+ 	AdditionalSuffix *string                   `provider:"additional-suffix,omitempty"`
+@@ -73,6 +75,14 @@ func (o *overrideSchema) Apply(mapping map[string]any) error {
+ 	if o.IPVersion != nil {
+ 		mapping["ip-version"] = *o.IPVersion
+ 	}
++	if o.Udp443 != nil {
++		mapping["udp-443"] = *o.Udp443
++	}
++	if o.Quic != nil {
++		if proxyType, _ := mapping["type"].(string); proxyType != "trusttunnel" {
++			mapping["quic"] = *o.Quic
++		}
++	}
+ 
+ 	for _, expr := range o.ProxyName {
+ 		name := mapping["name"].(string)
+diff --git a/adapter/provider/override_udp443_test.go b/adapter/provider/override_udp443_test.go
+new file mode 100644
+index 0000000..49f5176
+--- /dev/null
++++ b/adapter/provider/override_udp443_test.go
+@@ -0,0 +1,52 @@
++package provider
++
++import (
++	"testing"
++
++	"github.com/metacubex/mihomo/common/structure"
++)
++
++// TestOverrideUdp443 checks that `udp-443` and its `quic` alias are part of
++// the provider override whitelist and are put into the proxy mapping before
++// parse, so adapter.ParseProxy applies them.
++func TestOverrideUdp443(t *testing.T) {
++	decoder := structure.NewDecoder(structure.Option{TagName: "provider", WeaklyTypedInput: true})
++	var schema overrideSchema
++	err := decoder.Decode(map[string]any{
++		"udp-443": "reject",
++		"quic":    "allow",
++	}, &schema)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	mapping := map[string]any{"name": "p"}
++	if err := schema.Apply(mapping); err != nil {
++		t.Fatal(err)
++	}
++	if mapping["udp-443"] != "reject" {
++		t.Fatalf("udp-443 override not applied: %#v", mapping["udp-443"])
++	}
++	if mapping["quic"] != "allow" {
++		t.Fatalf("quic override not applied: %#v", mapping["quic"])
++	}
++}
++
++// Unknown override keys stay ignored, so an unset alias doesn't fake a value.
++func TestOverrideUdp443Unset(t *testing.T) {
++	decoder := structure.NewDecoder(structure.Option{TagName: "provider", WeaklyTypedInput: true})
++	var schema overrideSchema
++	if err := decoder.Decode(map[string]any{
++		"udp-443": "reject",
++	}, &schema); err != nil {
++		t.Fatal(err)
++	}
++
++	mapping := map[string]any{"name": "p"}
++	if err := schema.Apply(mapping); err != nil {
++		t.Fatal(err)
++	}
++	if _, exist := mapping["quic"]; exist {
++		t.Fatalf("unset quic must not appear in mapping: %#v", mapping["quic"])
++	}
++}
+diff --git a/tunnel/patch.go b/tunnel/patch.go
+index d3ae861..e75ae58 100644
+--- a/tunnel/patch.go
++++ b/tunnel/patch.go
+@@ -1,6 +1,8 @@
+ package tunnel
+ 
+ import (
++	"errors"
++	"fmt"
+ 	"sync"
+ 
+ 	C "github.com/metacubex/mihomo/constant"
+@@ -121,3 +123,53 @@ func ResolveRoute(metadata *C.Metadata) (C.Proxy, error) {
+ 	proxy, _, err := resolveMetadata(metadata)
+ 	return proxy, err
+ }
++
++// DialFailureNotify hears of a connection the tunnel gave up dialing, after
++// its last retry. The connection never reaches the statistic Manager.
++type DialFailureNotify func(metadata *C.Metadata, rule C.Rule, proxy C.Proxy, err error)
++
++var DefaultDialFailureNotify DialFailureNotify
++
++func notifyDialFailure(metadata *C.Metadata, rule C.Rule, proxy C.Proxy, err error) {
++	if DefaultDialFailureNotify != nil {
++		DefaultDialFailureNotify(metadata, rule, proxy, err)
++	}
++}
++
++var MetadataPolicyHook func(metadata *C.Metadata) error
++var ModeChangeHook func(mode TunnelMode)
++
++// SiteLockHook lets the host claim a connection before the mode, any rule or
++// a listener's own proxy is consulted: a non-nil proxy is used as is, and rule
++// names the claim. Only the inner listener's connections skip it. It runs
++// outside the config lock, may use helper's lazy lookups, and must not block
++// beyond them.
++var SiteLockHook func(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule)
++
++var GroupLockHook func(name string) string
++var ErrGroupLock = errors.New("site lock: group has no usable proxy exit")
++
++func specialProxy(metadata *C.Metadata) (C.Proxy, C.Rule, error) {
++	if proxy, ok := proxies[metadata.SpecialProxy]; ok {
++		return proxy, nil, nil
++	}
++	return nil, nil, fmt.Errorf("proxy %s not found", metadata.SpecialProxy)
++}
++
++// DirectSplitHook lets the host send a connection an explicit DIRECT rule
++// matched through another proxy, by name; empty keeps it direct. RainClash uses
++// it where direct access to home sites is lost. It runs on every such match,
++// under the config lock, and must not block.
++var DirectSplitHook func(metadata *C.Metadata) string
++
++// The final MATCH rule is not split: "proxy everything" is never implied.
++func directSplit(metadata *C.Metadata, adapter C.Proxy, rule C.Rule) C.Proxy {
++	if DirectSplitHook == nil || adapter.Type() != C.Direct || rule.RuleType() == C.MATCH {
++		return nil
++	}
++	target, ok := proxies[DirectSplitHook(metadata)]
++	if !ok || metadata.NetWork == C.UDP && !target.SupportUDP() {
++		return nil
++	}
++	return target
++}
+diff --git a/tunnel/site_lock_inner_test.go b/tunnel/site_lock_inner_test.go
+new file mode 100644
+index 0000000..cc91030
+--- /dev/null
++++ b/tunnel/site_lock_inner_test.go
+@@ -0,0 +1,19 @@
++package tunnel
++
++import (
++	C "github.com/metacubex/mihomo/constant"
++	"github.com/stretchr/testify/require"
++	"testing"
++)
++
++func TestSiteLockSkipsInnerWithoutSpecialProxy(t *testing.T) {
++	oldHook, oldMode := SiteLockHook, mode
++	defer func() { SiteLockHook = oldHook; mode = oldMode }()
++	mode = Direct
++	calls := 0
++	SiteLockHook = func(*C.Metadata, C.RuleMatchHelper) (C.Proxy, C.Rule) { calls++; return nil, nil }
++	_, _, _ = resolveMetadata(&C.Metadata{Type: C.INNER})
++	require.Zero(t, calls)
++	_, _, _ = resolveMetadata(&C.Metadata{Type: C.HTTP})
++	require.Equal(t, 1, calls)
++}
+diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
+index ddcadce..6bfd02d 100644
+--- a/tunnel/tunnel.go
++++ b/tunnel/tunnel.go
+@@ -255,6 +258,9 @@ func Mode() TunnelMode {
+ 
+ // SetMode change the mode of tunnel
+ func SetMode(m TunnelMode) {
++	if mode != m && ModeChangeHook != nil {
++		ModeChangeHook(m)
++	}
+ 	mode = m
+ }
+ 
+@@ -378,6 +400,9 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
+ 			}
+ 		},
+ 		CheckPassRule: func(adapterName string) bool {
++			if GroupLockHook != nil && GroupLockHook(adapterName) != "" {
++				return false
++			}
+ 			adapter, ok := proxies[adapterName]
+ 			if !ok {
+ 				return false
+@@ -399,6 +424,15 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
+ 		helper.FindProcess = nil
+ 	}
+ 
++	if SiteLockHook != nil && metadata.Type != C.INNER {
++		if locked, claim := SiteLockHook(metadata, helper); locked != nil {
++			return locked, claim, nil
++		}
++	}
++	if metadata.SpecialProxy != "" {
++		return specialProxy(metadata)
++	}
++
+ 	switch mode {
+ 	case Direct:
+ 		proxy = proxies["DIRECT"]
+@@ -664,6 +713,15 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
+ 		for _, rule := range getRules(metadata) {
+ 			if matched, ada := rule.Match(metadata, helper); matched {
+ 				adapter, ok := proxies[ada]
++				if GroupLockHook != nil {
++					if url := GroupLockHook(ada); url != "" {
++						if !ok || adapter.Type() < C.Relay || adapter.Type() > C.LoadBalance {
++							return proxies["REJECT"], rule, nil
++						}
++						metadata.GroupLockTestURL = url
++						return adapter, rule, nil
++					}
++				}
+ 				if !ok {
+ 					continue
+ 				}
+@@ -687,6 +745,9 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
+ 					continue
+ 				}
+ 
++				if split := directSplit(metadata, adapter, rule); split != nil {
++					return split, rule, nil
++				}
+ 				return adapter, rule, nil
+ 			}
+ 		}
+@@ -722,6 +783,9 @@ func getRules(metadata *C.Metadata) []C.Rule {
+ }
+ 
+ func shouldStopRetry(err error) bool {
++	if errors.Is(err, ErrGroupLock) {
++		return true
++	}
+ 	if errors.Is(err, resolver.ErrIPNotFound) {
+ 		return true
+ 	}

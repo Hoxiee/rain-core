@@ -1,0 +1,481 @@
+XDRIVE WAL, local filesystem isolation and listing/read budgets
+
+Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
+
+diff --git a/transport/xdrive/drive_cache_test.go b/transport/xdrive/drive_cache_test.go
+new file mode 100644
+index 0000000..00b6add
+--- /dev/null
++++ b/transport/xdrive/drive_cache_test.go
+@@ -0,0 +1,30 @@
++package xdrive
++
++import (
++	"fmt"
++	"testing"
++)
++
++func TestDriveIDCacheEvictsLeastRecentlyUsed(t *testing.T) {
++	s, err := newDriveStorage(nil, driveSettings())
++	if err != nil {
++		t.Fatal(err)
++	}
++	for i := 0; i < driveIDCacheSize; i++ {
++		s.rememberID(fmt.Sprint(i), fmt.Sprint(i))
++	}
++	if _, ok := s.cachedID("0"); !ok {
++		t.Fatal("new entry not found")
++	}
++	s.rememberID("extra", "extra-id")
++	if _, ok := s.cachedID("1"); ok {
++		t.Fatal("cache did not evict the oldest entry")
++	}
++	if id, ok := s.cachedID("0"); !ok || id != "0" {
++		t.Fatal("recently used entry was lost")
++	}
++	s.forgetID("0")
++	if _, ok := s.cachedID("0"); ok {
++		t.Fatal("deleted entry remained cached")
++	}
++}
+diff --git a/transport/xdrive/drive_pages_test.go b/transport/xdrive/drive_pages_test.go
+new file mode 100644
+index 0000000..99927cf
+--- /dev/null
++++ b/transport/xdrive/drive_pages_test.go
+@@ -0,0 +1,46 @@
++package xdrive
++
++import (
++	"context"
++	"encoding/json"
++	"io"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/metacubex/http"
++)
++
++func TestDriveListingRejectsPageTokenCycles(t *testing.T) {
++	for _, tokens := range [][]string{{"a", "a"}, {"a", "b", "a"}, {"a", "b", ""}} {
++		calls := 0
++		tr := tokenRoundTripper(func(req *http.Request) (*http.Response, error) {
++			if calls >= len(tokens) {
++				return nil, context.Canceled
++			}
++			token := tokens[calls]
++			calls++
++			payload, _ := json.Marshal(map[string]any{"nextPageToken": token, "files": []any{map[string]any{"id": "id", "name": "object"}}})
++			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(payload)))}, nil
++		})
++		storage, err := newDriveStorage(&http.Client{Transport: tr}, driveSettings())
++		if err != nil {
++			t.Fatal(err)
++		}
++		storage.token = "cached"
++		storage.tokenExpiry = time.Now().Add(time.Hour)
++		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
++		found, err := storage.query(ctx, "trashed = false")
++		cancel()
++		cycle := tokens[len(tokens)-1] != ""
++		if cycle && (err == nil || !strings.Contains(err.Error(), "repeated a page token")) {
++			t.Fatalf("tokens=%v calls=%d err=%v", tokens, calls, err)
++		}
++		if !cycle && (err != nil || len(found) != 1) {
++			t.Fatalf("normal pagination: found=%v err=%v", found, err)
++		}
++		if calls != len(tokens) {
++			t.Fatalf("tokens=%v calls=%d", tokens, calls)
++		}
++	}
++}
+diff --git a/transport/xdrive/listing_budget_test.go b/transport/xdrive/listing_budget_test.go
+new file mode 100644
+index 0000000..2b798a5
+--- /dev/null
++++ b/transport/xdrive/listing_budget_test.go
+@@ -0,0 +1,79 @@
++package xdrive
++
++import (
++	"context"
++	"fmt"
++	"io"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/metacubex/http"
++)
++
++func TestListingBudgetBoundaries(t *testing.T) {
++	var b listingBudget
++	if err := b.page(maxListingBytes); err != nil {
++		t.Fatal(err)
++	}
++	if err := b.page(1); err == nil {
++		t.Fatal("accepted excessive listing bytes")
++	}
++	b = listingBudget{entries: maxListingEntries - 1}
++	if err := b.entry(); err != nil {
++		t.Fatal(err)
++	}
++	if err := b.entry(); err == nil {
++		t.Fatal("accepted excessive listing entries")
++	}
++	b = listingBudget{pages: maxListingPages - 1}
++	if err := b.page(0); err != nil {
++		t.Fatal(err)
++	}
++	if err := b.page(0); err == nil {
++		t.Fatal("accepted excessive listing pages")
++	}
++}
++
++func TestDriveListingRejectsUniquePageFlood(t *testing.T) {
++	calls := 0
++	tr := tokenRoundTripper(func(req *http.Request) (*http.Response, error) {
++		calls++
++		if calls > maxListingPages+1 {
++			return nil, context.Canceled
++		}
++		payload := fmt.Sprintf(`{"nextPageToken":"page-%d","files":[]}`, calls)
++		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(payload))}, nil
++	})
++	s, err := newDriveStorage(&http.Client{Transport: tr}, driveSettings())
++	if err != nil {
++		t.Fatal(err)
++	}
++	s.token = "cached"
++	s.tokenExpiry = time.Now().Add(time.Hour)
++	entries, err := s.query(context.Background(), "trashed = false")
++	if err == nil || !strings.Contains(err.Error(), "listing page limit") || entries != nil || calls != maxListingPages {
++		t.Fatalf("entries=%v error=%v calls=%d", entries, err, calls)
++	}
++}
++
++func TestTemplateListingRejectsMatchFlood(t *testing.T) {
++	for _, flatten := range []bool{false, true} {
++		t.Run(fmt.Sprint(flatten), func(t *testing.T) {
++			tr := tokenRoundTripper(func(*http.Request) (*http.Response, error) {
++				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(strings.Repeat("x ", maxListingEntries+1)))}, nil
++			})
++			cfg := &Config{RemoteFolder: "folder", Service: "template", Template: map[string]any{
++				"flatten": flatten, "put": map[string]any{"url": "https://store.invalid/put"}, "get": map[string]any{"url": "https://store.invalid/get"}, "delete": map[string]any{"url": "https://store.invalid/delete"}, "list": map[string]any{"url": "https://store.invalid/list", "namesRegex": "(x)"},
++			}}
++			s, err := newTemplateStorage(&http.Client{Transport: tr}, cfg)
++			if err != nil {
++				t.Fatal(err)
++			}
++			entries, err := s.List(context.Background(), "streams")
++			if err == nil || !strings.Contains(err.Error(), "listing entry limit") || entries != nil {
++				t.Fatalf("entries=%d error=%v", len(entries), err)
++			}
++		})
++	}
++}
+diff --git a/transport/xdrive/listing_integration_test.go b/transport/xdrive/listing_integration_test.go
+new file mode 100644
+index 0000000..4b4b183
+--- /dev/null
++++ b/transport/xdrive/listing_integration_test.go
+@@ -0,0 +1,55 @@
++package xdrive
++
++import (
++	"context"
++	"fmt"
++	"io"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/metacubex/http"
++)
++
++func TestDriveListingCountsDuplicateRecords(t *testing.T) {
++	calls := 0
++	tr := tokenRoundTripper(func(*http.Request) (*http.Response, error) {
++		calls++
++		count := 1024
++		if calls > 64 {
++			count = 1
++		}
++		payload := fmt.Sprintf(`{"nextPageToken":"p-%d","files":[%s{}]}`, calls, strings.Repeat(`{"id":"same","name":"same"},`, count-1))
++		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(payload))}, nil
++	})
++	s, err := newDriveStorage(&http.Client{Transport: tr}, driveSettings())
++	if err != nil {
++		t.Fatal(err)
++	}
++	s.token = "cached"
++	s.tokenExpiry = time.Now().Add(time.Hour)
++	entries, err := s.query(context.Background(), "trashed = false")
++	if err == nil || !strings.Contains(err.Error(), "listing entry limit") || entries != nil || calls != 65 {
++		t.Fatalf("entries=%v error=%v calls=%d", entries, err, calls)
++	}
++}
++
++func TestDriveListingCountsCumulativeResponseBytes(t *testing.T) {
++	calls := 0
++	tr := tokenRoundTripper(func(*http.Request) (*http.Response, error) {
++		calls++
++		// Each valid page is below readResponse's individual 32 MiB bound.
++		payload := fmt.Sprintf(`{"nextPageToken":"p-%d","files":[]}`, calls) + strings.Repeat(" ", 1<<20)
++		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(payload))}, nil
++	})
++	s, err := newDriveStorage(&http.Client{Transport: tr}, driveSettings())
++	if err != nil {
++		t.Fatal(err)
++	}
++	s.token = "cached"
++	s.tokenExpiry = time.Now().Add(time.Hour)
++	entries, err := s.query(context.Background(), "trashed = false")
++	if err == nil || !strings.Contains(err.Error(), "listing budget") || entries != nil || calls != 64 {
++		t.Fatalf("entries=%v error=%v calls=%d", entries, err, calls)
++	}
++}
+diff --git a/transport/xdrive/local_legacy.go b/transport/xdrive/local_legacy.go
+new file mode 100644
+index 0000000..4298fad
+--- /dev/null
++++ b/transport/xdrive/local_legacy.go
+@@ -0,0 +1,12 @@
++//go:build !go1.25
++
++// SPDX-License-Identifier: MPL-2.0
++package xdrive
++
++// Older toolchains lack portable descriptor-relative filesystem operations.
++// Do not replace isolation with a path check vulnerable to TOCTOU.
++type localStorage struct{ disabledLocalStorage }
++
++func newLocalStorage(string) (*localStorage, error) {
++	return nil, newError("xdrive local storage requires Go 1.25 or newer for filesystem isolation")
++}
+diff --git a/transport/xdrive/local_limit_test.go b/transport/xdrive/local_limit_test.go
+new file mode 100644
+index 0000000..1bb943b
+--- /dev/null
++++ b/transport/xdrive/local_limit_test.go
+@@ -0,0 +1,33 @@
++package xdrive
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++func TestLocalStorageRejectsOversizedObjectDuringRead(t *testing.T) {
++	root := t.TempDir()
++	store, err := newLocalStorage(root)
++	if err != nil {
++		t.Fatal(err)
++	}
++	name := filepath.Join(root, "oversized.seg")
++	file, err := os.Create(name)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := file.Truncate(int64(maxSegmentBytes) + 1); err != nil {
++		file.Close()
++		t.Fatal(err)
++	}
++	if err := file.Close(); err != nil {
++		t.Fatal(err)
++	}
++	data, err := store.Get(context.Background(), "oversized.seg")
++	if err == nil || !strings.Contains(err.Error(), "segment too large") || len(data) != 0 {
++		t.Fatalf("data=%d error=%v", len(data), err)
++	}
++}
+diff --git a/transport/xdrive/local_listing_budget_test.go b/transport/xdrive/local_listing_budget_test.go
+new file mode 100644
+index 0000000..b01e003
+--- /dev/null
++++ b/transport/xdrive/local_listing_budget_test.go
+@@ -0,0 +1,39 @@
++//go:build go1.25
++
++package xdrive
++
++import (
++	"context"
++	"fmt"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++func TestLocalListingRejectsEntryFloodIncludingTemporaryNames(t *testing.T) {
++	root := t.TempDir()
++	store, err := newLocalStorage(root)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer store.Close()
++	directory := filepath.Join(root, "streams")
++	if err := os.Mkdir(directory, 0o700); err != nil {
++		t.Fatal(err)
++	}
++	// Temporary names count before filtering, so they cannot bypass the bound.
++	for i := 0; i <= maxListingEntries; i++ {
++		file, err := os.Create(filepath.Join(directory, fmt.Sprintf("%s%d", tempPrefix, i)))
++		if err != nil {
++			t.Fatal(err)
++		}
++		if err := file.Close(); err != nil {
++			t.Fatal(err)
++		}
++	}
++	entries, err := store.List(context.Background(), "streams")
++	if err == nil || !strings.Contains(err.Error(), "listing entry limit") || entries != nil {
++		t.Fatalf("entries=%d error=%v", len(entries), err)
++	}
++}
+diff --git a/transport/xdrive/local_root_test.go b/transport/xdrive/local_root_test.go
+new file mode 100644
+index 0000000..ca38618
+--- /dev/null
++++ b/transport/xdrive/local_root_test.go
+@@ -0,0 +1,70 @@
++//go:build go1.25
++
++package xdrive
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestLocalStorageCannotEscapeThroughSymlink(t *testing.T) {
++	root, outside := t.TempDir(), t.TempDir()
++	store, err := newLocalStorage(root)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer store.Close()
++	if err := os.WriteFile(filepath.Join(outside, "secret"), []byte("outside"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Symlink(outside, filepath.Join(root, "escape")); err != nil {
++		t.Skipf("symlink unavailable: %v", err)
++	}
++	ctx := context.Background()
++	if data, err := store.Get(ctx, "escape/secret"); err == nil {
++		t.Fatalf("read data outside the root: %q", data)
++	}
++	if err := store.Put(ctx, "escape/new", []byte("unexpected")); err == nil {
++		t.Fatal("write outside the root")
++	}
++	if _, err := store.List(ctx, "escape"); err == nil {
++		t.Fatal("listing outside the root")
++	}
++	if err := store.Delete(ctx, "escape/secret"); err == nil {
++		t.Fatal("deletion outside the root")
++	}
++	if data, err := os.ReadFile(filepath.Join(outside, "secret")); err != nil || string(data) != "outside" {
++		t.Fatalf("external file changed: %q %v", data, err)
++	}
++	if _, err := os.Stat(filepath.Join(outside, "new")); !os.IsNotExist(err) {
++		t.Fatalf("external file created: %v", err)
++	}
++}
++
++func TestLocalStorageRemainsAnchoredAfterRootRename(t *testing.T) {
++	parent := t.TempDir()
++	root := filepath.Join(parent, "root")
++	moved := filepath.Join(parent, "moved")
++	store, err := newLocalStorage(root)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer store.Close()
++	if err := os.Rename(root, moved); err != nil {
++		t.Skipf("renaming an open root unavailable: %v", err)
++	}
++	if err := os.Mkdir(root, 0o700); err != nil {
++		t.Fatal(err)
++	}
++	if err := store.Put(context.Background(), "segment", []byte("pinned")); err != nil {
++		t.Fatal(err)
++	}
++	if data, err := os.ReadFile(filepath.Join(moved, "segment")); err != nil || string(data) != "pinned" {
++		t.Fatalf("directory handle anchoring lost: %q %v", data, err)
++	}
++	if _, err := os.Stat(filepath.Join(root, "segment")); !os.IsNotExist(err) {
++		t.Fatalf("write reached the replaced root: %v", err)
++	}
++}
+diff --git a/transport/xdrive/read_deadline_test.go b/transport/xdrive/read_deadline_test.go
+new file mode 100644
+index 0000000..f1a56f1
+--- /dev/null
++++ b/transport/xdrive/read_deadline_test.go
+@@ -0,0 +1,23 @@
++package xdrive
++
++import (
++	"errors"
++	"os"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/common/net/deadline"
++)
++
++func TestBufferedReadHonorsExpiredDeadlineAndReset(t *testing.T) {
++	c := &Conn{readBuf: []byte("tail"), done: make(chan struct{}), readDeadline: deadline.MakePipeDeadline()}
++	c.SetReadDeadline(time.Now().Add(-time.Second))
++	b := make([]byte, 4)
++	if n, err := c.Read(b); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
++		t.Fatalf("expired deadline: n=%d err=%v", n, err)
++	}
++	c.SetReadDeadline(time.Time{})
++	if n, err := c.Read(b); n != 4 || err != nil || string(b) != "tail" {
++		t.Fatalf("after reset: n=%d err=%v data=%q", n, err, b)
++	}
++}
+diff --git a/transport/xdrive/wal_conflict_test.go b/transport/xdrive/wal_conflict_test.go
+new file mode 100644
+index 0000000..69957b6
+--- /dev/null
++++ b/transport/xdrive/wal_conflict_test.go
+@@ -0,0 +1,30 @@
++package xdrive
++
++import (
++	"context"
++	"strings"
++	"testing"
++)
++
++type conflictListingStorage struct {
++	Storage
++	entries []Entry
++}
++
++func (s conflictListingStorage) List(context.Context, string) ([]Entry, error) { return s.entries, nil }
++
++func TestWALRejectsConflictingSequenceObjects(t *testing.T) {
++	for _, suffix := range []string{endSuffix, errSuffix} {
++		for _, reverse := range []bool{false, true} {
++			entries := []Entry{{Name: "000000000.seg", Inline: []byte("accepted data")}, {Name: "000000000" + suffix}}
++			if reverse {
++				entries[0], entries[1] = entries[1], entries[0]
++			}
++			r := &walReader{ctx: context.Background(), storage: conflictListingStorage{entries: entries}, params: paramsFromConfig(&Config{}), ch: make(chan []byte, 2), discards: make(chan string, 2)}
++			advanced, eof, err := r.poll()
++			if err == nil || !strings.Contains(err.Error(), "conflicting objects") || advanced || eof || len(r.ch) != 0 {
++				t.Fatalf("suffix=%s reverse=%v: advanced=%v eof=%v err=%v", suffix, reverse, advanced, eof, err)
++			}
++		}
++	}
++}

@@ -1,0 +1,517 @@
+DNS listener ownership, reload and shutdown
+
+Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
+
+diff --git a/dns/listener_lifetime_test.go b/dns/listener_lifetime_test.go
+new file mode 100644
+index 0000000..e66c05f
+--- /dev/null
++++ b/dns/listener_lifetime_test.go
+@@ -0,0 +1,183 @@
++package dns
++
++import (
++	"context"
++	"io"
++	"net"
++	"sync"
++	"testing"
++	"time"
++)
++
++// gatedDomain holds serve goroutines before ActivateAndServe.
++type gatedDomain struct {
++	serverDomain
++	gate chan struct{}
++}
++
++func (d *gatedDomain) Run(f func(context.Context) error) error {
++	<-d.gate
++	return f(context.Background())
++}
++
++func (d *gatedDomain) Track(io.Closer) (func(), error) { return func() {}, nil }
++
++type socketCounter struct {
++	mu     sync.Mutex
++	closed int
++}
++
++func (c *socketCounter) record() {
++	c.mu.Lock()
++	c.closed++
++	c.mu.Unlock()
++}
++
++func (c *socketCounter) closes() int {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return c.closed
++}
++
++type trackedPacketConn struct {
++	net.PacketConn
++	counter *socketCounter
++}
++
++func (c *trackedPacketConn) Close() error {
++	c.counter.record()
++	return c.PacketConn.Close()
++}
++
++type trackedListener struct {
++	net.Listener
++	counter *socketCounter
++}
++
++func (l *trackedListener) Close() error {
++	l.counter.record()
++	return l.Listener.Close()
++}
++
++type trackedListenConfig struct {
++	countingListenConfig
++	counter *socketCounter
++	mu      sync.Mutex
++	rawUDP  net.PacketConn
++}
++
++func (l *trackedListenConfig) ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
++	pc, err := l.countingListenConfig.ListenPacket(ctx, network, address)
++	if err != nil {
++		return nil, err
++	}
++	l.mu.Lock()
++	l.rawUDP = pc
++	l.mu.Unlock()
++	return &trackedPacketConn{PacketConn: pc, counter: l.counter}, nil
++}
++
++func (l *trackedListenConfig) Listen(ctx context.Context, network, address string) (net.Listener, error) {
++	ln, err := l.countingListenConfig.Listen(ctx, network, address)
++	if err != nil {
++		return nil, err
++	}
++	return &trackedListener{Listener: ln, counter: l.counter}, nil
++}
++
++// breakUDP closes the bound socket behind the listener.
++func (l *trackedListenConfig) breakUDP(t *testing.T) {
++	t.Helper()
++	l.mu.Lock()
++	pc := l.rawUDP
++	l.mu.Unlock()
++	if pc == nil {
++		t.Fatal("no datagram socket was bound")
++	}
++	if err := pc.Close(); err != nil {
++		t.Fatalf("close the datagram socket: %v", err)
++	}
++}
++
++func useShutdownTimeout(t *testing.T, timeout time.Duration) {
++	t.Helper()
++	previous := dnsShutdownTimeout
++	dnsShutdownTimeout = timeout
++	t.Cleanup(func() { dnsShutdownTimeout = previous })
++}
++
++// ShutdownContext answers "server not started" for a bound socket whose server
++// never started; the reload still has to release it.
++func TestReCreateServerReleasesSocketsBeforeServing(t *testing.T) {
++	useShutdownTimeout(t, 30*time.Millisecond)
++	gate := make(chan struct{})
++	var once sync.Once
++	openGate := func() { once.Do(func() { close(gate) }) }
++	t.Cleanup(openGate)
++
++	useServerDomain(t, &gatedDomain{serverDomain: serverDomain{name: "first"}, gate: gate})
++	listen := &trackedListenConfig{counter: &socketCounter{}}
++	ReCreateServer(testListenAddr, listen, ownerService{})
++	if tcp, udp := listen.counts(); tcp != 1 || udp != 1 {
++		t.Fatalf("first start: tcp %d, udp %d", tcp, udp)
++	}
++	if closed := listen.counter.closes(); closed != 0 {
++		t.Fatalf("a socket was closed before its reload: %d", closed)
++	}
++
++	useServerDomain(t, &serverDomain{name: "second"})
++	start := time.Now()
++	ReCreateServer(testListenAddr, listen, ownerService{})
++	elapsed := time.Since(start)
++	if closed := listen.counter.closes(); closed != 2 {
++		t.Fatalf("reload closed %d sockets, want both", closed)
++	}
++	if tcp, udp := listen.counts(); tcp != 2 || udp != 2 {
++		t.Fatalf("reload did not rebind the same address: tcp %d, udp %d", tcp, udp)
++	}
++	if limit := 2*dnsShutdownTimeout + 200*time.Millisecond; elapsed > limit {
++		t.Fatalf("reload waited %v for a serve goroutine that never started", elapsed)
++	}
++
++	// Both abandoned goroutines release their own socket reference.
++	openGate()
++	abandoned := listen.counter.closes()
++	deadline := time.Now().Add(2 * time.Second)
++	for listen.counter.closes() < abandoned+2 {
++		if time.Now().After(deadline) {
++			t.Fatalf("serve goroutines left open: %d closes", listen.counter.closes())
++		}
++		time.Sleep(time.Millisecond)
++	}
++}
++
++func TestReCreateServerRebuildsADeadListener(t *testing.T) {
++	useShutdownTimeout(t, 30*time.Millisecond)
++	useServerDomain(t, &serverDomain{name: "owner"})
++	listen := &trackedListenConfig{counter: &socketCounter{}}
++
++	ReCreateServer(testListenAddr, listen, ownerService{})
++	if tcp, udp := listen.counts(); tcp != 1 || udp != 1 {
++		t.Fatalf("first start: tcp %d, udp %d", tcp, udp)
++	}
++
++	listen.breakUDP(t)
++	deadline := time.Now().Add(2 * time.Second)
++	for {
++		serverMu.Lock()
++		live := server.live()
++		serverMu.Unlock()
++		if !live {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatal("a listener whose socket closed still reported itself live")
++		}
++		time.Sleep(time.Millisecond)
++	}
++
++	ReCreateServer(testListenAddr, listen, ownerService{})
++	if tcp, udp := listen.counts(); tcp != 2 || udp != 2 {
++		t.Fatalf("a dead listener was reused: tcp %d, udp %d", tcp, udp)
++	}
++}
+diff --git a/dns/server.go b/dns/server.go
+index d476c29..0231b1a 100644
+--- a/dns/server.go
++++ b/dns/server.go
+@@ -13,16 +17,42 @@ import (
+ )
+ 
+ var (
+-	address string
+-	server  = &Server{}
++	serverMu sync.Mutex
++	address  string
++	server   = &Server{}
+ 
+ 	dnsDefaultTTL uint32 = 600
++
++	// dnsShutdownTimeout bounds closing one listener, and with it one reload.
++	dnsShutdownTimeout = time.Second
+ )
+ 
+ type Server struct {
++	domain    egress.Domain
++	serviceMu sync.RWMutex
+ 	service   resolver.Service
+-	tcpServer *D.Server
+-	udpServer *D.Server
++	listeners []*listener
++}
++
++// live is false once a listener returned on its own: the address must be
++// bound again, not reused.
++func (s *Server) live() bool {
++	if len(s.listeners) == 0 {
++		return false
++	}
++	for _, l := range s.listeners {
++		if l.finished() {
++			return false
++		}
++	}
++	return true
++}
++
++func (s *Server) close() {
++	for _, l := range s.listeners {
++		_ = l.Close()
++	}
++	s.listeners = nil
+ }
+ 
+ type serverHandler struct {
+@@ -58,73 +91,105 @@ func (s *Server) TCPHandler() D.Handler {
+ }
+ 
+ func (s *Server) SetService(service resolver.Service) {
++	s.serviceMu.Lock()
+ 	s.service = service
++	s.serviceMu.Unlock()
+ }
+ 
+-func ReCreateServer(addr string, lc C.InboundListenConfig, service resolver.Service) {
+-	if addr == address && service != nil {
+-		server.SetService(service)
+-		return
+-	}
++// listener closes its socket before asking the server to stop: ShutdownContext
++// reports a server that never started, and the socket still has to be released.
++type listener struct {
++	server *D.Server
++	socket io.Closer
++	done   chan struct{}
++	once   sync.Once
++}
+ 
+-	if server.tcpServer != nil {
+-		_ = server.tcpServer.Shutdown()
+-		server.tcpServer = nil
++func (l *listener) serve(domain egress.Domain, release func()) {
++	defer close(l.done)
++	_ = egress.Run(domain, func(context.Context) error { return l.server.ActivateAndServe() })
++	_ = l.socket.Close()
++	release()
++}
++
++// Close is also the io.Closer the transport owner tracks.
++func (l *listener) Close() error {
++	var err error
++	l.once.Do(func() {
++		err = l.socket.Close()
++		ctx, cancel := context.WithTimeout(context.Background(), dnsShutdownTimeout)
++		defer cancel()
++		_ = l.server.ShutdownContext(ctx)
++		select {
++		case <-l.done:
++		case <-ctx.Done():
++		}
++	})
++	return err
++}
++
++func (l *listener) finished() bool {
++	select {
++	case <-l.done:
++		return true
++	default:
++		return false
+ 	}
++}
+ 
+-	if server.udpServer != nil {
+-		_ = server.udpServer.Shutdown()
+-		server.udpServer = nil
++func serveOwned(domain egress.Domain, server *D.Server, socket io.Closer) *listener {
++	l := &listener{server: server, socket: socket, done: make(chan struct{})}
++	release, err := egress.Track(domain, l)
++	if err != nil {
++		_ = socket.Close()
++		return nil
+ 	}
++	go l.serve(domain, release)
++	return l
++}
+ 
+-	server.service = nil
++func ReCreateServer(addr string, lc C.InboundListenConfig, service resolver.Service) {
++	serverMu.Lock()
++	defer serverMu.Unlock()
++	domain := egress.Snapshot()
++	if addr == address && service != nil && server.live() && egress.Same(server.domain, domain) {
++		server.SetService(service)
++		return
++	}
++	server.close()
++	server.SetService(nil)
+ 	address = ""
+-
+ 	if addr == "" || lc == nil || service == nil {
+ 		return
+ 	}
+-
+-	var err error
+-	defer func() {
+-		if err != nil {
+-			log.Errorln("Start DNS server error: %s", err.Error())
+-		}
+-	}()
+-
+ 	_, port, err := net.SplitHostPort(addr)
+ 	if port == "0" || port == "" || err != nil {
+ 		return
+ 	}
+-
+-	address = addr
+-	server = &Server{service: service}
+-
+-	go func() {
+-		p, err := lc.ListenPacket(context.Background(), "udp", addr)
+-		if err != nil {
+-			log.Errorln("Start DNS server(UDP) error: %s", err.Error())
+-			return
+-		}
+-
++	next := &Server{domain: domain, service: service}
++	if p, err := lc.ListenPacket(context.Background(), "udp", addr); err != nil {
++		log.Errorln("Start DNS server(UDP) error: %s", err.Error())
++	} else {
+ 		if err := sockopt.UDPReuseaddr(p); err != nil {
+ 			log.Warnln("Failed to Reuse UDP Address: %s", err)
+ 		}
+-
+ 		log.Infoln("DNS server(UDP) listening at: %s", p.LocalAddr().String())
+-		server.udpServer = &D.Server{Addr: addr, PacketConn: p, Handler: server.UDPHandler()}
+-		_ = server.udpServer.ActivateAndServe()
+-	}()
+-
+-	go func() {
+-		l, err := lc.Listen(context.Background(), "tcp", addr)
+-		if err != nil {
+-			log.Errorln("Start DNS server(TCP) error: %s", err.Error())
+-			return
++		if l := serveOwned(domain, &D.Server{Addr: addr, PacketConn: p, Handler: next.UDPHandler()}, p); l != nil {
++			next.listeners = append(next.listeners, l)
+ 		}
+-
++	}
++	if l, err := lc.Listen(context.Background(), "tcp", addr); err != nil {
++		log.Errorln("Start DNS server(TCP) error: %s", err.Error())
++	} else {
+ 		log.Infoln("DNS server(TCP) listening at: %s", l.Addr().String())
+-		server.tcpServer = &D.Server{Addr: addr, Listener: l, Handler: server.TCPHandler()}
+-		_ = server.tcpServer.ActivateAndServe()
+-	}()
+-
++		if owned := serveOwned(domain, &D.Server{Addr: addr, Listener: l, Handler: next.TCPHandler()}, l); owned != nil {
++			next.listeners = append(next.listeners, owned)
++		}
++	}
++	server = next
++	// Reuse needs the listeners that were actually created, not just the
++	// configured address: a failed bind must be retried on the next reload.
++	if len(next.listeners) == 2 {
++		address = addr
++	}
+ }
+diff --git a/dns/server_owner_test.go b/dns/server_owner_test.go
+new file mode 100644
+index 0000000..c9d1a72
+--- /dev/null
++++ b/dns/server_owner_test.go
+@@ -0,0 +1,114 @@
++package dns
++
++import (
++	"context"
++	"io"
++	"net"
++	"sync"
++	"testing"
++
++	"github.com/metacubex/mihomo/component/egress"
++	"github.com/metacubex/mihomo/component/resolver"
++
++	D "github.com/miekg/dns"
++)
++
++const testListenAddr = "127.0.0.1:1053"
++
++type serverDomain struct{ name string }
++
++func (*serverDomain) Run(f func(context.Context) error) error { return f(context.Background()) }
++func (*serverDomain) DialContext(context.Context, string, string, func(context.Context, string, string) (net.Conn, error)) (net.Conn, error) {
++	return nil, io.ErrClosedPipe
++}
++func (*serverDomain) ListenPacket(context.Context, string, string, func(context.Context, string, string) (net.PacketConn, error)) (net.PacketConn, error) {
++	return nil, io.ErrClosedPipe
++}
++func (*serverDomain) Listen(context.Context, string, string, func(context.Context, string, string) (net.Listener, error)) (net.Listener, error) {
++	return nil, io.ErrClosedPipe
++}
++func (*serverDomain) Track(io.Closer) (func(), error) { return func() {}, nil }
++
++type ownerService struct{}
++
++func (ownerService) ServeMsg(_ context.Context, m *D.Msg) (*D.Msg, error) {
++	return handleMsgWithEmptyAnswer(m), nil
++}
++
++type countingListenConfig struct {
++	mu      sync.Mutex
++	tcp     int
++	udp     int
++	failUDP bool
++}
++
++func (l *countingListenConfig) Listen(context.Context, string, string) (net.Listener, error) {
++	l.mu.Lock()
++	l.tcp++
++	l.mu.Unlock()
++	return net.Listen("tcp", "127.0.0.1:0")
++}
++
++func (l *countingListenConfig) ListenPacket(context.Context, string, string) (net.PacketConn, error) {
++	l.mu.Lock()
++	l.udp++
++	fail := l.failUDP
++	l.mu.Unlock()
++	if fail {
++		return nil, io.ErrClosedPipe
++	}
++	return net.ListenPacket("udp", "127.0.0.1:0")
++}
++
++func (l *countingListenConfig) counts() (tcp, udp int) {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	return l.tcp, l.udp
++}
++
++func useServerDomain(t *testing.T, domain egress.Domain) {
++	t.Helper()
++	previous := egress.Capture
++	egress.Capture = func() egress.Domain { return domain }
++	t.Cleanup(func() {
++		ReCreateServer("", nil, nil)
++		egress.Capture = previous
++	})
++}
++
++func TestReCreateServerReusesOnlyTheSameOwner(t *testing.T) {
++	first := &serverDomain{name: "first"}
++	useServerDomain(t, first)
++	listen := &countingListenConfig{}
++
++	ReCreateServer(testListenAddr, listen, ownerService{})
++	if tcp, udp := listen.counts(); tcp != 1 || udp != 1 {
++		t.Fatalf("first start: tcp %d, udp %d", tcp, udp)
++	}
++	ReCreateServer(testListenAddr, listen, ownerService{})
++	if tcp, udp := listen.counts(); tcp != 1 || udp != 1 {
++		t.Fatalf("same owner rebuilt: tcp %d, udp %d", tcp, udp)
++	}
++
++	useServerDomain(t, &serverDomain{name: "second"})
++	ReCreateServer(testListenAddr, listen, ownerService{})
++	if tcp, udp := listen.counts(); tcp != 2 || udp != 2 {
++		t.Fatalf("new owner did not rebuild: tcp %d, udp %d", tcp, udp)
++	}
++}
++
++func TestReCreateServerRetriesFailedBind(t *testing.T) {
++	useServerDomain(t, &serverDomain{name: "first"})
++	listen := &countingListenConfig{failUDP: true}
++
++	ReCreateServer(testListenAddr, listen, ownerService{})
++	if _, udp := listen.counts(); udp != 1 {
++		t.Fatalf("first start: udp %d", udp)
++	}
++	ReCreateServer(testListenAddr, listen, ownerService{})
++	if _, udp := listen.counts(); udp != 2 {
++		t.Fatalf("a failed bind was not retried: udp %d", udp)
++	}
++}
++
++var _ resolver.Service = ownerService{}

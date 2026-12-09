@@ -35,10 +35,10 @@ kept wherever the source had them.
 - [XTLS/Xray-core](https://github.com/XTLS/Xray-core) — MPL-2.0. The XDRIVE transport files carry
   their original MPL-2.0 headers; keep them when redistributing. Its `protocol` routing matcher,
   `common/protocol/bittorrent` detector and `proxy/freedom` fragment/stream settings define the
-  behavior of `xray/0059`–`0060` and `xray/0070`.
+  behavior of `core/0130`–`0131` and `core/0111`.
 - [SagerNet/sing-box](https://github.com/SagerNet/sing-box) — GPL-3.0. The BitTorrent uTP and UDP
-  tracker detection in `xray/0060` is ported from `common/sniff/bittorrent.go` (commit `df1b8e62`);
-  the server-name splitting and ACK wait of `xray/0070` follow `common/tlsfragment`.
+  tracker detection in `core/0130` is ported from `common/sniff/bittorrent.go` (commit `df1b8e62`);
+  the server-name splitting and ACK wait of `core/0111` follow `common/tlsfragment`.
 
 ## Core diagnostics
 
@@ -48,7 +48,7 @@ kept wherever the source had them.
 
 ## Libraries referenced by the patches
 
-- [metacubex/smux](https://github.com/metacubex/smux) — MIT. Patch `xray/0115`
+- [metacubex/smux](https://github.com/metacubex/smux) — MIT. Patch `core/0061`
   carries a minimal local copy of revision `d0c8756d3141` with its license,
   fixes queued-write payload ownership and adds deterministic regression tests.
 - [metacubex/utls](https://github.com/metacubex/utls) — BSD-3-Clause. The TLS fingerprint
@@ -59,17 +59,18 @@ kept wherever the source had them.
 ## RainClash
 
 - [Hoxiee/RainClash](https://github.com/Hoxiee/RainClash) — GPL-3.0. The application that consumes
-  this series and the source of the host-integration requirements. Patches 0044–0046 set the
-  current-browser fingerprint defaults and complete the Xray share-link conversion; 0045–0046
-  adapt the Prizrak converter to the ClashFest finalmask port.
+  this series and the source of the host-integration requirements. `core/0030` sets the
+  current-browser fingerprint defaults, and `core/0120` completes the Xray share-link conversion
+  over the Prizrak converter and the ClashFest finalmask port.
 
 If a patch file and this summary disagree, the patch header and the source file's SPDX header are
 authoritative.
 
 ## Composition hardening
 
-Rain-core's RC audit is carried separately from the donor ports: `xray/0074`–`0080`,
-`xray/0117`–`0121`, `rainclash/0026`–`0030` and `rainclash/0032`–`0034`. These patches repair Finalmask
+Rain-core's RC audit is carried separately from the donor ports: `core/0051`–`0052`,
+`core/0061`, `core/0071`, `core/0081`, `core/0090`–`0091`, `core/0100`, `core/0120` and
+`rainclash/0020`, `rainclash/0040`–`0041`, `rainclash/0050`. These patches repair Finalmask
 lifecycle/deadlines, XHTTP I/O and session validation, DNS cancellation and request scope,
 provider ownership, internal Site Lock routing, XDRIVE worker joins and close bounds, and
 mihomo Vision classification across TCP reads and TLS records. The DNS ECS cache key follows Citrus at `648e4eb7`; the donor

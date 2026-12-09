@@ -3,7 +3,11 @@
 Baseline: rain-core `97c6d3ee76c83b50ecf9795d7aad5d1b15acc30f` on mihomo
 `0455d0d28c4526937380505153e65a843d8612e8` (`v1.19.34`). The audited series had
 148 patches, including `xray/0115` for caller-buffer ownership in pinned smux
-and `0116` for enrollment control-body bounds; the current series has 152.
+and `0116` for enrollment control-body bounds; the series that followed had 152
+and is archived at tag `series-152`.
+Patch ids below name the historical series that was current when each pass ran;
+`consolidation.json` maps every historical patch to the 40-patch component
+series that replaced it, and the consolidated trees are byte-identical.
 The broad matrix below tested 139 patches; focused `0116` acceptance is
 recorded separately below. An independent pass against `fce67462` reported
 RC-019..RC-028, and a later pass against the then-current `main` (still
@@ -59,7 +63,8 @@ A second independent static pass reported ten IDs across the DNS listener,
 DNS request isolation, HTTP provider fallback, health-check admission and the
 patch manager. Four follow-up patches close them: `xray/0122` is core, so every
 profile carries it, and `rainclash/0035..0037` sit on top of the patches they
-harden. The donor patches and the earlier fixes keep their identity.
+harden. The donor patches and the earlier fixes keep their identity in the
+historical series; the consolidation then folds each one into its component.
 
 | ID | Carried fix | Regression evidence |
 |---|---|---|
@@ -278,3 +283,23 @@ checksum `b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82`.
 - Interop excludes documented stock REALITY custom/fragment/XMC cases;
   aggregate session/queue budgets, longer faults, and arbitrary network
   schedules remain open.
+
+## Consolidation to component patches
+
+The 152-patch development series was regrouped into 40 component patches
+(28 core, 2 flclash, 10 rainclash) without changing a source byte. The
+historical series is the annotated tag `series-152`; `consolidation.json`
+records every component patch with the hashes, files and source claims of the
+historical patches that formed it.
+
+| Profile | Historical tree | Consolidated tree |
+|---|---|---|
+| core | `547a9170d7e83e8094f3a3da9f0339b962114f3c` | `547a9170d7e83e8094f3a3da9f0339b962114f3c` |
+| flclash | `f7672ed3abbac1f10fccd193fdecff2dedc98b2f` | `f7672ed3abbac1f10fccd193fdecff2dedc98b2f` |
+| rainclash | `3126fee9fcff7db0d24b2ac4f7c0a5521ec8de8a` | `3126fee9fcff7db0d24b2ac4f7c0a5521ec8de8a` |
+
+The hashes are `git write-tree` after `git add -A` in a fresh `v1.19.34`
+checkout with the profile applied. A hunk belongs to the component that owns
+most of its final lines; `xray/0030` is the only historical patch split across
+two components (XDRIVE and Mux.Cool). The layer order
+core -> flclash -> rainclash is unchanged, and so are the tests.

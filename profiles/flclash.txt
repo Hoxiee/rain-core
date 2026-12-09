@@ -1,5 +1,4 @@
 # Core plus the FlClash host integration and its feature.Android adaptation.
 include core.txt
-flclash/0001-flclash-host-integration.patch
-flclash/0002-finalmask-android-guard.patch
-flclash/0003-wait-for-rule-providers.patch
+flclash/0010-host.patch
+flclash/0020-startup-sequencing.patch

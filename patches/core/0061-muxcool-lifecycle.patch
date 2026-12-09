@@ -1,0 +1,5795 @@
+Mux.Cool carrier pool, queues, deadlines, drain and soak hardening
+
+Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
+
+diff --git a/adapter/outbound/muxcool_stats_test.go b/adapter/outbound/muxcool_stats_test.go
+new file mode 100644
+index 0000000..b55cecd
+--- /dev/null
++++ b/adapter/outbound/muxcool_stats_test.go
+@@ -0,0 +1,59 @@
++package outbound
++
++import (
++	"context"
++	"net/netip"
++	"testing"
++
++	C "github.com/metacubex/mihomo/constant"
++)
++
++func TestMuxCoolStatsReportsPools(t *testing.T) {
++	base := newFakeMuxCoolAdapter()
++	wrapped, err := NewMuxCool(MuxCoolOption{Enabled: true}, base)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = wrapped.Close() })
++	stream, err := wrapped.DialContext(context.Background(), &C.Metadata{NetWork: C.TCP, Host: "stats.example", DstPort: 443})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = stream.Close() })
++	server := <-base.carrierServers
++	t.Cleanup(func() { _ = server.Close() })
++
++	stats := wrapped.(*MuxCool).Stats()
++	if !stats.Shared {
++		t.Fatal("Shared = false with UDP riding the TCP pool")
++	}
++	if stats.TCP.Carriers != 1 || stats.TCP.TCPSessions != 1 || stats.TCP.UDPSessions != 0 {
++		t.Fatalf("TCP pool stats = %+v", stats.TCP)
++	}
++
++	udpBase := newFakeMuxCoolAdapter()
++	udpWrapped, err := NewMuxCool(MuxCoolOption{Enabled: true, TCPDisabled: true, XUDPConcurrency: 2}, udpBase)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = udpWrapped.Close() })
++	metadata := &C.Metadata{
++		NetWork: C.UDP, Host: "stats.example", DstPort: 53,
++		SrcIP: netip.MustParseAddr("192.0.2.10"), SrcPort: 4242,
++	}
++	packetConn, err := udpWrapped.ListenPacketContext(context.Background(), metadata)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = packetConn.Close() })
++	carrierServer := <-udpBase.carrierServers
++	t.Cleanup(func() { _ = carrierServer.Close() })
++
++	udpStats := udpWrapped.(*MuxCool).Stats()
++	if udpStats.Shared {
++		t.Fatal("Shared = true with a separate XUDP pool")
++	}
++	if udpStats.UDP.Carriers != 1 || udpStats.UDP.UDPSessions != 1 || udpStats.TCP.Carriers != 0 {
++		t.Fatalf("UDP pool stats = %+v", udpStats)
++	}
++}
+diff --git a/third_party/smux/LICENSE b/third_party/smux/LICENSE
+new file mode 100644
+index 0000000..d072f02
+--- /dev/null
++++ b/third_party/smux/LICENSE
+@@ -0,0 +1,21 @@
++MIT License
++
++Copyright (c) 2016-2017 xtaci
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+diff --git a/third_party/smux/alloc.go b/third_party/smux/alloc.go
+new file mode 100644
+index 0000000..564e4e4
+--- /dev/null
++++ b/third_party/smux/alloc.go
+@@ -0,0 +1,46 @@
++// MIT License
++//
++// Copyright (c) 2016-2017 xtaci
++//
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files (the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions:
++//
++// The above copyright notice and this permission notice shall be included in all
++// copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++// SOFTWARE.
++
++package smux
++
++import (
++	"errors"
++
++	"github.com/metacubex/sing/common/buf"
++)
++
++var defaultAllocator = (*Allocator)(nil)
++
++type Allocator struct {
++}
++
++func (alloc *Allocator) Get(size int) *[]byte {
++	buffer := buf.DefaultAllocator.Get(size)
++	return &buffer
++}
++
++func (alloc *Allocator) Put(buffer *[]byte) error {
++	if buffer == nil {
++		return errors.New("allocator Put() incorrect buffer size")
++	}
++	return buf.DefaultAllocator.Put(*buffer)
++}
+diff --git a/third_party/smux/frame.go b/third_party/smux/frame.go
+new file mode 100644
+index 0000000..902b655
+--- /dev/null
++++ b/third_party/smux/frame.go
+@@ -0,0 +1,106 @@
++// MIT License
++//
++// Copyright (c) 2016-2017 xtaci
++//
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files (the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions:
++//
++// The above copyright notice and this permission notice shall be included in all
++// copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++// SOFTWARE.
++
++package smux
++
++import (
++	"encoding/binary"
++	"fmt"
++)
++
++const ( // cmds
++	// protocol version 1:
++	cmdSYN byte = iota // stream open
++	cmdFIN             // stream close, a.k.a EOF mark
++	cmdPSH             // data push
++	cmdNOP             // no operation
++
++	// protocol version 2 extra commands
++	// notify bytes consumed by remote peer-end
++	cmdUPD
++)
++
++const (
++	// data size of cmdUPD, format:
++	// |4B data consumed(ACK)| 4B window size(WINDOW) |
++	szCmdUPD = 8
++)
++
++const (
++	// initial peer window guess, a slow-start
++	initialPeerWindow = 262144
++)
++
++const (
++	sizeOfVer    = 1
++	sizeOfCmd    = 1
++	sizeOfLength = 2
++	sizeOfSid    = 4
++	headerSize   = sizeOfVer + sizeOfCmd + sizeOfSid + sizeOfLength
++)
++
++// Frame defines a packet from or to be multiplexed into a single connection
++type Frame struct {
++	ver  byte   // version
++	cmd  byte   // command
++	sid  uint32 // stream id
++	data []byte // payload
++}
++
++// newFrame creates a new frame with given version, command and stream id
++func newFrame(version byte, cmd byte, sid uint32) Frame {
++	return Frame{ver: version, cmd: cmd, sid: sid}
++}
++
++// rawHeader is a byte array representation of Frame header
++type rawHeader [headerSize]byte
++
++func (h rawHeader) Version() byte {
++	return h[0]
++}
++
++func (h rawHeader) Cmd() byte {
++	return h[1]
++}
++
++func (h rawHeader) Length() uint16 {
++	return binary.LittleEndian.Uint16(h[2:])
++}
++
++func (h rawHeader) StreamID() uint32 {
++	return binary.LittleEndian.Uint32(h[4:])
++}
++
++func (h rawHeader) String() string {
++	return fmt.Sprintf("Version:%d Cmd:%d StreamID:%d Length:%d",
++		h.Version(), h.Cmd(), h.StreamID(), h.Length())
++}
++
++// updHeader is a byte array representation of cmdUPD
++type updHeader [szCmdUPD]byte
++
++func (h updHeader) Consumed() uint32 {
++	return binary.LittleEndian.Uint32(h[:])
++}
++func (h updHeader) Window() uint32 {
++	return binary.LittleEndian.Uint32(h[4:])
++}
+diff --git a/third_party/smux/go.mod b/third_party/smux/go.mod
+new file mode 100644
+index 0000000..f3e8ba1
+--- /dev/null
++++ b/third_party/smux/go.mod
+@@ -0,0 +1,7 @@
++module github.com/metacubex/smux
++
++go 1.18
++
++require github.com/metacubex/sing v0.5.2
++
++require golang.org/x/sys v0.21.0 // indirect
+diff --git a/third_party/smux/go.sum b/third_party/smux/go.sum
+new file mode 100644
+index 0000000..d1cc5eb
+--- /dev/null
++++ b/third_party/smux/go.sum
+@@ -0,0 +1,8 @@
++github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
++github.com/metacubex/sing v0.5.2 h1:uHi2iheXFdB9BY7tHqF40zdAcEHWmZAF6oHskugwh0w=
++github.com/metacubex/sing v0.5.2/go.mod h1:ypf0mjwlZm0sKdQSY+yQvmsbWa0hNPtkeqyRMGgoN+w=
++github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=
++github.com/stretchr/testify v1.9.0 h1:HtqpIVDClZ4nwg75+f6Lvsy/wHu+3BoSGCbBAcpTsTg=
++golang.org/x/sys v0.21.0 h1:rF+pYz3DAGSQAxAu1CbC7catZg4ebC4UIeIhKxBZvws=
++golang.org/x/sys v0.21.0/go.mod h1:/VUhepiaJMQUp4+oa/7Zr1D23ma6VTLIYjOOTFZPUcA=
++gopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=
+diff --git a/third_party/smux/mux.go b/third_party/smux/mux.go
+new file mode 100644
+index 0000000..f25f723
+--- /dev/null
++++ b/third_party/smux/mux.go
+@@ -0,0 +1,131 @@
++// MIT License
++//
++// Copyright (c) 2016-2017 xtaci
++//
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files (the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions:
++//
++// The above copyright notice and this permission notice shall be included in all
++// copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++// SOFTWARE.
++
++package smux
++
++import (
++	"errors"
++	"fmt"
++	"io"
++	"math"
++	"time"
++)
++
++// Config is used to tune the Smux session
++type Config struct {
++	// SMUX Protocol version, support 1,2
++	Version int
++
++	// Disabled keepalive
++	KeepAliveDisabled bool
++
++	// KeepAliveInterval is how often to send a NOP command to the remote
++	KeepAliveInterval time.Duration
++
++	// KeepAliveTimeout is how long the session
++	// will be closed if no data has arrived
++	KeepAliveTimeout time.Duration
++
++	// MaxFrameSize is used to control the maximum
++	// frame size to sent to the remote
++	MaxFrameSize int
++
++	// MaxReceiveBuffer is used to control the maximum
++	// number of data in the buffer pool
++	MaxReceiveBuffer int
++
++	// MaxStreamBuffer is used to control the maximum
++	// number of data per stream
++	MaxStreamBuffer int
++}
++
++// DefaultConfig is used to return a default configuration
++func DefaultConfig() *Config {
++	return &Config{
++		Version:           1,
++		KeepAliveInterval: 10 * time.Second,
++		KeepAliveTimeout:  30 * time.Second,
++		MaxFrameSize:      32768,
++		MaxReceiveBuffer:  4194304,
++		MaxStreamBuffer:   65536,
++	}
++}
++
++// VerifyConfig is used to verify the sanity of configuration
++func VerifyConfig(config *Config) error {
++	if !(config.Version == 1 || config.Version == 2) {
++		return errors.New("unsupported protocol version")
++	}
++	if !config.KeepAliveDisabled {
++		if config.KeepAliveInterval == 0 {
++			return errors.New("keep-alive interval must be positive")
++		}
++		if config.KeepAliveTimeout < config.KeepAliveInterval {
++			return fmt.Errorf("keep-alive timeout must be larger than keep-alive interval")
++		}
++	}
++	if config.MaxFrameSize <= 0 {
++		return errors.New("max frame size must be positive")
++	}
++	if config.MaxFrameSize > 65535 {
++		return errors.New("max frame size must not be larger than 65535")
++	}
++	if config.MaxReceiveBuffer <= 0 {
++		return errors.New("max receive buffer must be positive")
++	}
++	if config.MaxReceiveBuffer > math.MaxInt32 {
++		return errors.New("max receive buffer cannot be larger than 2147483647")
++	}
++	if config.MaxStreamBuffer <= 0 {
++		return errors.New("max stream buffer must be positive")
++	}
++	if config.MaxStreamBuffer > config.MaxReceiveBuffer {
++		return errors.New("max stream buffer must not be larger than max receive buffer")
++	}
++	if config.MaxStreamBuffer > math.MaxInt32 {
++		return errors.New("max stream buffer cannot be larger than 2147483647")
++	}
++	return nil
++}
++
++// Server is used to initialize a new server-side connection.
++func Server(conn io.ReadWriteCloser, config *Config) (*Session, error) {
++	if config == nil {
++		config = DefaultConfig()
++	}
++	if err := VerifyConfig(config); err != nil {
++		return nil, err
++	}
++	return newSession(config, conn, false), nil
++}
++
++// Client is used to initialize a new client-side connection.
++func Client(conn io.ReadWriteCloser, config *Config) (*Session, error) {
++	if config == nil {
++		config = DefaultConfig()
++	}
++
++	if err := VerifyConfig(config); err != nil {
++		return nil, err
++	}
++	return newSession(config, conn, true), nil
++}
+diff --git a/third_party/smux/ownership_test.go b/third_party/smux/ownership_test.go
+new file mode 100644
+index 0000000..e8aff20
+--- /dev/null
++++ b/third_party/smux/ownership_test.go
+@@ -0,0 +1,209 @@
++// MIT License
++//
++// Copyright (c) 2016-2017 xtaci
++//
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files (the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions:
++//
++// The above copyright notice and this permission notice shall be included in all
++// copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++// SOFTWARE.
++
++package smux
++
++import (
++	"bytes"
++	"errors"
++	"io"
++	"testing"
++	"time"
++)
++
++// newOwnershipSession builds the minimal Session state writeFrameInternal
++// touches. No shaperLoop/sendLoop worker is started: the test reads s.shaper
++// directly as the enqueue barrier.
++func newOwnershipSession() *Session {
++	return &Session{
++		die:                make(chan struct{}),
++		chSocketWriteError: make(chan struct{}),
++		shaper:             make(chan writeRequest, 1),
++	}
++}
++
++func assertData(t *testing.T, got, want []byte) {
++	t.Helper()
++	if len(got) != len(want) {
++		t.Fatalf("frame data length = %d, want %d", len(got), len(want))
++	}
++	if !bytes.Equal(got, want) {
++		t.Fatalf("frame data = %v, want %v", got, want)
++	}
++}
++
++// TestWriteFrameInternalOwnsDataOnEarlyReturn enqueues a write request and then
++// trips each early-return path after enqueue. The caller mutates its buffer
++// once writeFrameInternal returns; the queued frame must keep the old bytes.
++func TestWriteFrameInternalOwnsDataOnEarlyReturn(t *testing.T) {
++	socketErr := errors.New("socket write failed")
++
++	cases := []struct {
++		name    string
++		cmd     byte
++		release func(*Session, chan time.Time)
++		wantErr error
++	}{
++		{
++			name: "die",
++			cmd:  cmdUPD, // control frame with borrowed header bytes
++			release: func(s *Session, _ chan time.Time) {
++				close(s.die)
++			},
++			wantErr: io.ErrClosedPipe,
++		},
++		{
++			name: "socket_error",
++			cmd:  cmdPSH,
++			release: func(s *Session, _ chan time.Time) {
++				s.socketWriteError.Store(socketErr)
++				close(s.chSocketWriteError)
++			},
++			wantErr: socketErr,
++		},
++		{
++			name: "deadline",
++			cmd:  cmdUPD,
++			release: func(_ *Session, deadline chan time.Time) {
++				deadline <- time.Now()
++			},
++			wantErr: ErrTimeout,
++		},
++	}
++
++	for _, tc := range cases {
++		tc := tc
++		t.Run(tc.name, func(t *testing.T) {
++			s := newOwnershipSession()
++			original := []byte("caller-owned-buffer-0123456789")
++			want := append([]byte(nil), original...)
++
++			f := newFrame(1, tc.cmd, 1)
++			f.data = original
++
++			var deadline <-chan time.Time
++			var deadlineCh chan time.Time
++			if tc.name == "deadline" {
++				deadlineCh = make(chan time.Time, 1)
++				deadline = deadlineCh
++			}
++
++			done := make(chan error, 1)
++			go func() {
++				_, err := s.writeFrameInternal(f, deadline, CLSCTRL)
++				done <- err
++			}()
++
++			req := <-s.shaper // enqueue barrier
++			assertData(t, req.frame.data, want)
++
++			tc.release(s, deadlineCh)
++
++			if err := <-done; !errors.Is(err, tc.wantErr) {
++				t.Fatalf("writeFrameInternal error = %v, want %v", err, tc.wantErr)
++			}
++
++			for i := range original {
++				original[i] = 'X'
++			}
++			assertData(t, req.frame.data, want)
++		})
++	}
++}
++
++// TestWriteFrameInternalOwnsDataOnSuccess covers the ordered success path:
++// enqueue, sender consumes the request, replies with a result.
++func TestWriteFrameInternalOwnsDataOnSuccess(t *testing.T) {
++	cases := []struct {
++		name string
++		cmd  byte
++		data []byte
++	}{
++		{"data", cmdPSH, []byte("success-path-payload")},
++		{"control", cmdUPD, []byte{1, 0, 0, 0, 2, 0, 0, 0}},
++	}
++
++	for _, tc := range cases {
++		tc := tc
++		t.Run(tc.name, func(t *testing.T) {
++			s := newOwnershipSession()
++			original := append([]byte(nil), tc.data...)
++			want := append([]byte(nil), tc.data...)
++
++			f := newFrame(1, tc.cmd, 2)
++			f.data = original
++
++			type outcome struct {
++				n   int
++				err error
++			}
++			done := make(chan outcome, 1)
++			go func() {
++				n, err := s.writeFrameInternal(f, nil, CLSDATA)
++				done <- outcome{n: n, err: err}
++			}()
++
++			req := <-s.shaper // enqueue barrier
++			assertData(t, req.frame.data, want)
++
++			req.result <- writeResult{n: len(want), err: nil}
++			close(req.result)
++
++			got := <-done
++			if got.err != nil {
++				t.Fatalf("writeFrameInternal error = %v, want nil", got.err)
++			}
++			if got.n != len(want) {
++				t.Fatalf("writeFrameInternal n = %d, want %d", got.n, len(want))
++			}
++
++			for i := range original {
++				original[i] = 'Y'
++			}
++			assertData(t, req.frame.data, want)
++		})
++	}
++}
++
++// TestWriteFrameInternalEmptyData checks the no-data path stays untouched.
++func TestWriteFrameInternalEmptyData(t *testing.T) {
++	s := newOwnershipSession()
++	f := newFrame(1, cmdFIN, 3)
++
++	done := make(chan error, 1)
++	go func() {
++		_, err := s.writeFrameInternal(f, nil, CLSDATA)
++		done <- err
++	}()
++
++	req := <-s.shaper // enqueue barrier
++	if req.frame.data != nil {
++		t.Fatalf("empty frame data = %v, want nil", req.frame.data)
++	}
++
++	req.result <- writeResult{n: 0, err: nil}
++	close(req.result)
++
++	if err := <-done; err != nil {
++		t.Fatalf("writeFrameInternal error = %v, want nil", err)
++	}
++}
+diff --git a/third_party/smux/pkg.go b/third_party/smux/pkg.go
+new file mode 100644
+index 0000000..7f45d91
+--- /dev/null
++++ b/third_party/smux/pkg.go
+@@ -0,0 +1,6 @@
++// Package smux is a multiplexing library for Golang.
++//
++// It relies on an underlying connection to provide reliability and ordering, such as TCP
++// or KCP, and provides stream-oriented multiplexing over a single channel.
++
++package smux
+diff --git a/third_party/smux/session.go b/third_party/smux/session.go
+new file mode 100644
+index 0000000..8f23ae9
+--- /dev/null
++++ b/third_party/smux/session.go
+@@ -0,0 +1,706 @@
++// MIT License
++//
++// Copyright (c) 2016-2017 xtaci
++//
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files (the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions:
++//
++// The above copyright notice and this permission notice shall be included in all
++// copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++// SOFTWARE.
++
++package smux
++
++import (
++	"encoding/binary"
++	"errors"
++	"io"
++	"net"
++	"runtime"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/metacubex/sing/common/bufio"
++	"github.com/metacubex/sing/common/network"
++)
++
++const (
++	defaultAcceptBacklog = 1024
++	minShaperNotifySize  = 16
++	maxShaperSize        = 1024
++	openCloseTimeout     = 30 * time.Second // Timeout for opening/closing streams
++)
++
++// CLASSID represents the class of a frame
++type CLASSID int
++
++const (
++	CLSCTRL CLASSID = iota // prioritized control signal
++	CLSDATA
++)
++
++// timeoutError representing timeouts for operations such as accept, read and write
++//
++// To better cooperate with the standard library, timeoutError should implement the standard library's `net.Error`.
++//
++// For example, using smux to implement net.Listener and work with http.Server, the keep-alive connection (*smux.Stream) will be unexpectedly closed.
++// For more details, see https://github.com/xtaci/smux/pull/99.
++type timeoutError struct{}
++
++func (timeoutError) Error() string   { return "timeout" }
++func (timeoutError) Temporary() bool { return true }
++func (timeoutError) Timeout() bool   { return true }
++
++var (
++	ErrInvalidProtocol           = errors.New("invalid protocol")
++	ErrConsumed                  = errors.New("peer consumed more than sent")
++	ErrGoAway                    = errors.New("stream id overflows, should start a new connection")
++	ErrTimeout         net.Error = &timeoutError{}
++	ErrWouldBlock                = errors.New("operation would block on IO")
++)
++
++// writeRequest represents a request to write a frame
++type writeRequest struct {
++	class  CLASSID
++	frame  Frame
++	seq    uint32
++	result chan writeResult
++}
++
++// writeResult represents the result of a write request
++type writeResult struct {
++	n   int
++	err error
++}
++
++// Session defines a multiplexed connection for streams
++type Session struct {
++	conn io.ReadWriteCloser
++
++	config           *Config
++	goAway           int32  // flag id exhausted
++	nextStreamID     uint32 // next stream identifier
++	nextStreamIDLock sync.Mutex
++
++	bucket       int32         // token bucket
++	bucketNotify chan struct{} // used for waiting for tokens
++
++	streams    map[uint32]*stream // all streams in this session
++	streamLock sync.Mutex         // locks streams
++
++	die     chan struct{} // flag session has died
++	dieOnce sync.Once
++
++	// socket error handling
++	socketReadError      atomic.Value
++	socketWriteError     atomic.Value
++	chSocketReadError    chan struct{}
++	chSocketWriteError   chan struct{}
++	socketReadErrorOnce  sync.Once
++	socketWriteErrorOnce sync.Once
++
++	// smux protocol errors
++	protoError     atomic.Value
++	chProtoError   chan struct{}
++	protoErrorOnce sync.Once
++
++	chAccepts chan *stream
++
++	sessionIsActive int32        // flag session is active
++	acceptDeadline  atomic.Value // deadline for Accept()
++
++	requestID        uint32            // Monotonic increasing write request ID
++	shaper           chan writeRequest // a shaper for writing
++	sq               *shaperQueue
++	chShaperPending  chan struct{}
++	chShaperConsumed chan struct{}
++}
++
++func newSession(config *Config, conn io.ReadWriteCloser, client bool) *Session {
++	s := new(Session)
++	s.die = make(chan struct{})
++	s.conn = conn
++	s.config = config
++	s.streams = make(map[uint32]*stream)
++	s.chAccepts = make(chan *stream, defaultAcceptBacklog)
++	s.bucket = int32(config.MaxReceiveBuffer)
++	s.bucketNotify = make(chan struct{}, 1)
++	s.shaper = make(chan writeRequest, maxShaperSize)
++	s.chSocketReadError = make(chan struct{})
++	s.chSocketWriteError = make(chan struct{})
++	s.chProtoError = make(chan struct{})
++	s.chShaperPending = make(chan struct{}, 1)
++	s.chShaperConsumed = make(chan struct{}, 1)
++	s.sq = NewShaperQueue()
++
++	if client {
++		s.nextStreamID = 1
++	} else {
++		s.nextStreamID = 0
++	}
++
++	go s.shaperLoop()
++	go s.recvLoop()
++	go s.sendLoop()
++	if !config.KeepAliveDisabled {
++		go s.keepalive()
++	}
++	return s
++}
++
++// OpenStream is used to create a new stream
++func (s *Session) OpenStream() (*Stream, error) {
++	if s.IsClosed() {
++		return nil, io.ErrClosedPipe
++	}
++
++	// generate stream id
++	s.nextStreamIDLock.Lock()
++	if s.goAway > 0 {
++		s.nextStreamIDLock.Unlock()
++		return nil, ErrGoAway
++	}
++
++	// check for stream id overflow
++	if s.nextStreamID+2 < s.nextStreamID {
++		s.goAway = 1
++		s.nextStreamIDLock.Unlock()
++		return nil, ErrGoAway
++	}
++
++	// allocate next stream id
++	s.nextStreamID += 2
++	sid := s.nextStreamID
++	s.nextStreamIDLock.Unlock()
++
++	stream := newStream(sid, s.config.MaxFrameSize, s)
++
++	if _, err := s.writeControlFrame(newFrame(byte(s.config.Version), cmdSYN, sid)); err != nil {
++		return nil, err
++	}
++
++	s.streamLock.Lock()
++	defer s.streamLock.Unlock()
++	select {
++	case <-s.chSocketReadError:
++		return nil, s.socketReadError.Load().(error)
++	case <-s.chSocketWriteError:
++		return nil, s.socketWriteError.Load().(error)
++	case <-s.die:
++		return nil, io.ErrClosedPipe
++	default:
++		s.streams[sid] = stream
++		wrapper := &Stream{stream: stream}
++		// NOTE(x): disabled finalizer for issue #997
++		/*
++			runtime.SetFinalizer(wrapper, func(s *Stream) {
++				s.Close()
++			})
++		*/
++		return wrapper, nil
++	}
++}
++
++// Open returns a generic ReadWriteCloser
++func (s *Session) Open() (io.ReadWriteCloser, error) {
++	return s.OpenStream()
++}
++
++// AcceptStream is used to block until the next available stream
++// is ready to be accepted.
++func (s *Session) AcceptStream() (*Stream, error) {
++	var deadline <-chan time.Time
++	if d, ok := s.acceptDeadline.Load().(time.Time); ok && !d.IsZero() {
++		timer := time.NewTimer(time.Until(d))
++		defer timer.Stop()
++		deadline = timer.C
++	}
++
++	select {
++	case stream := <-s.chAccepts:
++		wrapper := &Stream{stream: stream}
++		runtime.SetFinalizer(wrapper, func(s *Stream) {
++			s.Close()
++		})
++		return wrapper, nil
++	case <-deadline:
++		return nil, ErrTimeout
++	case <-s.chSocketReadError:
++		return nil, s.socketReadError.Load().(error)
++	case <-s.chProtoError:
++		return nil, s.protoError.Load().(error)
++	case <-s.die:
++		return nil, io.ErrClosedPipe
++	}
++}
++
++// Accept Returns a generic ReadWriteCloser instead of smux.Stream
++func (s *Session) Accept() (io.ReadWriteCloser, error) {
++	return s.AcceptStream()
++}
++
++// Close is used to close the session and all streams.
++func (s *Session) Close() error {
++	var once bool
++	s.dieOnce.Do(func() {
++		close(s.die)
++		once = true
++	})
++
++	if !once {
++		return io.ErrClosedPipe
++	}
++
++	s.streamLock.Lock()
++	for k := range s.streams {
++		s.streams[k].sessionClose()
++	}
++	s.streamLock.Unlock()
++	return s.conn.Close()
++}
++
++// CloseChan can be used by someone who wants to be notified immediately when this
++// session is closed
++func (s *Session) CloseChan() <-chan struct{} {
++	return s.die
++}
++
++// notifyBucket notifies recvLoop that bucket is available
++func (s *Session) notifyBucket() {
++	select {
++	case s.bucketNotify <- struct{}{}:
++	default:
++	}
++}
++
++func (s *Session) notifyReadError(err error) {
++	s.socketReadErrorOnce.Do(func() {
++		s.socketReadError.Store(err)
++		close(s.chSocketReadError)
++	})
++}
++
++func (s *Session) notifyWriteError(err error) {
++	s.socketWriteErrorOnce.Do(func() {
++		s.socketWriteError.Store(err)
++		close(s.chSocketWriteError)
++	})
++}
++
++func (s *Session) notifyProtoError(err error) {
++	s.protoErrorOnce.Do(func() {
++		s.protoError.Store(err)
++		close(s.chProtoError)
++	})
++}
++
++// IsClosed does a safe check to see if we have shutdown
++func (s *Session) IsClosed() bool {
++	select {
++	case <-s.die:
++		return true
++	case <-s.chSocketReadError:
++		return true
++	case <-s.chSocketWriteError:
++		return true
++	case <-s.chProtoError:
++		return true
++	default:
++		return false
++	}
++}
++
++// NumStreams returns the number of currently open streams
++func (s *Session) NumStreams() int {
++	if s.IsClosed() {
++		return 0
++	}
++	s.streamLock.Lock()
++	defer s.streamLock.Unlock()
++	return len(s.streams)
++}
++
++// SetDeadline sets a deadline used by Accept* calls.
++// A zero time value disables the deadline.
++func (s *Session) SetDeadline(t time.Time) error {
++	s.acceptDeadline.Store(t)
++	return nil
++}
++
++// LocalAddr satisfies net.Conn interface
++func (s *Session) LocalAddr() net.Addr {
++	if ts, ok := s.conn.(interface {
++		LocalAddr() net.Addr
++	}); ok {
++		return ts.LocalAddr()
++	}
++	return nil
++}
++
++// RemoteAddr satisfies net.Conn interface
++func (s *Session) RemoteAddr() net.Addr {
++	if ts, ok := s.conn.(interface {
++		RemoteAddr() net.Addr
++	}); ok {
++		return ts.RemoteAddr()
++	}
++	return nil
++}
++
++// notify the session that a stream has closed
++func (s *Session) streamClosed(sid uint32) {
++	s.streamLock.Lock()
++	defer s.streamLock.Unlock()
++
++	stream, ok := s.streams[sid]
++	if !ok {
++		return
++	}
++
++	if n := stream.recycleTokens(); n > 0 {
++		// return remaining tokens to the bucket
++		if atomic.AddInt32(&s.bucket, int32(n)) > 0 {
++			s.notifyBucket()
++		}
++	}
++	delete(s.streams, sid)
++}
++
++// returnTokens is called by stream to return token after read
++func (s *Session) returnTokens(n int) {
++	if atomic.AddInt32(&s.bucket, int32(n)) > 0 {
++		s.notifyBucket()
++	}
++}
++
++// recvLoop keeps on reading from underlying connection if tokens are available
++func (s *Session) recvLoop() {
++	var hdr rawHeader
++	var updHdr updHeader
++
++	for {
++		// Wait until we have tokens or session is closed.
++		for atomic.LoadInt32(&s.bucket) <= 0 && !s.IsClosed() {
++			select {
++			case <-s.bucketNotify:
++			case <-s.die:
++				// If it returns here, Accept() and OpenStream() are unblocked with io.ErrClosedPipe,
++				// causing recvLoop to exit gracefully. If recvLoop is blocked in io.ReadFull, however,
++				// it will be unblocked by a socket read error instead.
++				return
++			}
++		}
++
++		// As long as we have tokens, try to read frames.
++		// read header first
++		_, err := io.ReadFull(s.conn, hdr[:])
++		if err != nil {
++			s.notifyReadError(err)
++			return
++		}
++
++		// Mark the session as active
++		atomic.StoreInt32(&s.sessionIsActive, 1)
++
++		// validate protocol version
++		if hdr.Version() != byte(s.config.Version) {
++			s.notifyProtoError(ErrInvalidProtocol)
++			return
++		}
++
++		// handle different command types
++		sid := hdr.StreamID()
++		switch hdr.Cmd() {
++		case cmdNOP:
++		case cmdSYN: // stream opening
++			var accepted *stream
++			s.streamLock.Lock()
++			if _, ok := s.streams[sid]; !ok {
++				stream := newStream(sid, s.config.MaxFrameSize, s)
++				s.streams[sid] = stream
++				accepted = stream
++			}
++			s.streamLock.Unlock()
++
++			if accepted != nil {
++				select {
++				case s.chAccepts <- accepted:
++				case <-s.die:
++				}
++			}
++
++		case cmdFIN: // stream closing
++			s.streamLock.Lock()
++			if stream, ok := s.streams[sid]; ok {
++				stream.fin() // fin unblocks the readers and writers
++			}
++			s.streamLock.Unlock()
++
++		case cmdPSH: // data frame
++			if hdr.Length() == 0 {
++				continue
++			}
++
++			// read payload from the underlying connection
++			pNewbuf := defaultAllocator.Get(int(hdr.Length()))
++			written, err := io.ReadFull(s.conn, *pNewbuf)
++			if err != nil {
++				s.notifyReadError(err)
++
++				// recycle the buffer immediately.
++				defaultAllocator.Put(pNewbuf)
++				return
++			}
++
++			// push data to the corresponding stream
++			s.streamLock.Lock()
++			if stream, ok := s.streams[sid]; ok {
++				stream.pushBytes(pNewbuf)
++				// deduct tokens from the bucket
++				atomic.AddInt32(&s.bucket, -int32(written))
++				stream.wakeupReader()
++			} else {
++				// data directed to a missing/closed stream, recycle the buffer immediately.
++				defaultAllocator.Put(pNewbuf)
++			}
++			s.streamLock.Unlock()
++
++		case cmdUPD: // a window update signal
++			_, err := io.ReadFull(s.conn, updHdr[:])
++			if err != nil {
++				s.notifyReadError(err)
++				return
++			}
++
++			// update the window size for the corresponding stream
++			s.streamLock.Lock()
++			if stream, ok := s.streams[sid]; ok {
++				stream.update(updHdr.Consumed(), updHdr.Window())
++			}
++			s.streamLock.Unlock()
++
++		default:
++			s.notifyProtoError(ErrInvalidProtocol)
++			return
++		}
++	}
++}
++
++// keepalive sends NOP frames periodically to keep the connection alive
++func (s *Session) keepalive() {
++	tickerPing := time.NewTicker(s.config.KeepAliveInterval)
++	tickerTimeout := time.NewTicker(s.config.KeepAliveTimeout)
++	defer tickerPing.Stop()
++	defer tickerTimeout.Stop()
++	for {
++		select {
++		case <-tickerPing.C:
++			s.writeFrameInternal(newFrame(byte(s.config.Version), cmdNOP, 0), tickerPing.C, CLSCTRL)
++			s.notifyBucket() // force a wakeup signal to the recvLoop
++		case <-tickerTimeout.C:
++			if !atomic.CompareAndSwapInt32(&s.sessionIsActive, 1, 0) {
++				// recvLoop may block while bucket is 0, in this case,
++				// session should not be closed.
++				if atomic.LoadInt32(&s.bucket) > 0 {
++					s.Close()
++					return
++				}
++			}
++		case <-s.die:
++			return
++		}
++	}
++}
++
++// shaperLoop implements a priority queue and bandwidth shaping for write requests.
++// Eg: Control messages are prioritized over data messages, and shaper tries
++// it's best to keep fair bandwidth among streams.
++func (s *Session) shaperLoop() {
++	chShaper := s.shaper
++
++	for {
++		select {
++		case <-s.die:
++			return
++		case r := <-chShaper:
++			s.sq.Push(r)
++			// notify sendLoop there are pending requests
++			if len(chShaper) == 0 || s.sq.Len() > minShaperNotifySize {
++				s.notifyShaperPending()
++			}
++
++			if s.sq.Len() >= maxShaperSize {
++				// stop accepting new requests temporarily if shaper queue is full
++				chShaper = nil
++			}
++		case <-s.chShaperConsumed:
++			// re-enable shaper channel
++			chShaper = s.shaper
++		}
++	}
++}
++
++// notifyShaperPending notifies sendLoop that there are pending requests
++func (s *Session) notifyShaperPending() {
++	select {
++	case s.chShaperPending <- struct{}{}:
++	default:
++	}
++}
++
++// notifyShaperConsumed notifies when shaper queue is being consumed
++func (s *Session) notifyShaperConsumed() {
++	select {
++	case s.chShaperConsumed <- struct{}{}:
++	default:
++	}
++}
++
++type WriteBuffers interface {
++	WriteBuffers(v [][]byte) (n int, err error)
++}
++
++func createWriteBuffers(conn interface{}) (WriteBuffers, bool) {
++	if bw, ok := conn.(WriteBuffers); ok {
++		return bw, true
++	}
++	if bw, ok := bufio.CreateVectorisedWriter(conn); ok {
++		return singWriteBuffers{bw}, true
++	}
++	return nil, false
++}
++
++type singWriteBuffers struct {
++	network.VectorisedWriter
++}
++
++func (s singWriteBuffers) WriteBuffers(vec [][]byte) (n int, err error) {
++	return bufio.WriteVectorised(s.VectorisedWriter, vec)
++}
++
++// sendLoop sends frames over the underlying connection
++func (s *Session) sendLoop() {
++	var buf []byte
++	var n int
++	var err error
++	var vec [][]byte // vector for writeBuffers
++
++	bw, ok := createWriteBuffers(s.conn)
++
++	if ok {
++		buf = make([]byte, headerSize)
++		vec = make([][]byte, 2)
++	} else {
++		buf = make([]byte, (1<<16)+headerSize)
++	}
++
++EVENT_LOOP:
++	for {
++		select {
++		case <-s.die:
++			return
++		case <-s.chShaperPending:
++			for {
++				request, ok := s.sq.Pop()
++				if !ok {
++					// notify shaperLoop to accept new requests
++					s.notifyShaperConsumed()
++					goto EVENT_LOOP
++				}
++
++				buf[0] = request.frame.ver
++				buf[1] = request.frame.cmd
++				binary.LittleEndian.PutUint16(buf[2:], uint16(len(request.frame.data)))
++				binary.LittleEndian.PutUint32(buf[4:], request.frame.sid)
++
++				// support for scatter-gather I/O
++				if len(vec) > 0 {
++					vec[0] = buf[:headerSize]
++					vec[1] = request.frame.data
++					n, err = bw.WriteBuffers(vec)
++				} else {
++					copy(buf[headerSize:], request.frame.data)
++					n, err = s.conn.Write(buf[:headerSize+len(request.frame.data)])
++				}
++
++				n -= headerSize
++				if n < 0 {
++					n = 0
++				}
++
++				result := writeResult{
++					n:   n,
++					err: err,
++				}
++
++				request.result <- result
++				close(request.result)
++
++				// store conn error
++				if err != nil {
++					s.notifyWriteError(err)
++					return
++				}
++			}
++		}
++	}
++}
++
++// writeControlFrame writes the control frame to the underlying connection
++// and returns the number of bytes written if successful
++func (s *Session) writeControlFrame(f Frame) (n int, err error) {
++	timer := time.NewTimer(openCloseTimeout)
++	defer timer.Stop()
++
++	return s.writeFrameInternal(f, timer.C, CLSCTRL)
++}
++
++// internal writeFrame version to support deadline used in keepalive
++func (s *Session) writeFrameInternal(f Frame, deadline <-chan time.Time, class CLASSID) (int, error) {
++	// Own f.data before enqueueing: after this returns the caller may reuse or
++	// mutate its buffer, even when an early die/socketError/deadline return
++	// leaves the request queued. Copy every nonempty payload, not just cmdPSH.
++	if len(f.data) > 0 {
++		data := make([]byte, len(f.data))
++		copy(data, f.data)
++		f.data = data
++	}
++	req := writeRequest{
++		class:  class,
++		frame:  f,
++		seq:    atomic.AddUint32(&s.requestID, 1),
++		result: make(chan writeResult, 1),
++	}
++	select {
++	case s.shaper <- req:
++	case <-s.die:
++		return 0, io.ErrClosedPipe
++	case <-s.chSocketWriteError:
++		return 0, s.socketWriteError.Load().(error)
++	case <-deadline:
++		return 0, ErrTimeout
++	}
++
++	select {
++	case result := <-req.result:
++		return result.n, result.err
++	case <-s.die:
++		return 0, io.ErrClosedPipe
++	case <-s.chSocketWriteError:
++		return 0, s.socketWriteError.Load().(error)
++	case <-deadline:
++		return 0, ErrTimeout
++	}
++}
+diff --git a/third_party/smux/shaper.go b/third_party/smux/shaper.go
+new file mode 100644
+index 0000000..b53fb88
+--- /dev/null
++++ b/third_party/smux/shaper.go
+@@ -0,0 +1,172 @@
++// MIT License
++//
++// Copyright (c) 2016-2017 xtaci
++//
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files (the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions:
++//
++// The above copyright notice and this permission notice shall be included in all
++// copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++// SOFTWARE.
++
++package smux
++
++import (
++	"container/heap"
++	"container/list"
++	"sync"
++)
++
++// _itimediff returns the time difference between two uint32 values.
++// The result is a signed 32-bit integer representing the difference between 'later' and 'earlier'.
++func _itimediff(later, earlier uint32) int32 {
++	return (int32)(later - earlier)
++}
++
++// shaperHeap is a min-heap of writeRequest.
++// It orders writeRequests by class first, then by sequence number within the same class.
++type shaperHeap []writeRequest
++
++func (h shaperHeap) Len() int { return len(h) }
++
++// Less determines the ordering of elements in the heap.
++// Requests are ordered by their class first. If two requests have the same class,
++// they are ordered by their sequence numbers.
++func (h shaperHeap) Less(i, j int) bool {
++	if h[i].class != h[j].class {
++		return h[i].class < h[j].class
++	}
++	return _itimediff(h[j].seq, h[i].seq) > 0
++}
++
++func (h shaperHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
++func (h *shaperHeap) Push(x any)   { *h = append(*h, x.(writeRequest)) }
++
++func (h *shaperHeap) Pop() any {
++	old := *h
++	n := len(old)
++	x := old[n-1]
++	old[n-1] = writeRequest{} // avoid memory leak
++	*h = old[0 : n-1]
++	return x
++}
++
++// shaperQueue manages multiple streams of writeRequests using a round-robin scheduling algorithm.
++type shaperQueue struct {
++	streams map[uint32]*shaperHeap
++	rrList  *list.List    // list of sid (RR queue)
++	next    *list.Element // next node to pop
++	count   int
++	mu      sync.Mutex
++}
++
++func NewShaperQueue() *shaperQueue {
++	return &shaperQueue{
++		streams: make(map[uint32]*shaperHeap),
++		rrList:  list.New(),
++	}
++}
++
++// Push adds a writeRequest to the shaperQueue.
++func (sq *shaperQueue) Push(req writeRequest) {
++	sq.mu.Lock()
++	defer sq.mu.Unlock()
++
++	// create heap for the stream if not exists.
++	sid := req.frame.sid
++	if _, ok := sq.streams[sid]; !ok {
++		sq.streams[sid] = new(shaperHeap)
++		elem := sq.rrList.PushBack(sid)
++		if sq.next == nil {
++			sq.next = elem
++		}
++	}
++
++	// push the request into the corresponding stream heap.
++	h := sq.streams[sid]
++	heap.Push(h, req)
++	sq.count++
++}
++
++// Pop uses Round Robin to pop writeRequests from the shaperQueue.
++func (sq *shaperQueue) Pop() (req writeRequest, ok bool) {
++	sq.mu.Lock()
++	defer sq.mu.Unlock()
++
++	// if there are no streams, return false
++	if sq.next == nil || sq.count == 0 {
++		return writeRequest{}, false
++	}
++
++	// get the starting index for round-robin.
++	start := sq.next
++	current := start
++
++	// loop through all streams in a round-robin manner
++	for {
++		sid := current.Value.(uint32)
++		h := sq.streams[sid]
++
++		if h.Len() > 0 {
++			// pop the top request from the heap
++			req := heap.Pop(h).(writeRequest)
++			sq.count--
++
++			// update next pointer for round-robin
++			next := current.Next()
++			if next == nil {
++				next = sq.rrList.Front()
++			}
++			sq.next = next
++
++			// If the heap is empty after popping, delete it.
++			if h.Len() == 0 {
++				delete(sq.streams, sid)
++				sq.rrList.Remove(current)
++				// if a list has only one element, then current->next will point to itself,
++				// so after removing current, we need to set next to nil.
++				if sq.rrList.Len() == 0 {
++					sq.next = nil
++				}
++			}
++			return req, true
++		}
++
++		// move to next
++		current = current.Next()
++		if current == nil {
++			current = sq.rrList.Front()
++		}
++		if current == start { // full loop: no packets
++			break
++		}
++	}
++
++	// no requests found in any stream
++	return writeRequest{}, false
++}
++
++// IsEmpty checks if the shaperQueue is empty.
++func (sq *shaperQueue) IsEmpty() bool {
++	sq.mu.Lock()
++	defer sq.mu.Unlock()
++	return sq.count == 0
++}
++
++// Len returns the total number of writeRequests in the shaperQueue.
++func (sq *shaperQueue) Len() int {
++	sq.mu.Lock()
++	defer sq.mu.Unlock()
++	return sq.count
++}
+diff --git a/third_party/smux/stream.go b/third_party/smux/stream.go
+new file mode 100644
+index 0000000..ede72f2
+--- /dev/null
++++ b/third_party/smux/stream.go
+@@ -0,0 +1,700 @@
++// MIT License
++//
++// Copyright (c) 2016-2017 xtaci
++//
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files (the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions:
++//
++// The above copyright notice and this permission notice shall be included in all
++// copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++// SOFTWARE.
++
++package smux
++
++import (
++	"encoding/binary"
++	"io"
++	"net"
++	"sync"
++	"sync/atomic"
++	"time"
++)
++
++// wrapper for GC
++type Stream struct {
++	*stream
++}
++
++// Stream implements net.Conn
++type stream struct {
++	id   uint32 // Stream identifier
++	sess *Session
++
++	buffers [][]byte  // slice of buffers holding ordered incoming data
++	heads   []*[]byte // slice heads of the buffers above, kept for recycle
++
++	bufferLock sync.Mutex // Mutex to protect access to buffers
++	frameSize  int        // Maximum frame size for the stream
++
++	// wakeup channels
++	chReaderWakeup chan struct{}
++	chWriterWakeup chan struct{}
++
++	// stream closing
++	die     chan struct{}
++	dieOnce sync.Once // Ensures die channel is closed only once
++
++	// to handle FIN event(i.e. EOF)
++	chFinEvent   chan struct{}
++	finEventOnce sync.Once // Ensures chFinEvent is closed only once
++
++	// read/write deadline
++	readDeadline  atomic.Value
++	writeDeadline atomic.Value
++
++	// v2 stream fields(flow control)
++	numRead    uint32 // count num of bytes read
++	numWritten uint32 // count num of bytes written
++	incr       uint32 // bytes sent since last window update
++
++	// UPD command
++	peerConsumed uint32        // num of bytes the peer has consumed
++	peerWindow   uint32        // peer window, initialized to 256KB, updated by peer
++	chUpdate     chan struct{} // notify of remote data consuming and window update
++}
++
++// newStream initializes and returns a new Stream.
++func newStream(id uint32, frameSize int, sess *Session) *stream {
++	s := new(stream)
++	s.id = id
++	s.chReaderWakeup = make(chan struct{}, 1)
++	s.chWriterWakeup = make(chan struct{}, 1)
++	s.chUpdate = make(chan struct{}, 1)
++	s.frameSize = frameSize
++	s.sess = sess
++	s.die = make(chan struct{})
++	s.chFinEvent = make(chan struct{})
++	s.peerWindow = initialPeerWindow // set to initial window size
++
++	return s
++}
++
++// ID returns the stream's unique identifier.
++func (s *stream) ID() uint32 {
++	return s.id
++}
++
++// Read reads data from the stream into the provided buffer.
++func (s *stream) Read(b []byte) (n int, err error) {
++	for {
++		switch s.sess.config.Version {
++		case 2:
++			n, err = s.tryReadV2(b)
++		default:
++			n, err = s.tryReadV1(b)
++		}
++
++		if err != ErrWouldBlock {
++			return n, err
++		}
++
++		if ew := s.waitRead(); ew != nil {
++			return 0, ew
++		}
++	}
++}
++
++func (s *stream) tryReadV1(b []byte) (n int, err error) {
++	if len(b) == 0 {
++		return 0, nil
++	}
++
++	// A critical section to copy data from buffers to b
++	s.bufferLock.Lock()
++	if len(s.buffers) > 0 {
++		n = copy(b, s.buffers[0])
++		s.buffers[0] = s.buffers[0][n:]
++
++		// recycle buffer when fully consumed
++		if len(s.buffers[0]) == 0 {
++			s.buffers[0] = nil
++			s.buffers = s.buffers[1:]
++			defaultAllocator.Put(s.heads[0])
++			s.heads = s.heads[1:]
++		}
++	}
++	s.bufferLock.Unlock()
++
++	// return tokens to session to allow more data to be received
++	if n > 0 {
++		s.sess.returnTokens(n)
++		return n, nil
++	}
++
++	// even if the stream has been closed, we try to deliver all buffered data first.
++	// only when there's no data left in buffer, we return EOF to reader.
++	select {
++	case <-s.die:
++		return 0, io.EOF
++	default:
++		return 0, ErrWouldBlock
++	}
++}
++
++// tryReadV2 is the non-blocking version of Read for version 2 streams.
++func (s *stream) tryReadV2(b []byte) (n int, err error) {
++	if len(b) == 0 {
++		return 0, nil
++	}
++
++	var notifyConsumed uint32
++	s.bufferLock.Lock()
++	if len(s.buffers) > 0 {
++		n = copy(b, s.buffers[0])
++		s.buffers[0] = s.buffers[0][n:]
++
++		// recycle buffer when fully consumed
++		if len(s.buffers[0]) == 0 {
++			s.buffers[0] = nil
++			s.buffers = s.buffers[1:]
++			defaultAllocator.Put(s.heads[0])
++			s.heads = s.heads[1:]
++		}
++	}
++
++	// In an ideal environment:
++	// If more than half of the buffer has been consumed, send a read ACK to the peer.
++	// With the ACK round-trip time taken into account, a continuous data stream
++	// will not slow down due to waiting for ACKs, as long as the consumer
++	// continues reading data.
++	//
++	// s.numRead == n indicates that this is the initial read.
++	s.numRead += uint32(n)
++	s.incr += uint32(n)
++
++	// send window update if the increased bytes exceed half of the buffer size
++	// or this is the initial read.
++	if s.incr >= uint32(s.sess.config.MaxStreamBuffer/2) || s.numRead == uint32(n) {
++		notifyConsumed = s.numRead
++		s.incr = 0 // reset incr counter
++	}
++	s.bufferLock.Unlock()
++
++	if n > 0 {
++		s.sess.returnTokens(n)
++
++		// send window update if necessary
++		if notifyConsumed > 0 {
++			return n, s.sendWindowUpdate(notifyConsumed)
++		}
++		return n, nil
++	}
++
++	select {
++	case <-s.die:
++		return 0, io.EOF
++	default:
++		return 0, ErrWouldBlock
++	}
++}
++
++// WriteTo implements io.WriteTo
++// WriteTo writes data to w until there's no more data to write or when an error occurs.
++// The return value n is the number of bytes written. Any error encountered during the write is also returned.
++// WriteTo calls Write in a loop until there is no more data to write or when an error occurs.
++// If the underlying stream is a v2 stream, it will send window update to peer when necessary.
++// If the underlying stream is a v1 stream, it will not send window update to peer.
++func (s *stream) WriteTo(w io.Writer) (n int64, err error) {
++	switch s.sess.config.Version {
++	case 2:
++		return s.writeToV2(w)
++	default:
++		return s.writeToV1(w)
++	}
++}
++
++// check comments in WriteTo
++func (s *stream) writeToV1(w io.Writer) (n int64, err error) {
++	for {
++		var buf []byte
++		var head *[]byte
++
++		// get the next buffer to write
++		s.bufferLock.Lock()
++		if len(s.buffers) > 0 {
++			buf = s.buffers[0]
++			head = s.heads[0]
++			s.buffers = s.buffers[1:]
++			s.heads = s.heads[1:]
++		}
++		s.bufferLock.Unlock()
++
++		// write the buffer to w
++		if buf != nil {
++			nw, ew := w.Write(buf)
++			// NOTE: WriteTo is a reader, so we need to return tokens here
++			s.sess.returnTokens(len(buf))
++			defaultAllocator.Put(head)
++			if nw > 0 {
++				n += int64(nw)
++			}
++
++			if ew != nil {
++				return n, ew
++			}
++		} else if ew := s.waitRead(); ew != nil {
++			return n, ew
++		}
++	}
++}
++
++// check comments in WriteTo
++func (s *stream) writeToV2(w io.Writer) (n int64, err error) {
++	for {
++		var notifyConsumed uint32
++		var buf []byte
++		var head *[]byte
++
++		// get the next buffer to write
++		s.bufferLock.Lock()
++		if len(s.buffers) > 0 {
++			buf = s.buffers[0]
++			head = s.heads[0]
++			s.buffers = s.buffers[1:]
++			s.heads = s.heads[1:]
++		}
++
++		// in v2, we need to track the number of bytes read
++		var bufLen uint32
++		if buf != nil {
++			bufLen = uint32(len(buf))
++		}
++		s.numRead += bufLen
++		s.incr += bufLen
++
++		// send window update if the increased bytes exceed half of the buffer size
++		if s.incr >= uint32(s.sess.config.MaxStreamBuffer/2) || s.numRead == bufLen {
++			notifyConsumed = s.numRead
++			s.incr = 0
++		}
++		s.bufferLock.Unlock()
++
++		// same as v1, write the buffer to w
++		if buf != nil {
++			nw, ew := w.Write(buf)
++			// NOTE: WriteTo is a reader, so we need to return tokens here
++			s.sess.returnTokens(len(buf))
++			defaultAllocator.Put(head)
++			if nw > 0 {
++				n += int64(nw)
++			}
++
++			if ew != nil {
++				return n, ew
++			}
++
++			// send window update
++			if notifyConsumed > 0 {
++				if err := s.sendWindowUpdate(notifyConsumed); err != nil {
++					return n, err
++				}
++			}
++		} else if ew := s.waitRead(); ew != nil {
++			return n, ew
++		}
++	}
++}
++
++// sendWindowUpdate sends a window update command to the peer.
++func (s *stream) sendWindowUpdate(consumed uint32) error {
++	var timer *time.Timer
++	var deadline <-chan time.Time
++	if d, ok := s.readDeadline.Load().(time.Time); ok && !d.IsZero() {
++		timer = time.NewTimer(time.Until(d))
++		defer timer.Stop()
++		deadline = timer.C
++	}
++
++	frame := newFrame(byte(s.sess.config.Version), cmdUPD, s.id)
++	var hdr updHeader
++	binary.LittleEndian.PutUint32(hdr[:], consumed)
++	binary.LittleEndian.PutUint32(hdr[4:], uint32(s.sess.config.MaxStreamBuffer))
++	frame.data = hdr[:]
++	_, err := s.sess.writeFrameInternal(frame, deadline, CLSCTRL) // <-- NOTE(x): use control channel
++	return err
++}
++
++// waitRead blocks until a read event occurs or a deadline is reached.
++func (s *stream) waitRead() error {
++	var timer *time.Timer
++	var deadline <-chan time.Time
++	if d, ok := s.readDeadline.Load().(time.Time); ok && !d.IsZero() {
++		timer = time.NewTimer(time.Until(d))
++		defer timer.Stop()
++		deadline = timer.C
++	}
++
++	select {
++	case <-s.chReaderWakeup: // notify some data has arrived, or closed
++		return nil
++	case <-s.chFinEvent:
++		// BUGFIX(xtaci): Fix for https://github.com/xtaci/smux/issues/82
++		s.bufferLock.Lock()
++		defer s.bufferLock.Unlock()
++		if len(s.buffers) > 0 {
++			return nil
++		}
++		return io.EOF
++	case <-s.sess.chSocketReadError:
++		return s.sess.socketReadError.Load().(error)
++	case <-s.sess.chProtoError:
++		return s.sess.protoError.Load().(error)
++	case <-deadline:
++		return ErrTimeout
++	case <-s.die:
++		return io.ErrClosedPipe
++	}
++
++}
++
++// Write implements net.Conn
++//
++// Note that the behavior when multiple goroutines write concurrently is not deterministic,
++// frames may interleave in random way.
++func (s *stream) Write(b []byte) (n int, err error) {
++	switch s.sess.config.Version {
++	case 2:
++		return s.writeV2(b)
++	default:
++		return s.writeV1(b)
++	}
++}
++
++// writeV1 writes data to the stream for version 1 streams.
++func (s *stream) writeV1(b []byte) (n int, err error) {
++	// check empty input
++	if len(b) == 0 {
++		return 0, nil
++	}
++
++	// check if stream has closed
++	select {
++	case <-s.chFinEvent: // passive closing
++		return 0, io.EOF
++	case <-s.die:
++		return 0, io.ErrClosedPipe
++	default:
++	}
++
++	// create write deadline timer
++	var deadline <-chan time.Time
++	if d, ok := s.writeDeadline.Load().(time.Time); ok && !d.IsZero() {
++		timer := time.NewTimer(time.Until(d))
++		defer timer.Stop()
++		deadline = timer.C
++	}
++
++	// frame split and transmit
++	sent := 0
++	frame := newFrame(byte(s.sess.config.Version), cmdPSH, s.id)
++	for len(b) > 0 {
++		size := len(b)
++		if size > s.frameSize {
++			size = s.frameSize
++		}
++
++		frame.data = b[:size]
++		n, err := s.sess.writeFrameInternal(frame, deadline, CLSDATA)
++		atomic.AddUint32(&s.numWritten, uint32(size))
++		sent += n
++		if err != nil {
++			return sent, err
++		}
++
++		b = b[size:]
++	}
++
++	return sent, nil
++}
++
++// writeV2 writes data to the stream for version 2 streams.
++func (s *stream) writeV2(b []byte) (n int, err error) {
++	// check empty input
++	if len(b) == 0 {
++		return 0, nil
++	}
++
++	// check if stream has closed
++	select {
++	case <-s.chFinEvent:
++		return 0, io.EOF
++	case <-s.die:
++		return 0, io.ErrClosedPipe
++	default:
++	}
++
++	// frame split and transmit process
++	sent := 0
++	frame := newFrame(byte(s.sess.config.Version), cmdPSH, s.id)
++
++	var deadlineTimer *time.Timer
++	defer func() {
++		stopTimer(deadlineTimer)
++	}()
++
++	for {
++		deadline := (<-chan time.Time)(nil)
++		if d, ok := s.writeDeadline.Load().(time.Time); ok && !d.IsZero() {
++			dur := time.Until(d)
++			if dur < 0 {
++				dur = 0
++			}
++			if deadlineTimer == nil {
++				deadlineTimer = time.NewTimer(dur)
++			} else {
++				stopTimer(deadlineTimer)
++				deadlineTimer.Reset(dur)
++			}
++			deadline = deadlineTimer.C
++		} else if deadlineTimer != nil {
++			stopTimer(deadlineTimer)
++			deadlineTimer = nil
++		}
++
++		// per stream sliding window control
++		// [.... [consumed... numWritten] ... win... ]
++		// [.... [consumed...................+rmtwnd]]
++		// note:
++		// even if uint32 overflow, this math still works:
++		// eg1: uint32(0) - uint32(math.MaxUint32) = 1
++		// eg2: int32(uint32(0) - uint32(1)) = -1
++		//
++		// basicially, you can take it as a MODULAR ARITHMETIC
++		inflight := int32(atomic.LoadUint32(&s.numWritten) - atomic.LoadUint32(&s.peerConsumed))
++		if inflight < 0 { // security check for malformed data
++			return 0, ErrConsumed
++		}
++
++		// make sure you understand 'win' is calculated in modular arithmetic(2^32(4GB))
++		win := int32(atomic.LoadUint32(&s.peerWindow)) - inflight
++
++		if win > 0 {
++			// determine how many bytes to send
++			n := len(b)
++			if n > int(win) {
++				n = int(win)
++			}
++
++			// frame split and transmit
++			bts := b[:n]
++			for len(bts) > 0 {
++				// splitting frame
++				size := len(bts)
++				if size > s.frameSize {
++					size = s.frameSize
++				}
++				frame.data = bts[:size]
++
++				// transmit of frame
++				nw, err := s.sess.writeFrameInternal(frame, deadline, CLSDATA)
++				atomic.AddUint32(&s.numWritten, uint32(size))
++				sent += nw
++				if err != nil {
++					return sent, err
++				}
++
++				bts = bts[size:]
++			}
++
++			b = b[n:]
++		}
++
++		// all data has been sent
++		if len(b) <= 0 {
++			return sent, nil
++		}
++
++		// If there is remaining data to be sent,
++		// wait until the stream is closed, the window changes, or the deadline is reached.
++		// This blocking behavior propagates flow control back to the upper layer (backpressure).
++		select {
++		case <-s.chWriterWakeup: // wakeup
++		case <-s.chFinEvent:
++			return 0, io.EOF
++		case <-s.die:
++			return sent, io.ErrClosedPipe
++		case <-deadline:
++			return sent, ErrTimeout
++		case <-s.sess.chSocketWriteError:
++			return sent, s.sess.socketWriteError.Load().(error)
++		case <-s.chUpdate: // notify of remote data consuming and window update
++			continue
++		}
++	}
++}
++
++// Close implements net.Conn
++func (s *stream) Close() error {
++	var once bool
++	s.dieOnce.Do(func() {
++		close(s.die)
++		once = true
++	})
++
++	if !once {
++		return io.ErrClosedPipe
++	}
++
++	// send FIN in order
++	f := newFrame(byte(s.sess.config.Version), cmdFIN, s.id)
++
++	timer := time.NewTimer(openCloseTimeout)
++	defer timer.Stop()
++
++	_, err := s.sess.writeFrameInternal(f, timer.C, CLSDATA) // NOTE(x): use data channel, EOF as data.
++	s.sess.streamClosed(s.id)
++	return err
++}
++
++// GetDieCh returns a readonly chan which can be readable
++// when the stream is to be closed.
++func (s *stream) GetDieCh() <-chan struct{} {
++	return s.die
++}
++
++// SetReadDeadline sets the read deadline as defined by
++// net.Conn.SetReadDeadline.
++// A zero time value disables the deadline.
++func (s *stream) SetReadDeadline(t time.Time) error {
++	s.readDeadline.Store(t)
++	s.wakeupReader()
++	return nil
++}
++
++// SetWriteDeadline sets the write deadline as defined by
++// net.Conn.SetWriteDeadline.
++// A zero time value disables the deadline.
++func (s *stream) SetWriteDeadline(t time.Time) error {
++	s.writeDeadline.Store(t)
++	s.wakeupWriter()
++	return nil
++}
++
++// SetDeadline sets both read and write deadlines as defined by
++// net.Conn.SetDeadline.
++// A zero time value disables the deadlines.
++func (s *stream) SetDeadline(t time.Time) error {
++	if err := s.SetReadDeadline(t); err != nil {
++		return err
++	}
++	if err := s.SetWriteDeadline(t); err != nil {
++		return err
++	}
++	return nil
++}
++
++// session closes
++func (s *stream) sessionClose() { s.dieOnce.Do(func() { close(s.die) }) }
++
++// LocalAddr satisfies net.Conn interface
++func (s *stream) LocalAddr() net.Addr {
++	if ts, ok := s.sess.conn.(interface {
++		LocalAddr() net.Addr
++	}); ok {
++		return ts.LocalAddr()
++	}
++	return nil
++}
++
++// RemoteAddr satisfies net.Conn interface
++func (s *stream) RemoteAddr() net.Addr {
++	if ts, ok := s.sess.conn.(interface {
++		RemoteAddr() net.Addr
++	}); ok {
++		return ts.RemoteAddr()
++	}
++	return nil
++}
++
++// pushBytes append buf to buffers
++func (s *stream) pushBytes(pbuf *[]byte) {
++	s.bufferLock.Lock()
++	defer s.bufferLock.Unlock()
++
++	s.buffers = append(s.buffers, *pbuf)
++	s.heads = append(s.heads, pbuf)
++}
++
++// recycleTokens transform remaining bytes to tokens(will truncate buffer)
++func (s *stream) recycleTokens() (n int) {
++	s.bufferLock.Lock()
++	defer s.bufferLock.Unlock()
++
++	for k := range s.buffers {
++		n += len(s.buffers[k])
++		defaultAllocator.Put(s.heads[k])
++	}
++	s.buffers = nil
++	s.heads = nil
++	return
++}
++
++// wakeupReader notifies read process
++func (s *stream) wakeupReader() {
++	select {
++	case s.chReaderWakeup <- struct{}{}:
++	default:
++	}
++}
++
++// wakeupWriter notifies write process
++func (s *stream) wakeupWriter() {
++	select {
++	case s.chWriterWakeup <- struct{}{}:
++	default:
++	}
++}
++
++// update command
++func (s *stream) update(consumed uint32, window uint32) {
++	// update peer consumed and window size immediately
++	atomic.StoreUint32(&s.peerConsumed, consumed)
++	atomic.StoreUint32(&s.peerWindow, window)
++
++	// notify write process
++	select {
++	case s.chUpdate <- struct{}{}:
++	default:
++	}
++}
++
++// mark this stream has been closed in protocol, i.e. receive EOF
++func (s *stream) fin() {
++	s.finEventOnce.Do(func() {
++		close(s.chFinEvent)
++	})
++}
++
++// stopTimer stops the supplied timer and drains its channel if needed.
++func stopTimer(t *time.Timer) {
++	if t == nil {
++		return
++	}
++	if !t.Stop() {
++		select {
++		case <-t.C:
++		default:
++		}
++	}
++}
+diff --git a/transport/muxcool/audit_test.go b/transport/muxcool/audit_test.go
+new file mode 100644
+index 0000000..150cbf3
+--- /dev/null
++++ b/transport/muxcool/audit_test.go
+@@ -0,0 +1,134 @@
++package muxcool
++
++import (
++	"context"
++	"errors"
++	"net"
++	"sync"
++	"testing"
++	"time"
++)
++
++// Probe 1: a carrier created for a caller that cancels while the dial is in
++// flight stays in the pool with zero sessions and no idle timer.
++func TestAuditCarrierLeakWhenInitiatorCancelsDuringDial(t *testing.T) {
++	dialer := newBlockingCarrierDialer()
++	options := testPoolOptions()
++	options.IdleTimeout = 20 * time.Millisecond
++	pool := NewPool(dialer.dial, options)
++	t.Cleanup(func() { _ = pool.Close() })
++
++	ctx, cancel := context.WithCancel(context.Background())
++	go func() {
++		<-dialer.started
++		cancel()
++	}()
++	if _, err := pool.DialContext(ctx, "leak.example", 80); !errors.Is(err, context.Canceled) {
++		t.Fatalf("dial err = %v, want context.Canceled", err)
++	}
++
++	close(dialer.release) // dial now succeeds and the carrier is registered
++
++	time.Sleep(300 * time.Millisecond) // >> IdleTimeout
++
++	t.Logf("carriers after %v idle: %d, sessions: %d", 300*time.Millisecond, pool.workerCount(), pool.activeSessions())
++	if pool.workerCount() != 0 {
++		t.Fatalf("leaked %d idle carrier(s) with no idle timer", pool.workerCount())
++	}
++}
++
++// Probe 2: pool.Close racing a successful dial leaks the CarrierLimiter lease.
++func TestAuditCarrierLimiterLeaseLeakOnCloseDuringDial(t *testing.T) {
++	limiter := NewCarrierLimiter(1)
++	dialer := newBlockingCarrierDialer()
++	options := testPoolOptions()
++	options.CarrierLimiter = limiter
++	pool := NewPool(dialer.dial, options)
++
++	done := make(chan error, 1)
++	go func() {
++		_, err := pool.DialContext(context.Background(), "race.example", 80)
++		done <- err
++	}()
++	<-dialer.started
++	// Close the pool while the dial is in flight, then let the dial succeed.
++	pool.Close()
++	close(dialer.release)
++	select {
++	case <-done:
++	case <-time.After(2 * time.Second):
++		t.Fatal("DialContext did not return")
++	}
++
++	waitFor(t, func() bool {
++		limiter.mu.Lock()
++		defer limiter.mu.Unlock()
++		return limiter.used == 0
++	})
++	limiter.mu.Lock()
++	used := limiter.used
++	limiter.mu.Unlock()
++	t.Logf("limiter used after close-during-dial = %d (want 0)", used)
++}
++
++// Probe 3: does a clean carrier EOF drain queued payload for a TCP session?
++// (Expected to pass; documents the property.)
++func TestAuditCarrierEOFDeliversQueuedPayload(t *testing.T) {
++	carrier := newTestCarrier()
++	worker := newCarrierWorker(carrier, 8, 128, nil)
++	t.Cleanup(func() { worker.close(nil) })
++	conn, err := worker.openSession(context.Background(), "eof.example", 80, time.Hour)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer conn.Close()
++
++	// Enqueue a Keep data frame for session 1 then close the carrier cleanly.
++	raw, err := EncodeFrame(Frame{SessionID: 1, Status: StatusKeep, Option: OptionData, Payload: []byte("payload")})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := carrier.serverWriter.Write(raw); err != nil {
++		t.Fatal(err)
++	}
++	_ = carrier.serverWriter.Close() // clean peer FIN, read side returns io.EOF
++
++	buf := make([]byte, 16)
++	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
++	n, err := conn.Read(buf)
++	if err != nil && n == 0 {
++		t.Fatalf("read after clean EOF = %v, want queued payload", err)
++	}
++	if string(buf[:n]) != "payload" {
++		t.Fatalf("read = %q, want payload", buf[:n])
++	}
++}
++
++// Probe 4: after a remote clean End, can the caller still write without a
++// hang and observe a timely error?
++func TestAuditWriteAfterRemoteEndDoesNotHang(t *testing.T) {
++	var mu sync.Mutex
++	var written []Frame
++	owner := &recordingOwner{add: func(f Frame) { mu.Lock(); written = append(written, f); mu.Unlock() }}
++	pool := NewPool(func(context.Context) (net.Conn, error) { return nil, errors.New("unused") }, testPoolOptions())
++	_ = pool
++	conn, s := newSession(owner, 1, "x.example", 80, time.Hour)
++	defer conn.Close()
++	_ = s.deliverDecodedFrame(decodedFrame{Frame: Frame{SessionID: 1, Status: StatusEnd}})
++	buf := make([]byte, 4)
++	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
++	if _, err := conn.Read(buf); err == nil {
++		t.Fatal("expected EOF after End")
++	}
++	_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
++	if _, err := conn.Write([]byte("x")); err == nil {
++		t.Fatal("expected write error after End")
++	}
++}
++
++type recordingOwner struct {
++	add func(Frame)
++}
++
++func (o *recordingOwner) writeFrame(f Frame) error { o.add(f); return nil }
++func (o *recordingOwner) removeSession(uint16)     {}
+diff --git a/transport/muxcool/backpressure_test.go b/transport/muxcool/backpressure_test.go
+new file mode 100644
+index 0000000..c48d5ee
+--- /dev/null
++++ b/transport/muxcool/backpressure_test.go
+@@ -0,0 +1,236 @@
++package muxcool
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"io"
++	"net"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++// A TCP consumer that stops reading must not stall the carrier read loop:
++// its own bounded queue overflows, that session resets, and the siblings
++// keep receiving frames.
++func TestSlowStreamConsumerDoesNotBlockSibling(t *testing.T) {
++	carrier := newTestCarrier()
++	worker := newCarrierWorker(carrier, 8, 128, nil)
++	t.Cleanup(func() { worker.close(nil) })
++
++	slow, err := worker.openSession(context.Background(), "slow.example", 80, time.Hour)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = slow.Close() })
++	fast, err := worker.openSession(context.Background(), "fast.example", 80, time.Hour)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = fast.Close() })
++
++	payload := bytes.Repeat([]byte{0x5a}, MaxPayloadSize)
++	injected := make(chan error, 1)
++	go func() {
++		for i := 0; i < sessionDownlinkFrames*2; i++ {
++			raw, err := EncodeFrame(Frame{SessionID: 1, Status: StatusKeep, Option: OptionData, Payload: payload})
++			if err != nil {
++				injected <- err
++				return
++			}
++			if _, err := carrier.serverWriter.Write(raw); err != nil {
++				injected <- err
++				return
++			}
++		}
++		raw, err := EncodeFrame(Frame{SessionID: 2, Status: StatusKeep, Option: OptionData, Payload: []byte("fast")})
++		if err != nil {
++			injected <- err
++			return
++		}
++		_, err = carrier.serverWriter.Write(raw)
++		injected <- err
++	}()
++
++	_ = fast.SetReadDeadline(time.Now().Add(5 * time.Second))
++	got := make([]byte, len("fast"))
++	if _, err := io.ReadFull(fast, got); err != nil {
++		t.Fatalf("sibling read while another consumer stalled: %v", err)
++	}
++	if string(got) != "fast" {
++		t.Fatalf("sibling payload = %q", got)
++	}
++	if err := <-injected; err != nil {
++		t.Fatalf("inject frames: %v", err)
++	}
++
++	_ = slow.SetReadDeadline(time.Now().Add(time.Second))
++	if _, err := slow.Read(make([]byte, 1)); !errors.Is(err, ErrSessionOverflow) {
++		t.Fatalf("slow session read error = %v, want %v", err, ErrSessionOverflow)
++	}
++	if carrier.isClosed() {
++		t.Fatal("one overflowing session closed the carrier")
++	}
++	waitFor(t, func() bool { return worker.activeSessions() == 1 })
++}
++
++func TestCarrierDownlinkBudgetResetsOnlyThePushingSession(t *testing.T) {
++	carrier := newTestCarrier()
++	worker := newCarrierWorker(carrier, 8, 128, nil)
++	worker.maxBuffered.Store(300 * 1024)
++	t.Cleanup(func() { worker.close(nil) })
++
++	first, err := worker.openSession(context.Background(), "first.example", 80, time.Hour)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = first.Close() })
++	second, err := worker.openSession(context.Background(), "second.example", 80, time.Hour)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = second.Close() })
++
++	// Neither consumer reads. The first session takes 200 KiB, the second
++	// one crosses the 300 KiB carrier budget and resets; the first keeps
++	// its queued data.
++	payload := bytes.Repeat([]byte{0x11}, MaxPayloadSize)
++	frames := make([]Frame, 0, 55)
++	for i := 0; i < 25; i++ {
++		frames = append(frames, Frame{SessionID: 1, Status: StatusKeep, Option: OptionData, Payload: payload})
++	}
++	for i := 0; i < 30; i++ {
++		frames = append(frames, Frame{SessionID: 2, Status: StatusKeep, Option: OptionData, Payload: payload})
++	}
++	for _, frame := range frames {
++		carrier.inject(t, frame)
++	}
++
++	_ = second.SetReadDeadline(time.Now().Add(time.Second))
++	if _, err := second.Read(make([]byte, 1)); !errors.Is(err, ErrSessionOverflow) {
++		t.Fatalf("second session read error = %v, want %v", err, ErrSessionOverflow)
++	}
++
++	_ = first.SetReadDeadline(time.Now().Add(time.Second))
++	got := make([]byte, len(payload))
++	if _, err := io.ReadFull(first, got); err != nil {
++		t.Fatalf("first session read: %v", err)
++	}
++	if !bytes.Equal(got, payload) {
++		t.Fatal("first session payload changed")
++	}
++}
++
++func TestPacketSessionDeliversQueuedDatagramsBeforeRemoteEnd(t *testing.T) {
++	carrier := newTestCarrier()
++	worker := newCarrierWorker(carrier, 8, 128, nil)
++	t.Cleanup(func() { worker.close(nil) })
++	packetConn, err := worker.openPacketSession("8.8.8.8", 53, [8]byte{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = packetConn.Close() })
++
++	for _, payload := range []string{"one", "two"} {
++		carrier.inject(t, Frame{
++			SessionID: 1, Status: StatusKeep, Option: OptionData, Network: NetworkUDP,
++			Destination: "1.1.1.1", Port: 53, Payload: []byte(payload),
++		})
++	}
++	carrier.inject(t, Frame{SessionID: 1, Status: StatusEnd})
++
++	buffer := make([]byte, 8)
++	for _, want := range []string{"one", "two"} {
++		n, _, err := packetConn.ReadFrom(buffer)
++		if err != nil {
++			t.Fatalf("read %q: %v", want, err)
++		}
++		if string(buffer[:n]) != want {
++			t.Fatalf("datagram = %q, want %q", buffer[:n], want)
++		}
++	}
++	if _, _, err := packetConn.ReadFrom(buffer); !errors.Is(err, net.ErrClosed) {
++		t.Fatalf("read after End = %v, want net.ErrClosed", err)
++	}
++}
++
++func TestPacketSessionExpiredDeadlineWinsOverQueuedData(t *testing.T) {
++	owner := newFakeSessionOwner()
++	packetConn, session := newPacketSession(owner, 41, "deadline.example", 53, [8]byte{})
++	t.Cleanup(func() { _ = packetConn.Close() })
++
++	if err := session.deliverFrame(Frame{
++		SessionID: 41, Status: StatusKeep, Option: OptionData, Network: NetworkUDP,
++		Destination: "1.1.1.1", Port: 53, Payload: []byte("queued"),
++	}); err != nil {
++		t.Fatal(err)
++	}
++	if err := packetConn.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
++		t.Fatal(err)
++	}
++	if _, _, err := packetConn.ReadFrom(make([]byte, 8)); !isTimeout(err) {
++		t.Fatalf("ReadFrom with expired deadline = %v, want timeout", err)
++	}
++	if err := packetConn.SetReadDeadline(time.Time{}); err != nil {
++		t.Fatal(err)
++	}
++	buffer := make([]byte, 8)
++	n, _, err := packetConn.ReadFrom(buffer)
++	if err != nil || string(buffer[:n]) != "queued" {
++		t.Fatalf("ReadFrom after clearing deadline = (%q, %v)", buffer[:n], err)
++	}
++}
++
++func TestByteQueueReleasesDroppedAndSealedItems(t *testing.T) {
++	var released atomic.Int64
++	queue := newByteQueue(func(int) int { return 1 }, func(int) { released.Add(1) }, 2, 2)
++
++	for i := 0; i < 2; i++ {
++		if err := queue.push(i); err != nil {
++			t.Fatalf("push %d: %v", i, err)
++		}
++	}
++	if err := queue.push(2); !errors.Is(err, errQueueOverflow) {
++		t.Fatalf("push over budget = %v, want overflow", err)
++	}
++	if got := released.Load(); got != 1 {
++		t.Fatalf("released after overflow = %d, want 1", got)
++	}
++
++	dropped := queue.seal(true)
++	if len(dropped) != 2 {
++		t.Fatalf("seal returned %d items, want 2", len(dropped))
++	}
++	for _, item := range dropped {
++		_ = item
++	}
++	if err := queue.push(3); !errors.Is(err, errQueueClosed) {
++		t.Fatalf("push after seal = %v, want closed", err)
++	}
++	if got := released.Load(); got != 2 {
++		t.Fatalf("released after closed push = %d, want 2", got)
++	}
++	if _, err := queue.wait(nil); !errors.Is(err, errQueueClosed) {
++		t.Fatalf("wait on sealed queue = %v, want closed", err)
++	}
++}
++
++func TestByteQueueDrainsSealedItemsBeforeClosing(t *testing.T) {
++	queue := newByteQueue(func(int) int { return 1 }, func(int) {}, 8, 8)
++	for i := 0; i < 2; i++ {
++		if err := queue.push(i); err != nil {
++			t.Fatal(err)
++		}
++	}
++	queue.seal(false)
++	for i := 0; i < 2; i++ {
++		item, err := queue.wait(nil)
++		if err != nil || item != i {
++			t.Fatalf("wait %d = (%d, %v)", i, item, err)
++		}
++	}
++	if _, err := queue.wait(nil); !errors.Is(err, errQueueClosed) {
++		t.Fatalf("wait after drain = %v, want closed", err)
++	}
++}
+diff --git a/transport/muxcool/deadline_test.go b/transport/muxcool/deadline_test.go
+new file mode 100644
+index 0000000..95cbe43
+--- /dev/null
++++ b/transport/muxcool/deadline_test.go
+@@ -0,0 +1,223 @@
++package muxcool
++
++import (
++	"context"
++	"errors"
++	"net"
++	"net/netip"
++	"os"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++// writeSignalConn reports the first physical write so a test can wait until
++// a frame is actually in flight.
++type writeSignalConn struct {
++	net.Conn
++	once    sync.Once
++	entered chan struct{}
++}
++
++func (c *writeSignalConn) Write(p []byte) (int, error) {
++	c.once.Do(func() { close(c.entered) })
++	return c.Conn.Write(p)
++}
++
++func TestCarrierWriteTimeoutClosesStalledCarrier(t *testing.T) {
++	client, server := net.Pipe()
++	t.Cleanup(func() { _ = server.Close() })
++	carrier := &writeSignalConn{Conn: client, entered: make(chan struct{})}
++	worker := newCarrierWorker(carrier, 8, 128, nil)
++	worker.writeTimeout.Store(int64(20 * time.Millisecond))
++	t.Cleanup(func() { worker.close(nil) })
++
++	conn, err := worker.openSession(context.Background(), "stalled.example", 80, time.Hour)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = conn.Close() })
++
++	writeDone := make(chan error, 1)
++	go func() {
++		_, err := conn.Write([]byte("payload"))
++		writeDone <- err
++	}()
++	select {
++	case <-carrier.entered:
++	case <-time.After(time.Second):
++		t.Fatal("carrier write did not start")
++	}
++
++	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
++	start := time.Now()
++	_, err = conn.Read(make([]byte, 1))
++	if !errors.Is(err, ErrCarrierWriteTimeout) {
++		t.Fatalf("read error = %v, want %v", err, ErrCarrierWriteTimeout)
++	}
++	if elapsed := time.Since(start); elapsed > time.Second {
++		t.Fatalf("carrier timeout took %v", elapsed)
++	}
++	select {
++	case <-writeDone:
++	case <-time.After(time.Second):
++		t.Fatal("uplink write did not return after the carrier failed")
++	}
++}
++
++func TestPacketWriteDeadlineBoundsCarrierTurnWait(t *testing.T) {
++	client, server := net.Pipe()
++	t.Cleanup(func() { _ = server.Close() })
++	carrier := &writeSignalConn{Conn: client, entered: make(chan struct{})}
++	worker := newCarrierWorker(carrier, 8, 128, nil)
++	worker.writeTimeout.Store(int64(5 * time.Second))
++	t.Cleanup(func() { worker.close(nil) })
++
++	blocking, err := worker.openPacketSession("a.example", 53, [8]byte{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = blocking.Close() })
++	waiting, err := worker.openPacketSession("b.example", 53, [8]byte{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = waiting.Close() })
++
++	target := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("1.1.1.1:53"))
++	firstDone := make(chan error, 1)
++	go func() {
++		_, err := blocking.WriteTo([]byte("first"), target)
++		firstDone <- err
++	}()
++	select {
++	case <-carrier.entered:
++	case <-time.After(time.Second):
++		t.Fatal("first packet write did not reach the carrier")
++	}
++
++	if err := waiting.SetWriteDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
++		t.Fatal(err)
++	}
++	start := time.Now()
++	if _, err := waiting.WriteTo([]byte("second"), target); !errors.Is(err, os.ErrDeadlineExceeded) {
++		t.Fatalf("WriteTo while carrier turn is held = %v, want deadline exceeded", err)
++	}
++	if elapsed := time.Since(start); elapsed > time.Second {
++		t.Fatalf("deadline wait took %v", elapsed)
++	}
++	if worker.closedFast.Load() {
++		t.Fatal("a deadline while waiting for the write turn closed the carrier")
++	}
++
++	worker.close(nil)
++	select {
++	case <-firstDone:
++	case <-time.After(time.Second):
++		t.Fatal("first packet write did not unblock on carrier close")
++	}
++}
++
++func TestPacketWriteDeadlineDuringPhysicalWriteClosesCarrier(t *testing.T) {
++	client, server := net.Pipe()
++	t.Cleanup(func() { _ = server.Close() })
++	carrier := &writeSignalConn{Conn: client, entered: make(chan struct{})}
++	worker := newCarrierWorker(carrier, 8, 128, nil)
++	worker.writeTimeout.Store(int64(5 * time.Second))
++	t.Cleanup(func() { worker.close(nil) })
++
++	packetConn, err := worker.openPacketSession("deadline.example", 53, [8]byte{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = packetConn.Close() })
++
++	target := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("1.1.1.1:53"))
++	if err := packetConn.SetWriteDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := packetConn.WriteTo([]byte("stalled"), target); !errors.Is(err, ErrCarrierWriteTimeout) {
++		t.Fatalf("WriteTo = %v, want %v", err, ErrCarrierWriteTimeout)
++	}
++	waitFor(t, func() bool { return worker.closedFast.Load() })
++}
++
++func TestCarrierPartialWriteClosesCarrier(t *testing.T) {
++	writeErr := errors.New("short write")
++	conn := newPartialWriteConn(writeErr)
++	worker := newCarrierWorker(conn, 8, 128, nil)
++	t.Cleanup(func() { worker.close(nil) })
++
++	stream, err := worker.openSession(context.Background(), "partial.example", 80, time.Hour)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = stream.Close() })
++
++	if _, err := stream.Write([]byte("payload")); err != nil {
++		t.Fatalf("stream write: %v", err)
++	}
++	_ = stream.SetReadDeadline(time.Now().Add(time.Second))
++	if _, err := stream.Read(make([]byte, 1)); !errors.Is(err, writeErr) {
++		t.Fatalf("read error = %v, want %v", err, writeErr)
++	}
++	waitFor(t, func() bool { return conn.closed.Load() })
++}
++
++func TestExpiredWriteDeadlineDoesNotCloseCarrier(t *testing.T) {
++	carrier := newTestCarrier()
++	worker := newCarrierWorker(carrier, 8, 128, nil)
++	worker.writeTimeout.Store(int64(30 * time.Second))
++	t.Cleanup(func() { worker.close(nil) })
++
++	if err := worker.writeFrameDeadline(Frame{SessionID: 1, Status: StatusEnd}, time.Now().Add(-time.Second)); !errors.Is(err, os.ErrDeadlineExceeded) {
++		t.Fatalf("expired deadline write = %v, want deadline exceeded", err)
++	}
++	if worker.closedFast.Load() {
++		t.Fatal("an expired caller deadline closed the carrier")
++	}
++	if err := worker.writeFrame(Frame{SessionID: 1, Status: StatusEnd}); err != nil {
++		t.Fatalf("carrier unusable after an expired deadline: %v", err)
++	}
++}
++
++// partialWriteConn writes half a frame and reports an error, as a broken
++// carrier does; the worker must close it rather than resume mid-frame.
++type partialWriteConn struct {
++	writeErr error
++	closed   atomic.Bool
++	done     chan struct{}
++	once     sync.Once
++}
++
++func newPartialWriteConn(writeErr error) *partialWriteConn {
++	return &partialWriteConn{writeErr: writeErr, done: make(chan struct{})}
++}
++
++func (c *partialWriteConn) Read([]byte) (int, error) {
++	<-c.done
++	return 0, net.ErrClosed
++}
++
++func (c *partialWriteConn) Write(p []byte) (int, error) {
++	n := len(p) / 2
++	if n == 0 {
++		n = 1
++	}
++	return n, c.writeErr
++}
++
++func (c *partialWriteConn) Close() error {
++	c.once.Do(func() {
++		c.closed.Store(true)
++		close(c.done)
++	})
++	return nil
++}
++
++func (c *partialWriteConn) LocalAddr() net.Addr              { return muxAddr("partial") }
++func (c *partialWriteConn) RemoteAddr() net.Addr             { return muxAddr("partial") }
++func (c *partialWriteConn) SetDeadline(time.Time) error      { return nil }
++func (c *partialWriteConn) SetReadDeadline(time.Time) error  { return nil }
++func (c *partialWriteConn) SetWriteDeadline(time.Time) error { return nil }
+diff --git a/transport/muxcool/drain_test.go b/transport/muxcool/drain_test.go
+new file mode 100644
+index 0000000..8c45300
+--- /dev/null
++++ b/transport/muxcool/drain_test.go
+@@ -0,0 +1,32 @@
++package muxcool
++
++import (
++	"context"
++	"sync"
++	"testing"
++	"time"
++)
++
++// The first allocation reaches maxLifetime, so the carrier drains before it
++// is closed; the close must not wait on itself through removeSession.
++func TestDrainingCarrierCloseDoesNotDeadlock(t *testing.T) {
++	carrier := newTestCarrier()
++	closed := make(chan struct{})
++	var once sync.Once
++	worker := newCarrierWorker(carrier, 8, 1, func(*carrierWorker) {
++		once.Do(func() { close(closed) })
++	})
++	conn, err := worker.openSession(context.Background(), "drain.example", 80, time.Hour)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = conn.Close() })
++
++	go worker.close(nil)
++
++	select {
++	case <-closed:
++	case <-time.After(2 * time.Second):
++		t.Fatal("closing a draining carrier deadlocked")
++	}
++}
+diff --git a/transport/muxcool/fault_carrier_test.go b/transport/muxcool/fault_carrier_test.go
+new file mode 100644
+index 0000000..3c6f600
+--- /dev/null
++++ b/transport/muxcool/fault_carrier_test.go
+@@ -0,0 +1,277 @@
++package muxcool
++
++import (
++	"context"
++	"errors"
++	"io"
++	"math/rand/v2"
++	"net"
++	"sync"
++	"sync/atomic"
++	"time"
++)
++
++// The fault-injection harness for the mux.cool verification suite. A
++// faultConn wraps a carrier net.Conn and injects one deterministic class of
++// network trouble per scenario: latency, jitter, bandwidth throttling, a
++// temporary write stall, short writes, a partial write failure, or a peer
++// that stops reading. Carrier death (EOF, reset, blackhole) is produced by
++// the dialer that owns the peer side, because a real peer disappears by
++// closing the socket, not by returning a crafted error from Read.
++
++// faultSpec is immutable for the life of one faultConn: a scenario creates a
++// dialer whose spec function returns a fresh value per carrier, so every
++// carrier of one test sees the same fault.
++type faultSpec struct {
++	readDelay   time.Duration
++	writeDelay  time.Duration
++	jitter      time.Duration
++	seed        int64
++	shortWrite  int
++	stallWrites int
++	stallFor    time.Duration
++	failWrite   int
++	writeErr    error
++	readRate    int
++	writeRate   int
++}
++
++// tokenBucket throttles one direction to rate bytes per second with a burst
++// of one second. Tests use it to prove that a slow but live link still
++// completes a session instead of tripping the carrier write timeout.
++type tokenBucket struct {
++	mu     sync.Mutex
++	rate   float64
++	tokens float64
++	last   time.Time
++}
++
++func newTokenBucket(rate int) *tokenBucket {
++	if rate <= 0 {
++		return nil
++	}
++	return &tokenBucket{rate: float64(rate), tokens: float64(rate), last: time.Now()}
++}
++
++func (b *tokenBucket) wait(n int) {
++	if b == nil || n <= 0 {
++		return
++	}
++	b.mu.Lock()
++	now := time.Now()
++	b.tokens += now.Sub(b.last).Seconds() * b.rate
++	if b.tokens > b.rate {
++		b.tokens = b.rate
++	}
++	b.last = now
++	b.tokens -= float64(n)
++	var sleep time.Duration
++	if b.tokens < 0 {
++		sleep = time.Duration(-b.tokens / b.rate * float64(time.Second))
++		b.tokens = 0
++	}
++	b.mu.Unlock()
++	if sleep > 0 {
++		time.Sleep(sleep)
++	}
++}
++
++type faultConn struct {
++	net.Conn
++	spec        faultSpec
++	rngMu       sync.Mutex
++	rng         *rand.Rand
++	writes      atomic.Int64
++	readBucket  *tokenBucket
++	writeBucket *tokenBucket
++	// killed records that the test harness deliberately took down this
++	// carrier's peer. It is scoped to one physical conn: a read that ends
++	// because that peer was closed reports errIntentionalCarrierKill instead
++	// of the EOF the codec would otherwise turn into an anonymous midframe
++	// truncation.
++	killed atomic.Bool
++}
++
++func newFaultConn(conn net.Conn, spec faultSpec) *faultConn {
++	c := &faultConn{
++		Conn:        conn,
++		spec:        spec,
++		readBucket:  newTokenBucket(spec.readRate),
++		writeBucket: newTokenBucket(spec.writeRate),
++	}
++	if spec.jitter > 0 {
++		seed := spec.seed
++		if seed == 0 {
++			seed = 1
++		}
++		c.rng = rand.New(rand.NewPCG(uint64(seed), uint64(seed)^0x9e3779b97f4a7c15))
++	}
++	return c
++}
++
++func (c *faultConn) delay(base time.Duration) {
++	if base <= 0 && c.rng == nil {
++		return
++	}
++	delay := base
++	if c.rng != nil && c.spec.jitter > 0 {
++		c.rngMu.Lock()
++		delay += time.Duration(c.rng.Int64N(int64(c.spec.jitter) + 1))
++		c.rngMu.Unlock()
++	}
++	if delay > 0 {
++		time.Sleep(delay)
++	}
++}
++
++func (c *faultConn) Read(p []byte) (int, error) {
++	c.delay(c.spec.readDelay)
++	if c.readBucket != nil {
++		c.readBucket.wait(len(p))
++	}
++	n, err := c.Conn.Read(p)
++	if err != nil && errors.Is(err, io.EOF) && c.killed.Load() {
++		// The peer socket was closed by killOldest, so the truncation has
++		// provenance. Deliberately do not wrap io.EOF: the codec replaces an
++		// EOF with io.ErrUnexpectedEOF for a midframe read, which would erase
++		// the only evidence that this carrier was killed on purpose.
++		return n, errIntentionalCarrierKill
++	}
++	return n, err
++}
++
++func (c *faultConn) Write(p []byte) (int, error) {
++	c.delay(c.spec.writeDelay)
++	if c.writeBucket != nil {
++		c.writeBucket.wait(len(p))
++	}
++	index := c.writes.Add(1)
++	if c.spec.stallWrites > 0 && index <= int64(c.spec.stallWrites) && c.spec.stallFor > 0 {
++		// The worker already set its frame deadline on the underlying conn.
++		// Sleeping past it is what a peer window that never opens looks like:
++		// the physical write then fails with os.ErrDeadlineExceeded.
++		time.Sleep(c.spec.stallFor)
++	}
++	if c.spec.failWrite > 0 && index == int64(c.spec.failWrite) {
++		n := len(p) / 2
++		if n == 0 {
++			n = 1
++		}
++		return n, c.spec.writeErr
++	}
++	if c.spec.shortWrite > 0 && len(p) > c.spec.shortWrite {
++		return c.Conn.Write(p[:c.spec.shortWrite])
++	}
++	return c.Conn.Write(p)
++}
++
++type faultDialerMode int
++
++const (
++	// faultEchoTCP serves raw mux.cool frames back on the peer side.
++	faultEchoTCP faultDialerMode = iota
++	// faultEchoUDP serves raw XUDP frames back on the peer side.
++	faultEchoUDP
++	// faultBlackhole accepts the carrier and then neither reads nor writes,
++	// which is what a peer behind a dropped route looks like.
++	faultBlackhole
++)
++
++// faultDialer owns the peer side of every carrier it dials so a test can kill
++// a carrier the way a server does: by closing its socket.
++type faultDialer struct {
++	mode faultDialerMode
++	spec func() faultSpec
++
++	mu      sync.Mutex
++	calls   int
++	servers []net.Conn
++	clients []net.Conn
++	dialErr error
++}
++
++func (d *faultDialer) dial(context.Context) (net.Conn, error) {
++	d.mu.Lock()
++	d.calls++
++	if d.dialErr != nil {
++		err := d.dialErr
++		d.mu.Unlock()
++		return nil, err
++	}
++	d.mu.Unlock()
++
++	client, server := net.Pipe()
++	switch d.mode {
++	case faultEchoTCP:
++		go serveIndependentEcho(server)
++	case faultEchoUDP:
++		go serveIndependentPacketEcho(server, nil)
++	case faultBlackhole:
++		// Nobody touches the peer side; Read blocks, Write blocks until the
++		// writer's own deadline fires.
++	}
++
++	spec := faultSpec{}
++	if d.spec != nil {
++		spec = d.spec()
++	}
++	faulty := newFaultConn(client, spec)
++
++	d.mu.Lock()
++	d.servers = append(d.servers, server)
++	d.clients = append(d.clients, faulty)
++	d.mu.Unlock()
++	return faulty, nil
++}
++
++func (d *faultDialer) callCount() int {
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	return d.calls
++}
++
++// killOldest closes up to n peer sockets. The oldest carrier is the one a
++// rotation or a server restart takes down first.
++func (d *faultDialer) killOldest(n int) int {
++	d.mu.Lock()
++	if n > len(d.servers) {
++		n = len(d.servers)
++	}
++	victims := append([]net.Conn(nil), d.servers[:n]...)
++	doomed := append([]net.Conn(nil), d.clients[:n]...)
++	d.servers = d.servers[n:]
++	d.clients = d.clients[n:]
++	// Mark the exact carrier pair before closing the peer socket: a reader
++	// blocked on that socket must never observe the EOF without the flag
++	// that says the test caused it.
++	for _, conn := range doomed {
++		if faulty, ok := conn.(*faultConn); ok {
++			faulty.killed.Store(true)
++		}
++	}
++	d.mu.Unlock()
++	for _, victim := range victims {
++		_ = victim.Close()
++	}
++	return len(victims)
++}
++
++func (d *faultDialer) closeServers() {
++	d.mu.Lock()
++	servers := d.servers
++	d.servers = nil
++	d.clients = nil
++	d.mu.Unlock()
++	for _, server := range servers {
++		_ = server.Close()
++	}
++}
++
++func faultPoolOptions() Options {
++	return Options{
++		MaxConcurrency:      8,
++		MaxConnections:      128,
++		FirstPayloadTimeout: 100 * time.Millisecond,
++		IdleTimeout:         time.Hour,
++	}
++}
+diff --git a/transport/muxcool/fault_injection_test.go b/transport/muxcool/fault_injection_test.go
+new file mode 100644
+index 0000000..2136cd3
+--- /dev/null
++++ b/transport/muxcool/fault_injection_test.go
+@@ -0,0 +1,565 @@
++package muxcool
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"io"
++	"net"
++	"net/netip"
++	"os"
++	"syscall"
++	"testing"
++	"time"
++)
++
++var faultUDPTarget = net.UDPAddrFromAddrPort(netip.MustParseAddrPort("1.1.1.1:53"))
++
++func tcpEchoRoundTrip(t *testing.T, pool *Pool, payload []byte) time.Duration {
++	t.Helper()
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	conn, err := pool.DialContext(ctx, "fault.example", 443)
++	if err != nil {
++		t.Fatalf("dial: %v", err)
++	}
++	defer func() { _ = conn.Close() }()
++	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
++		t.Fatalf("set deadline: %v", err)
++	}
++	start := time.Now()
++	if _, err := conn.Write(payload); err != nil {
++		t.Fatalf("write: %v", err)
++	}
++	got := make([]byte, len(payload))
++	if _, err := io.ReadFull(conn, got); err != nil {
++		t.Fatalf("read echo: %v", err)
++	}
++	if !bytes.Equal(got, payload) {
++		t.Fatalf("echo payload differs: got %d bytes, want %d", len(got), len(payload))
++	}
++	return time.Since(start)
++}
++
++func udpEchoRoundTrip(t *testing.T, pool *Pool, payload []byte) time.Duration {
++	t.Helper()
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	packetConn, err := pool.ListenPacketContext(ctx, "fault-udp.example", 443, [8]byte{})
++	if err != nil {
++		t.Fatalf("open packet session: %v", err)
++	}
++	defer func() { _ = packetConn.Close() }()
++	if err := packetConn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
++		t.Fatalf("set deadline: %v", err)
++	}
++	start := time.Now()
++	if _, err := packetConn.WriteTo(payload, faultUDPTarget); err != nil {
++		t.Fatalf("WriteTo: %v", err)
++	}
++	buffer := make([]byte, len(payload)+16)
++	n, _, err := packetConn.ReadFrom(buffer)
++	if err != nil {
++		t.Fatalf("ReadFrom: %v", err)
++	}
++	if !bytes.Equal(buffer[:n], payload) {
++		t.Fatalf("echo datagram differs: got %d bytes, want %d", n, len(payload))
++	}
++	return time.Since(start)
++}
++
++// TestFaultInjectionDelayedEcho keeps both session kinds correct under the
++// latency and jitter a mobile link adds. Every read and write of the carrier
++// pays the delay, which is what the protocol sees; correctness and a bounded
++// round trip are the assertions.
++func TestFaultInjectionDelayedEcho(t *testing.T) {
++	const networkDelay = 250 * time.Millisecond
++	cases := []struct {
++		name string
++		spec faultSpec
++	}{
++		{name: "no-delay"},
++		{name: "20ms", spec: faultSpec{readDelay: 20 * time.Millisecond, writeDelay: 20 * time.Millisecond}},
++		{name: "250ms", spec: faultSpec{readDelay: networkDelay, writeDelay: networkDelay}},
++		{name: "20ms-jitter", spec: faultSpec{
++			readDelay: 20 * time.Millisecond, writeDelay: 20 * time.Millisecond,
++			jitter: 5 * time.Millisecond, seed: 7,
++		}},
++	}
++	for _, testCase := range cases {
++		testCase := testCase
++		for _, protocol := range []string{"tcp", "udp"} {
++			protocol := protocol
++			t.Run(protocol+"/"+testCase.name, func(t *testing.T) {
++				baseline := goroutineBaseline()
++				mode := faultEchoTCP
++				if protocol == "udp" {
++					mode = faultEchoUDP
++				}
++				dialer := &faultDialer{mode: mode, spec: func() faultSpec { return testCase.spec }}
++				t.Cleanup(dialer.closeServers)
++				pool := NewPool(dialer.dial, faultPoolOptions())
++
++				payload := bytes.Repeat([]byte("delay-"), 32)
++				var elapsed time.Duration
++				if protocol == "udp" {
++					elapsed = udpEchoRoundTrip(t, pool, payload)
++				} else {
++					elapsed = tcpEchoRoundTrip(t, pool, payload)
++				}
++				// Four framed reads plus two writes pay the delay; a healthy
++				// run stays well under a second per applied delay.
++				limit := time.Second + 5*(testCase.spec.readDelay+testCase.spec.writeDelay) + testCase.spec.jitter
++				if elapsed > limit {
++					t.Fatalf("round trip = %v, want <= %v", elapsed, limit)
++				}
++				if err := pool.Close(); err != nil {
++					t.Fatalf("pool close: %v", err)
++				}
++				waitForGoroutines(t, baseline+4, 2*time.Second)
++			})
++		}
++	}
++}
++
++// TestFaultInjectionBandwidthThrottle proves the token-bucket slow link still
++// completes a session: a throttled carrier is slow, not dead, so it must not
++// be closed by the write timeout.
++func TestFaultInjectionBandwidthThrottle(t *testing.T) {
++	baseline := goroutineBaseline()
++	dialer := &faultDialer{mode: faultEchoTCP, spec: func() faultSpec {
++		return faultSpec{
++			readRate: 2048, writeRate: 2048,
++			shortWrite: 24,
++			readDelay:  time.Millisecond, writeDelay: time.Millisecond,
++			jitter: 2 * time.Millisecond, seed: 11,
++		}
++	}}
++	t.Cleanup(dialer.closeServers)
++	options := faultPoolOptions()
++	options.WriteTimeout = time.Second
++	pool := NewPool(dialer.dial, options)
++
++	payload := bytes.Repeat([]byte{0x7e}, 256)
++	elapsed := tcpEchoRoundTrip(t, pool, payload)
++	if elapsed > 3*time.Second {
++		t.Fatalf("throttled round trip = %v, want <= 3s", elapsed)
++	}
++	if err := pool.Close(); err != nil {
++		t.Fatalf("pool close: %v", err)
++	}
++	waitForGoroutines(t, baseline+4, 2*time.Second)
++}
++
++// TestFaultInjectionWriteStallExceedsFrameTimeout covers a peer that stops
++// accepting bytes for longer than the carrier write timeout: the write fails,
++// the carrier closes, the error is ErrCarrierWriteTimeout, and the pool dials
++// a healthy replacement for the next session.
++func TestFaultInjectionWriteStallExceedsFrameTimeout(t *testing.T) {
++	baseline := goroutineBaseline()
++	var dials int
++	dialer := &faultDialer{mode: faultEchoTCP, spec: func() faultSpec {
++		dials++
++		if dials == 1 {
++			return faultSpec{stallWrites: 1, stallFor: 200 * time.Millisecond}
++		}
++		return faultSpec{}
++	}}
++	t.Cleanup(dialer.closeServers)
++	options := faultPoolOptions()
++	options.WriteTimeout = 40 * time.Millisecond
++	pool := NewPool(dialer.dial, options)
++
++	conn, err := pool.DialContext(context.Background(), "stall.example", 443)
++	if err != nil {
++		t.Fatalf("dial: %v", err)
++	}
++	if _, err := conn.Write([]byte("stalled")); err != nil {
++		t.Fatalf("write: %v", err)
++	}
++	start := time.Now()
++	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
++	if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, ErrCarrierWriteTimeout) {
++		t.Fatalf("read error = %v, want %v", err, ErrCarrierWriteTimeout)
++	}
++	if elapsed := time.Since(start); elapsed > time.Second {
++		t.Fatalf("stalled carrier error took %v, want <= 1s", elapsed)
++	}
++	_ = conn.Close()
++	waitFor(t, func() bool { return pool.Stats().Carriers == 0 })
++
++	// The pool recovers: the next session goes on a fresh, healthy carrier.
++	roundTrip := tcpEchoRoundTrip(t, pool, []byte("recovered"))
++	if roundTrip > time.Second {
++		t.Fatalf("post-fault round trip = %v", roundTrip)
++	}
++	if err := pool.Close(); err != nil {
++		t.Fatalf("pool close: %v", err)
++	}
++	waitForGoroutines(t, baseline+4, 2*time.Second)
++}
++
++// TestFaultInjectionServerStopsReading pins the sibling guarantee at the
++// worker level: one carrier whose peer never reads dies, the other carrier's
++// session keeps echoing.
++func TestFaultInjectionServerStopsReading(t *testing.T) {
++	baseline := goroutineBaseline()
++
++	stalledClient, stalledServer := net.Pipe()
++	t.Cleanup(func() { _ = stalledServer.Close() })
++	stalled := newCarrierWorker(newFaultConn(stalledClient, faultSpec{
++		stallWrites: 1, stallFor: 200 * time.Millisecond,
++	}), 8, 128, nil)
++	stalled.writeTimeout.Store(int64(40 * time.Millisecond))
++	t.Cleanup(func() { stalled.close(nil) })
++
++	healthyClient, healthyServer := net.Pipe()
++	go serveIndependentEcho(healthyServer)
++	healthy := newCarrierWorker(healthyClient, 8, 128, nil)
++	t.Cleanup(func() { healthy.close(nil) })
++
++	stalledConn, err := stalled.openSession(context.Background(), "stalled.example", 443, time.Hour)
++	if err != nil {
++		t.Fatalf("open stalled session: %v", err)
++	}
++	t.Cleanup(func() { _ = stalledConn.Close() })
++	healthyConn, err := healthy.openSession(context.Background(), "healthy.example", 443, time.Hour)
++	if err != nil {
++		t.Fatalf("open healthy session: %v", err)
++	}
++	t.Cleanup(func() { _ = healthyConn.Close() })
++
++	if _, err := stalledConn.Write([]byte("stuck")); err != nil {
++		t.Fatalf("stalled write: %v", err)
++	}
++	start := time.Now()
++	_ = stalledConn.SetReadDeadline(time.Now().Add(2 * time.Second))
++	if _, err := stalledConn.Read(make([]byte, 1)); !errors.Is(err, ErrCarrierWriteTimeout) {
++		t.Fatalf("stalled session read = %v, want %v", err, ErrCarrierWriteTimeout)
++	}
++	if elapsed := time.Since(start); elapsed > time.Second {
++		t.Fatalf("stalled session error took %v", elapsed)
++	}
++
++	_ = healthyConn.SetDeadline(time.Now().Add(time.Second))
++	if _, err := healthyConn.Write([]byte("sibling")); err != nil {
++		t.Fatalf("sibling write after the other carrier died: %v", err)
++	}
++	got := make([]byte, len("sibling"))
++	if _, err := io.ReadFull(healthyConn, got); err != nil {
++		t.Fatalf("sibling read: %v", err)
++	}
++	if string(got) != "sibling" {
++		t.Fatalf("sibling payload = %q", got)
++	}
++	if healthy.closedFast.Load() {
++		t.Fatal("the sibling carrier was closed by another carrier's timeout")
++	}
++
++	healthy.close(nil)
++	stalled.close(nil)
++	waitForGoroutines(t, baseline+2, 2*time.Second)
++}
++
++// TestFaultInjectionShortWrites feeds the encoder through a carrier that
++// returns short counts with nil errors, the way a partial socket write can.
++// writeFull must loop and the frames must decode intact at the echo peer.
++func TestFaultInjectionShortWrites(t *testing.T) {
++	baseline := goroutineBaseline()
++	dialer := &faultDialer{mode: faultEchoTCP, spec: func() faultSpec {
++		return faultSpec{shortWrite: 5}
++	}}
++	t.Cleanup(dialer.closeServers)
++	pool := NewPool(dialer.dial, faultPoolOptions())
++
++	payload := bytes.Repeat([]byte{0xa5}, 700)
++	if elapsed := tcpEchoRoundTrip(t, pool, payload); elapsed > 2*time.Second {
++		t.Fatalf("short-write round trip = %v", elapsed)
++	}
++	if err := pool.Close(); err != nil {
++		t.Fatalf("pool close: %v", err)
++	}
++	waitForGoroutines(t, baseline+4, 2*time.Second)
++}
++
++// TestFaultInjectionPartialWriteFailureClosesCarrier is the half-written
++// frame case: a short count together with an error. The stream cannot be
++// resumed, so the carrier must close and the session must report the cause.
++func TestFaultInjectionPartialWriteFailureClosesCarrier(t *testing.T) {
++	baseline := goroutineBaseline()
++	writeErr := errors.New("injected partial write failure")
++	dialer := &faultDialer{mode: faultEchoTCP, spec: func() faultSpec {
++		return faultSpec{failWrite: 1, writeErr: writeErr}
++	}}
++	t.Cleanup(dialer.closeServers)
++	pool := NewPool(dialer.dial, faultPoolOptions())
++
++	conn, err := pool.DialContext(context.Background(), "partial.example", 443)
++	if err != nil {
++		t.Fatalf("dial: %v", err)
++	}
++	t.Cleanup(func() { _ = conn.Close() })
++	_, _ = conn.Write([]byte("partial"))
++	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
++	start := time.Now()
++	if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, writeErr) {
++		t.Fatalf("read error = %v, want %v", err, writeErr)
++	}
++	if elapsed := time.Since(start); elapsed > time.Second {
++		t.Fatalf("partial write error took %v", elapsed)
++	}
++	waitFor(t, func() bool { return pool.Stats().Carriers == 0 })
++
++	if err := pool.Close(); err != nil {
++		t.Fatalf("pool close: %v", err)
++	}
++	waitForGoroutines(t, baseline+4, 2*time.Second)
++}
++
++// TestFaultInjectionPeerEOF delivers a clean TCP FIN after one echo. The
++// carrier read loop sees io.EOF, closes the carrier, and the session reports
++// it; the pool counts the close as an error and does not keep the carrier.
++func TestFaultInjectionPeerEOF(t *testing.T) {
++	baseline := goroutineBaseline()
++	listener, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatalf("listen: %v", err)
++	}
++	t.Cleanup(func() { _ = listener.Close() })
++	go func() {
++		for {
++			conn, acceptErr := listener.Accept()
++			if acceptErr != nil {
++				return
++			}
++			go func(peer net.Conn) {
++				defer func() { _ = peer.Close() }()
++				tcpPeer := peer.(*net.TCPConn)
++				for {
++					frame, readErr := readIndependentFrame(peer)
++					if readErr != nil {
++						return
++					}
++					if frame.status == 3 || frame.option&1 == 0 {
++						continue
++					}
++					if writeErr := writeIndependentKeep(peer, frame.sessionID, frame.payload); writeErr != nil {
++						return
++					}
++					if closeErr := tcpPeer.CloseWrite(); closeErr != nil {
++						return
++					}
++					// Hold the read half open until the client closes, so the
++					// FIN is a clean half-close and not a reset.
++					_, _ = io.Copy(io.Discard, peer)
++					return
++				}
++			}(conn)
++		}
++	}()
++
++	pool := NewPool(func(ctx context.Context) (net.Conn, error) {
++		dialer := net.Dialer{Timeout: time.Second}
++		return dialer.DialContext(ctx, "tcp", listener.Addr().String())
++	}, faultPoolOptions())
++
++	conn, err := pool.DialContext(context.Background(), "eof.example", 443)
++	if err != nil {
++		t.Fatalf("dial: %v", err)
++	}
++	t.Cleanup(func() { _ = conn.Close() })
++	if _, err := conn.Write([]byte("last")); err != nil {
++		t.Fatalf("write: %v", err)
++	}
++	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
++	got := make([]byte, len("last"))
++	if _, err := io.ReadFull(conn, got); err != nil {
++		t.Fatalf("read echo before EOF: %v", err)
++	}
++	if string(got) != "last" {
++		t.Fatalf("echo payload = %q", got)
++	}
++	start := time.Now()
++	if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
++		t.Fatalf("read after peer FIN = %v, want io.EOF", err)
++	}
++	if elapsed := time.Since(start); elapsed > time.Second {
++		t.Fatalf("EOF surfaced after %v", elapsed)
++	}
++	waitFor(t, func() bool {
++		stats := pool.Stats()
++		return stats.Carriers == 0 && stats.CarrierCloses["error"] == 1
++	})
++
++	if err := pool.Close(); err != nil {
++		t.Fatalf("pool close: %v", err)
++	}
++	waitForGoroutines(t, baseline+4, 2*time.Second)
++}
++
++// TestFaultInjectionPeerReset closes the peer socket with SO_LINGER 0 after
++// one echo, which is a TCP reset: the carrier read loop sees ECONNRESET, the
++// session reports that cause instead of a clean EOF, and nothing waits on the
++// dead link.
++func TestFaultInjectionPeerReset(t *testing.T) {
++	baseline := goroutineBaseline()
++	listener, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatalf("listen: %v", err)
++	}
++	t.Cleanup(func() { _ = listener.Close() })
++	go func() {
++		for {
++			conn, acceptErr := listener.Accept()
++			if acceptErr != nil {
++				return
++			}
++			go func(peer net.Conn) {
++				tcpPeer, ok := peer.(*net.TCPConn)
++				if !ok {
++					_ = peer.Close()
++					return
++				}
++				for {
++					frame, readErr := readIndependentFrame(peer)
++					if readErr != nil {
++						_ = peer.Close()
++						return
++					}
++					if frame.status == 3 || frame.option&1 == 0 {
++						continue
++					}
++					if writeErr := writeIndependentKeep(peer, frame.sessionID, frame.payload); writeErr != nil {
++						_ = peer.Close()
++						return
++					}
++					// Wait for the caller's next frame so the echo is
++					// certainly delivered before the reset.
++					if _, readErr = readIndependentFrame(peer); readErr != nil {
++						_ = peer.Close()
++						return
++					}
++					_ = tcpPeer.SetLinger(0)
++					_ = tcpPeer.Close()
++					return
++				}
++			}(conn)
++		}
++	}()
++
++	pool := NewPool(func(ctx context.Context) (net.Conn, error) {
++		dialer := net.Dialer{Timeout: time.Second}
++		return dialer.DialContext(ctx, "tcp", listener.Addr().String())
++	}, faultPoolOptions())
++
++	conn, err := pool.DialContext(context.Background(), "reset.example", 443)
++	if err != nil {
++		t.Fatalf("dial: %v", err)
++	}
++	t.Cleanup(func() { _ = conn.Close() })
++	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
++	if _, err := conn.Write([]byte("reset")); err != nil {
++		t.Fatalf("write: %v", err)
++	}
++	got := make([]byte, len("reset"))
++	if _, err := io.ReadFull(conn, got); err != nil {
++		t.Fatalf("read echo before reset: %v", err)
++	}
++	if _, err := conn.Write([]byte("done")); err != nil {
++		t.Fatalf("write after echo: %v", err)
++	}
++
++	start := time.Now()
++	if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, syscall.ECONNRESET) {
++		t.Fatalf("read after peer reset = %v, want ECONNRESET", err)
++	}
++	if elapsed := time.Since(start); elapsed > time.Second {
++		t.Fatalf("reset surfaced after %v", elapsed)
++	}
++	waitFor(t, func() bool {
++		stats := pool.Stats()
++		return stats.Carriers == 0 && stats.CarrierCloses["error"] == 1
++	})
++
++	if err := pool.Close(); err != nil {
++		t.Fatalf("pool close: %v", err)
++	}
++	waitForGoroutines(t, baseline+4, 2*time.Second)
++}
++
++// TestFaultedCarrierRefusesNewSessions pins the synchronous part of the fix:
++// a failed frame write marks the carrier unusable before the asynchronous
++// close runs, so the pool cannot hand a caller a session that is already
++// dead.
++func TestFaultedCarrierRefusesNewSessions(t *testing.T) {
++	carrier := newTestCarrier()
++	worker := newCarrierWorker(carrier, 8, 128, nil)
++	t.Cleanup(func() { worker.close(nil) })
++
++	worker.fail(errors.New("write failed"))
++	worker.mu.Lock()
++	available := worker.availableLocked()
++	worker.mu.Unlock()
++	if available {
++		t.Fatal("a failed carrier still reports itself available")
++	}
++	if _, err := worker.openSession(context.Background(), "late.example", 80, time.Hour); err == nil {
++		t.Fatal("a failed carrier opened a session")
++	}
++}
++
++// TestFaultInjectionBlackholedPeer covers a peer that accepts the TCP
++// connection and then says nothing and reads nothing: a write must fail on
++// the frame timeout, and closing an idle session must not wait for the dead
++// carrier.
++func TestFaultInjectionBlackholedPeer(t *testing.T) {
++	baseline := goroutineBaseline()
++	dialer := &faultDialer{mode: faultBlackhole}
++	t.Cleanup(dialer.closeServers)
++	options := faultPoolOptions()
++	options.WriteTimeout = 40 * time.Millisecond
++	// The idle-close part must observe only the session read deadline. A
++	// first-payload timer would race it with a New frame and turn the expected
++	// os.ErrDeadlineExceeded into a carrier write timeout.
++	options.FirstPayloadTimeout = time.Hour
++	pool := NewPool(dialer.dial, options)
++
++	conn, err := pool.DialContext(context.Background(), "blackhole.example", 443)
++	if err != nil {
++		t.Fatalf("dial: %v", err)
++	}
++	t.Cleanup(func() { _ = conn.Close() })
++	if _, err := conn.Write([]byte("void")); err != nil {
++		t.Fatalf("write: %v", err)
++	}
++	start := time.Now()
++	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
++	if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, ErrCarrierWriteTimeout) {
++		t.Fatalf("read error = %v, want %v", err, ErrCarrierWriteTimeout)
++	}
++	if elapsed := time.Since(start); elapsed > time.Second {
++		t.Fatalf("blackholed write error took %v", elapsed)
++	}
++
++	idle, err := pool.DialContext(context.Background(), "idle.example", 443)
++	if err != nil {
++		t.Fatalf("dial idle: %v", err)
++	}
++	start = time.Now()
++	_ = idle.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
++	if _, err := idle.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
++		t.Fatalf("idle read after %v = %v, want deadline exceeded", time.Since(start), err)
++	}
++	start = time.Now()
++	if err := idle.Close(); err != nil {
++		t.Fatalf("idle close: %v", err)
++	}
++	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
++		t.Fatalf("idle close took %v, want <= 100ms", elapsed)
++	}
++
++	if err := pool.Close(); err != nil {
++		t.Fatalf("pool close: %v", err)
++	}
++	waitForGoroutines(t, baseline+4, 2*time.Second)
++}
+diff --git a/transport/muxcool/goroutine_leak_test.go b/transport/muxcool/goroutine_leak_test.go
+new file mode 100644
+index 0000000..29580ab
+--- /dev/null
++++ b/transport/muxcool/goroutine_leak_test.go
+@@ -0,0 +1,121 @@
++package muxcool
++
++import (
++	"context"
++	"io"
++	"runtime"
++	"testing"
++	"time"
++)
++
++// Goroutine hygiene for the transport tests. go.mod carries no leak-detector
++// dependency, so the check is runtime.NumGoroutine with a bounded retry and a
++// full stack dump on failure. A bounded retry is required: a closed carrier
++// wakes its pumps asynchronously, so an immediate count races the scheduler,
++// not the transport.
++
++func goroutineBaseline() int {
++	runtime.GC()
++	return runtime.NumGoroutine()
++}
++
++func goroutineDump() string {
++	buffer := make([]byte, 1<<20)
++	return string(buffer[:runtime.Stack(buffer, true)])
++}
++
++func waitForGoroutines(t *testing.T, limit int, timeout time.Duration) int {
++	t.Helper()
++	deadline := time.Now().Add(timeout)
++	for {
++		current := runtime.NumGoroutine()
++		if current <= limit {
++			return current
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("goroutines = %d, want <= %d after %v\n%s", current, limit, timeout, goroutineDump())
++		}
++		time.Sleep(5 * time.Millisecond)
++	}
++}
++
++// TestNoGoroutineLeakAfterMixedWorkload runs carrier rotation, deadline churn
++// and both session kinds against one pair of long-lived pools, then requires
++// the process goroutine count to fall back to the pre-workload baseline.
++func TestNoGoroutineLeakAfterMixedWorkload(t *testing.T) {
++	baseline := goroutineBaseline()
++
++	tcpDialer := &faultDialer{mode: faultEchoTCP, spec: func() faultSpec {
++		return faultSpec{
++			readDelay: time.Millisecond, writeDelay: time.Millisecond,
++			jitter: 2 * time.Millisecond, seed: 3, shortWrite: 48,
++		}
++	}}
++	t.Cleanup(tcpDialer.closeServers)
++	udpDialer := &faultDialer{mode: faultEchoUDP, spec: func() faultSpec {
++		return faultSpec{readDelay: time.Millisecond, jitter: time.Millisecond, seed: 5}
++	}}
++	t.Cleanup(udpDialer.closeServers)
++
++	tcpOptions := faultPoolOptions()
++	tcpOptions.MaxConcurrency = 2
++	tcpOptions.MaxConnections = 4
++	udpOptions := faultPoolOptions()
++	udpOptions.MaxConcurrency = 2
++	udpOptions.MaxConnections = 4
++	tcpPool := NewPool(tcpDialer.dial, tcpOptions)
++	udpPool := NewPool(udpDialer.dial, udpOptions)
++
++	payload := []byte("leak-check")
++	for iteration := 0; iteration < 40; iteration++ {
++		// TCP: open, churn deadlines, echo, and sometimes close unread.
++		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
++		conn, err := tcpPool.DialContext(ctx, "leak.example", 443)
++		cancel()
++		if err != nil {
++			t.Fatalf("iteration %d: dial: %v", iteration, err)
++		}
++		_ = conn.SetDeadline(time.Now().Add(time.Second))
++		_ = conn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
++		_ = conn.SetReadDeadline(time.Now().Add(time.Second))
++		if _, err := conn.Write(payload); err != nil {
++			t.Fatalf("iteration %d: write: %v", iteration, err)
++		}
++		got := make([]byte, len(payload))
++		if _, err := io.ReadFull(conn, got); err != nil {
++			t.Fatalf("iteration %d: read: %v", iteration, err)
++		}
++		if iteration%7 == 0 {
++			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Millisecond))
++		}
++		_ = conn.Close()
++
++		// UDP: same churn on the packet path.
++		packetCtx, packetCancel := context.WithTimeout(context.Background(), 2*time.Second)
++		packetConn, err := udpPool.ListenPacketContext(packetCtx, "leak-udp.example", 443, [8]byte{})
++		packetCancel()
++		if err != nil {
++			t.Fatalf("iteration %d: open packet: %v", iteration, err)
++		}
++		_ = packetConn.SetDeadline(time.Now().Add(time.Second))
++		_ = packetConn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
++		_ = packetConn.SetReadDeadline(time.Now().Add(time.Second))
++		if _, err := packetConn.WriteTo(payload, faultUDPTarget); err != nil {
++			t.Fatalf("iteration %d: WriteTo: %v", iteration, err)
++		}
++		buffer := make([]byte, len(payload))
++		if _, _, err := packetConn.ReadFrom(buffer); err != nil {
++			t.Fatalf("iteration %d: ReadFrom: %v", iteration, err)
++		}
++		_ = packetConn.Close()
++	}
++
++	if err := tcpPool.Close(); err != nil {
++		t.Fatalf("TCP pool close: %v", err)
++	}
++	if err := udpPool.Close(); err != nil {
++		t.Fatalf("UDP pool close: %v", err)
++	}
++	after := waitForGoroutines(t, baseline+4, 5*time.Second)
++	t.Logf("goroutines: baseline %d, after mixed workload %d", baseline, after)
++}
+diff --git a/transport/muxcool/lifecycle_test.go b/transport/muxcool/lifecycle_test.go
+new file mode 100644
+index 0000000..4c38517
+--- /dev/null
++++ b/transport/muxcool/lifecycle_test.go
+@@ -0,0 +1,186 @@
++package muxcool
++
++import (
++	"context"
++	"errors"
++	"net"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++// A caller whose own context expires must not abort the carrier dial that
++// other callers are still waiting on.
++func TestCanceledInitiatorDoesNotAbortSharedCarrierDial(t *testing.T) {
++	dialer := newBlockingCarrierDialer()
++	pool := NewPool(dialer.dial, testPoolOptions())
++	t.Cleanup(func() { _ = pool.Close() })
++
++	ctxA, cancelA := context.WithTimeout(context.Background(), 20*time.Millisecond)
++	defer cancelA()
++	resultA := make(chan error, 1)
++	go func() {
++		_, err := pool.DialContext(ctxA, "first.example", 80)
++		resultA <- err
++	}()
++	select {
++	case <-dialer.started:
++	case <-time.After(time.Second):
++		t.Fatal("carrier dial did not start")
++	}
++	select {
++	case <-ctxA.Done():
++	case <-time.After(time.Second):
++		t.Fatal("first caller context did not expire")
++	}
++	select {
++	case err := <-resultA:
++		if !errors.Is(err, context.DeadlineExceeded) {
++			t.Fatalf("expired caller error = %v, want deadline exceeded", err)
++		}
++	case <-time.After(time.Second):
++		t.Fatal("expired caller did not return")
++	}
++
++	// The second caller joins while the physical dial is still in flight.
++	resultB := make(chan net.Conn, 1)
++	errorsB := make(chan error, 1)
++	go func() {
++		conn, err := pool.DialContext(context.Background(), "second.example", 80)
++		if err != nil {
++			errorsB <- err
++			return
++		}
++		resultB <- conn
++	}()
++	time.Sleep(20 * time.Millisecond)
++
++	close(dialer.release)
++
++	select {
++	case conn := <-resultB:
++		_ = conn.Close()
++	case err := <-errorsB:
++		t.Fatalf("second caller failed: %v", err)
++	case <-time.After(time.Second):
++		t.Fatal("second caller did not open a session on the shared carrier")
++	}
++	if got := dialer.callCount(); got != 1 {
++		t.Fatalf("carrier dials = %d, want 1", got)
++	}
++}
++
++func TestCarrierLimiterReclaimsIdleCarrierOfAnotherPool(t *testing.T) {
++	previous := idleReclaimGrace
++	idleReclaimGrace = 10 * time.Millisecond
++	t.Cleanup(func() { idleReclaimGrace = previous })
++
++	dialer := &fakeCarrierDialer{}
++	limiter := NewCarrierLimiter(1)
++	options := testPoolOptions()
++	options.MaxConcurrency = 1
++	options.CarrierLimiter = limiter
++	tcpPool := NewPool(dialer.dial, options)
++	udpPool := NewPool(dialer.dial, options)
++	t.Cleanup(func() { _ = tcpPool.Close(); _ = udpPool.Close() })
++
++	stream, err := tcpPool.DialContext(context.Background(), "tcp.example", 80)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := stream.Close(); err != nil {
++		t.Fatal(err)
++	}
++	waitFor(t, func() bool { return tcpPool.activeSessions() == 0 })
++	time.Sleep(20 * time.Millisecond)
++
++	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
++	defer cancel()
++	packetConn, err := udpPool.ListenPacketContext(ctx, "udp.example", 53, [8]byte{})
++	if err != nil {
++		t.Fatalf("UDP pool waited for the idle TCP carrier: %v", err)
++	}
++	defer packetConn.Close()
++	if got := dialer.callCount(); got != 2 {
++		t.Fatalf("carrier dials = %d, want 2", got)
++	}
++	if got := tcpPool.workerCount(); got != 0 {
++		t.Fatalf("idle TCP carriers after reclaim = %d, want 0", got)
++	}
++}
++
++func TestCarrierLimiterWakesWhenAnotherPoolBecomesIdle(t *testing.T) {
++	previous := idleReclaimGrace
++	idleReclaimGrace = 30 * time.Millisecond
++	t.Cleanup(func() { idleReclaimGrace = previous })
++
++	dialer := &fakeCarrierDialer{}
++	options := testPoolOptions()
++	options.CarrierLimiter = NewCarrierLimiter(1)
++	tcpPool := NewPool(dialer.dial, options)
++	udpPool := NewPool(dialer.dial, options)
++	t.Cleanup(func() { _ = tcpPool.Close(); _ = udpPool.Close() })
++
++	stream, err := tcpPool.DialContext(context.Background(), "tcp.example", 80)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer stream.Close()
++	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
++	defer cancel()
++	result := make(chan error, 1)
++	go func() {
++		packet, err := udpPool.ListenPacketContext(ctx, "udp.example", 53, [8]byte{})
++		if err == nil {
++			_ = packet.Close()
++		}
++		result <- err
++	}()
++	waitFor(t, func() bool { return udpPool.waiters.Load() == 1 })
++	if err := stream.Close(); err != nil {
++		t.Fatal(err)
++	}
++	if err := <-result; err != nil {
++		t.Fatalf("waiting for shared capacity: %v", err)
++	}
++	if got := tcpPool.workerCount(); got != 0 {
++		t.Fatalf("TCP carriers remaining after capacity release: %d", got)
++	}
++}
++
++func TestPoolDoesNotStormCarrierDialsAfterRepeatedFailures(t *testing.T) {
++	dialErr := errors.New("carrier unavailable")
++	var calls atomic.Int32
++	pool := NewPool(func(context.Context) (net.Conn, error) {
++		calls.Add(1)
++		return nil, dialErr
++	}, testPoolOptions())
++	t.Cleanup(func() { _ = pool.Close() })
++
++	if _, err := pool.DialContext(context.Background(), "first.example", 80); !errors.Is(err, dialErr) {
++		t.Fatalf("first dial error = %v, want %v", err, dialErr)
++	}
++
++	const callers = 32
++	var wg sync.WaitGroup
++	results := make(chan error, callers)
++	for i := 0; i < callers; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			_, err := pool.DialContext(context.Background(), "storm.example", 80)
++			results <- err
++		}()
++	}
++	wg.Wait()
++	close(results)
++	for err := range results {
++		if !errors.Is(err, dialErr) {
++			t.Fatalf("storm dial error = %v, want %v", err, dialErr)
++		}
++	}
++	if got := calls.Load(); got > 2 {
++		t.Fatalf("carrier dials during a failure storm = %d, want at most 2", got)
++	}
++}
+diff --git a/transport/muxcool/pool.go b/transport/muxcool/pool.go
+new file mode 100644
+index 0000000..6c99b5f
+--- /dev/null
++++ b/transport/muxcool/pool.go
+@@ -0,0 +1,568 @@
++package muxcool
++
++import (
++	"context"
++	"errors"
++	"net"
++	"sync"
++	"sync/atomic"
++	"time"
++)
++
++const (
++	DefaultMaxConcurrency      = 8
++	DefaultMaxConnections      = 128
++	DefaultFirstPayloadTimeout = 100 * time.Millisecond
++	DefaultIdleTimeout         = 16 * time.Second
++	// DefaultWriteTimeout bounds one whole frame write on a carrier. A peer
++	// that stops reading must fail the carrier instead of pinning every
++	// session behind the write turn; 8 KiB frames never need 30 s on a
++	// working link, and a mobile uplink can be slow without being dead.
++	DefaultWriteTimeout = 30 * time.Second
++	// DefaultCarrierBufferBytes caps payload queued across all sessions of
++	// one carrier. A negative value disables the cap; the per-session queue
++	// still bounds each session.
++	DefaultCarrierBufferBytes = 4 * 1024 * 1024
++	// DefaultDialTimeout bounds one physical carrier dial. The dial is owned
++	// by the pool, not by the caller that happened to start it, so a dialer
++	// that ignores cancellation cannot pin carrier creation forever.
++	DefaultDialTimeout = 30 * time.Second
++
++	dialBackoffBase = 100 * time.Millisecond
++	dialBackoffMax  = 2 * time.Second
++)
++
++var ErrPoolClosed = errors.New("mux.cool pool is closed")
++
++type Timer interface {
++	Stop() bool
++}
++
++type CarrierDialer func(context.Context) (net.Conn, error)
++
++type Options struct {
++	MaxConcurrency      int
++	MaxConnections      int
++	CarrierLimiter      *CarrierLimiter
++	CarrierBufferBytes  int
++	FirstPayloadTimeout time.Duration
++	IdleTimeout         time.Duration
++	WriteTimeout        time.Duration
++	DialTimeout         time.Duration
++	AfterFunc           func(time.Duration, func()) Timer
++}
++
++// Stats is a point-in-time diagnostic snapshot of one pool. It is safe to
++// call at any time and does not log or touch the hot path.
++type Stats struct {
++	Carriers         int
++	IdleCarriers     int
++	DrainingCarriers int
++	TCPSessions      int
++	UDPSessions      int
++	QueuedItems      int
++	QueuedBytes      int
++	DroppedDatagrams uint64
++	SessionOverflows uint64
++	WriteTimeouts    uint64
++	PendingOpens     int64
++	DialFailures     uint64
++	// CarrierCloses counts carriers by the reason they were closed:
++	// idle, draining, error or pool.
++	CarrierCloses map[string]uint64
++}
++
++type Pool struct {
++	dial    CarrierDialer
++	options Options
++
++	mu           sync.Mutex
++	workers      []*carrierWorker
++	idle         map[*carrierWorker]Timer
++	dialing      chan struct{}
++	dialCancel   context.CancelFunc
++	dialSeq      uint64
++	dialErr      error
++	dialErrSeq   uint64
++	dialFailures int
++	dialRetryAt  time.Time
++	changed      chan struct{}
++	done         chan struct{}
++	closed       bool
++	closeOnce    sync.Once
++
++	waiters               atomic.Int64
++	dialFailuresTotal     atomic.Uint64
++	carrierClosesIdle     atomic.Uint64
++	carrierClosesDraining atomic.Uint64
++	carrierClosesError    atomic.Uint64
++	carrierClosesPool     atomic.Uint64
++	sessionOverflows      atomic.Uint64
++	droppedDatagrams      atomic.Uint64
++}
++
++// valueOnlyContext keeps the values of a caller context (resolver initiator,
++// the mux carrier marker) without inheriting its cancellation. The carrier
++// dial belongs to the pool: one caller leaving must not abort a connection
++// that the other waiters still need.
++type valueOnlyContext struct {
++	context.Context
++}
++
++func (valueOnlyContext) Deadline() (time.Time, bool) { return time.Time{}, false }
++func (valueOnlyContext) Done() <-chan struct{}       { return nil }
++func (valueOnlyContext) Err() error                  { return nil }
++
++func NewPool(dial CarrierDialer, options Options) *Pool {
++	if options.MaxConcurrency == 0 {
++		options.MaxConcurrency = DefaultMaxConcurrency
++	}
++	if options.MaxConnections == 0 {
++		options.MaxConnections = DefaultMaxConnections
++	}
++	if options.FirstPayloadTimeout == 0 {
++		options.FirstPayloadTimeout = DefaultFirstPayloadTimeout
++	}
++	if options.IdleTimeout == 0 {
++		options.IdleTimeout = DefaultIdleTimeout
++	}
++	if options.CarrierBufferBytes == 0 {
++		options.CarrierBufferBytes = DefaultCarrierBufferBytes
++	}
++	if options.WriteTimeout == 0 {
++		options.WriteTimeout = DefaultWriteTimeout
++	}
++	if options.DialTimeout == 0 {
++		options.DialTimeout = DefaultDialTimeout
++	}
++	if options.AfterFunc == nil {
++		options.AfterFunc = func(duration time.Duration, fn func()) Timer {
++			return time.AfterFunc(duration, fn)
++		}
++	}
++	pool := &Pool{
++		dial:    dial,
++		options: options,
++		idle:    make(map[*carrierWorker]Timer),
++		changed: make(chan struct{}),
++		done:    make(chan struct{}),
++	}
++	if options.CarrierLimiter != nil {
++		options.CarrierLimiter.register(pool)
++	}
++	return pool
++}
++
++func (p *Pool) DialContext(ctx context.Context, destination string, port uint16) (net.Conn, error) {
++	opened, err := p.openContext(ctx, destination, port, [8]byte{}, false)
++	if err != nil {
++		return nil, err
++	}
++	return opened.stream, nil
++}
++
++func (p *Pool) ListenPacketContext(ctx context.Context, destination string, port uint16, globalID [8]byte) (net.PacketConn, error) {
++	opened, err := p.openContext(ctx, destination, port, globalID, true)
++	if err != nil {
++		return nil, err
++	}
++	return opened.packet, nil
++}
++
++type openedSession struct {
++	stream net.Conn
++	packet net.PacketConn
++}
++
++func (p *Pool) openContext(
++	ctx context.Context,
++	destination string,
++	port uint16,
++	globalID [8]byte,
++	packet bool,
++) (openedSession, error) {
++	p.waiters.Add(1)
++	defer p.waiters.Add(-1)
++	for {
++		if err := context.Cause(ctx); err != nil {
++			return openedSession{}, err
++		}
++		p.mu.Lock()
++		if p.closed {
++			p.mu.Unlock()
++			return openedSession{}, ErrPoolClosed
++		}
++
++		for _, worker := range p.workers {
++			conn, err := openWorkerSession(worker, ctx, destination, port, globalID, packet, p.options.FirstPayloadTimeout)
++			if err != nil {
++				continue
++			}
++			p.stopIdleLocked(worker)
++			p.mu.Unlock()
++			return conn, nil
++		}
++
++		if dialing := p.dialing; dialing != nil {
++			seq := p.dialSeq
++			done := p.done
++			p.mu.Unlock()
++			select {
++			case <-dialing:
++				p.mu.Lock()
++				dialErr := p.dialErr
++				matches := p.dialErrSeq == seq
++				p.mu.Unlock()
++				if dialErr != nil && matches {
++					return openedSession{}, dialErr
++				}
++				continue
++			case <-done:
++				return openedSession{}, ErrPoolClosed
++			case <-ctx.Done():
++				return openedSession{}, context.Cause(ctx)
++			}
++		}
++
++		var lease *carrierLease
++		if p.options.CarrierLimiter.limited() {
++			var capacityWait <-chan struct{}
++			lease, capacityWait = p.options.CarrierLimiter.tryAcquire()
++			if lease == nil {
++				changed := p.changed
++				done := p.done
++				p.mu.Unlock()
++				// Every carrier slot is taken. An idle carrier in another
++				// pool (typically the TCP pool while XUDP waits) is useless
++				// right now; close it before sleeping on the capacity
++				// signal so the wait is not bounded by the idle timeout.
++				next := p.options.CarrierLimiter.reclaimIdle()
++				var timer *time.Timer
++				var reclaim <-chan time.Time
++				if !next.IsZero() {
++					timer = time.NewTimer(time.Until(next))
++					reclaim = timer.C
++				}
++				var err error
++				select {
++				case <-changed:
++				case <-capacityWait:
++				case <-reclaim:
++				case <-done:
++					err = ErrPoolClosed
++				case <-ctx.Done():
++					err = context.Cause(ctx)
++				}
++				if timer != nil {
++					timer.Stop()
++				}
++				if err != nil {
++					return openedSession{}, err
++				}
++				continue
++			}
++		}
++
++		if p.dialErr != nil && time.Now().Before(p.dialRetryAt) {
++			err := p.dialErr
++			p.mu.Unlock()
++			lease.release()
++			return openedSession{}, err
++		}
++
++		dialing := make(chan struct{})
++		p.dialSeq++
++		seq := p.dialSeq
++		dialCtx, cancel := context.WithTimeout(valueOnlyContext{ctx}, p.options.DialTimeout)
++		p.dialing = dialing
++		p.dialCancel = cancel
++		p.dialErr = nil
++		p.mu.Unlock()
++
++		go p.runDial(dialCtx, cancel, seq, dialing, lease)
++	}
++}
++
++// runDial opens one physical carrier on behalf of every caller waiting for
++// it. The dial context is bounded by the pool, not by the caller whose
++// request happened to start it; a caller that leaves simply stops waiting.
++func (p *Pool) runDial(ctx context.Context, cancel context.CancelFunc, seq uint64, dialing chan struct{}, lease *carrierLease) {
++	carrier, err := p.dial(ctx)
++	cancel()
++
++	p.mu.Lock()
++	if p.dialing == dialing {
++		p.dialing = nil
++		p.dialCancel = nil
++	}
++	if err != nil {
++		p.dialErr = err
++		p.dialErrSeq = seq
++		p.dialFailures++
++		p.dialFailuresTotal.Add(1)
++		p.dialRetryAt = time.Now().Add(dialBackoff(p.dialFailures))
++		lease.release()
++		close(dialing)
++		p.mu.Unlock()
++		if carrier != nil {
++			_ = carrier.Close()
++		}
++		return
++	}
++
++	p.dialFailures = 0
++	p.dialRetryAt = time.Time{}
++	p.dialErr = nil
++	if p.closed {
++		lease.release()
++		close(dialing)
++		p.mu.Unlock()
++		if carrier != nil {
++			_ = carrier.Close()
++		}
++		return
++	}
++	if lease != nil {
++		carrier = &limitedCarrier{Conn: carrier, lease: lease}
++	}
++	worker := newCarrierWorker(carrier, p.options.MaxConcurrency, p.options.MaxConnections, p.removeWorker)
++	worker.idleSince = time.Now()
++	worker.maxBuffered.Store(int64(p.options.CarrierBufferBytes))
++	worker.writeTimeout.Store(int64(p.options.WriteTimeout))
++	worker.onIdle = p.scheduleIdle
++	worker.onOverflow = func() { p.sessionOverflows.Add(1) }
++	worker.onDatagramDrop = func() { p.droppedDatagrams.Add(1) }
++	if p.options.CarrierLimiter.limited() {
++		worker.onAvailable = p.signalAvailable
++	}
++	p.workers = append(p.workers, worker)
++	close(dialing)
++	p.mu.Unlock()
++	// A carrier whose initiator canceled while the dial was in flight has no
++	// session and no caller left to arm its idle timer. Arm it here; a waiter
++	// that opens a session cancels the timer in stopIdleLocked.
++	p.scheduleIdle(worker)
++}
++
++// dialBackoff spaces repeated failures so a mass carrier loss does not turn
++// every new logical session into another dial. The first failure is retried
++// at once: a single transient error is common and cheap.
++func dialBackoff(failures int) time.Duration {
++	if failures < 2 {
++		return 0
++	}
++	delay := dialBackoffBase
++	for i := 2; i < failures && delay < dialBackoffMax; i++ {
++		delay *= 2
++	}
++	if delay > dialBackoffMax {
++		delay = dialBackoffMax
++	}
++	return delay
++}
++
++func (p *Pool) signalAvailable(*carrierWorker) {
++	p.mu.Lock()
++	p.signalChangedLocked()
++	p.mu.Unlock()
++}
++
++func (p *Pool) signalChangedLocked() {
++	changed := p.changed
++	p.changed = make(chan struct{})
++	close(changed)
++}
++
++func openWorkerSession(
++	worker *carrierWorker,
++	ctx context.Context,
++	destination string,
++	port uint16,
++	globalID [8]byte,
++	packet bool,
++	firstPayloadTimeout time.Duration,
++) (openedSession, error) {
++	if packet {
++		connection, err := worker.openPacketSession(destination, port, globalID)
++		return openedSession{packet: connection}, err
++	}
++	connection, err := worker.openSession(ctx, destination, port, firstPayloadTimeout)
++	return openedSession{stream: connection}, err
++}
++
++// idleReclaimGrace keeps a just-freed carrier available for reuse in its own
++// pool before another pool may reclaim its limiter slot. It is a variable
++// only so tests can shorten the wait; production reads it once per reclaim.
++var idleReclaimGrace = time.Second
++
++func (p *Pool) scheduleIdle(worker *carrierWorker) {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if p.closed || !p.containsWorkerLocked(worker) || worker.activeSessions() != 0 {
++		return
++	}
++	p.stopIdleLocked(worker)
++	worker.idleSince = time.Now()
++	p.idle[worker] = p.options.AfterFunc(p.options.IdleTimeout, func() {
++		p.closeIfIdle(worker)
++	})
++	if limiter := p.options.CarrierLimiter; limiter.limited() {
++		limiter.signalIdle()
++	}
++}
++
++func (p *Pool) closeIfIdle(worker *carrierWorker) {
++	p.mu.Lock()
++	if p.closed || !p.containsWorkerLocked(worker) || worker.activeSessions() != 0 {
++		p.mu.Unlock()
++		return
++	}
++	p.removeWorkerLocked(worker)
++	p.carrierClosesIdle.Add(1)
++	p.mu.Unlock()
++	worker.close(nil)
++}
++
++func (p *Pool) reclaimIdle() time.Time {
++	p.mu.Lock()
++	if p.closed {
++		p.mu.Unlock()
++		return time.Time{}
++	}
++	var idle []*carrierWorker
++	var next time.Time
++	now := time.Now()
++	for _, worker := range p.workers {
++		if worker.activeSessions() != 0 || worker.idleSince.IsZero() {
++			continue
++		}
++		if at := worker.idleSince.Add(idleReclaimGrace); at.After(now) {
++			if next.IsZero() || at.Before(next) {
++				next = at
++			}
++			continue
++		}
++		idle = append(idle, worker)
++	}
++	for _, worker := range idle {
++		p.removeWorkerLocked(worker)
++	}
++	if len(idle) > 0 {
++		p.carrierClosesIdle.Add(uint64(len(idle)))
++	}
++	p.mu.Unlock()
++	for _, worker := range idle {
++		worker.close(nil)
++	}
++	return next
++}
++
++func (p *Pool) stopIdleLocked(worker *carrierWorker) {
++	worker.idleSince = time.Time{}
++	if timer := p.idle[worker]; timer != nil {
++		timer.Stop()
++		delete(p.idle, worker)
++	}
++}
++
++func (p *Pool) removeWorker(worker *carrierWorker) {
++	p.mu.Lock()
++	removed := p.removeWorkerLocked(worker)
++	p.mu.Unlock()
++	if !removed {
++		// The caller removed it before closing and counted the reason there.
++		return
++	}
++	if worker.drainingState() {
++		p.carrierClosesDraining.Add(1)
++		return
++	}
++	switch cause := worker.closeCause(); {
++	case errors.Is(cause, ErrPoolClosed):
++		p.carrierClosesPool.Add(1)
++	case errors.Is(cause, net.ErrClosed):
++		p.carrierClosesIdle.Add(1)
++	default:
++		p.carrierClosesError.Add(1)
++	}
++}
++
++func (p *Pool) removeWorkerLocked(worker *carrierWorker) bool {
++	p.stopIdleLocked(worker)
++	for index, candidate := range p.workers {
++		if candidate == worker {
++			p.workers = append(p.workers[:index], p.workers[index+1:]...)
++			return true
++		}
++	}
++	return false
++}
++
++// Stats returns a point-in-time diagnostic snapshot of this pool.
++func (p *Pool) Stats() Stats {
++	p.mu.Lock()
++	workers := append([]*carrierWorker(nil), p.workers...)
++	p.mu.Unlock()
++
++	stats := Stats{
++		PendingOpens:     p.waiters.Load(),
++		DialFailures:     p.dialFailuresTotal.Load(),
++		DroppedDatagrams: p.droppedDatagrams.Load(),
++		SessionOverflows: p.sessionOverflows.Load(),
++		CarrierCloses: map[string]uint64{
++			"idle":     p.carrierClosesIdle.Load(),
++			"draining": p.carrierClosesDraining.Load(),
++			"error":    p.carrierClosesError.Load(),
++			"pool":     p.carrierClosesPool.Load(),
++		},
++	}
++	for _, worker := range workers {
++		snapshot := worker.stats()
++		stats.Carriers += snapshot.carriers
++		stats.IdleCarriers += snapshot.idle
++		stats.DrainingCarriers += snapshot.draining
++		stats.TCPSessions += snapshot.tcpSessions
++		stats.UDPSessions += snapshot.udpSessions
++		stats.QueuedItems += snapshot.queuedItems
++		stats.QueuedBytes += snapshot.queuedBytes
++		stats.WriteTimeouts += snapshot.writeTimeouts
++	}
++	return stats
++}
++
++func (p *Pool) containsWorkerLocked(worker *carrierWorker) bool {
++	for _, candidate := range p.workers {
++		if candidate == worker {
++			return true
++		}
++	}
++	return false
++}
++
++func (p *Pool) Close() error {
++	p.closeOnce.Do(func() {
++		if limiter := p.options.CarrierLimiter; limiter != nil {
++			limiter.unregister(p)
++		}
++		p.mu.Lock()
++		p.closed = true
++		close(p.done)
++		dialCancel := p.dialCancel
++		workers := append([]*carrierWorker(nil), p.workers...)
++		p.workers = nil
++		for worker := range p.idle {
++			p.stopIdleLocked(worker)
++		}
++		p.mu.Unlock()
++		if dialCancel != nil {
++			dialCancel()
++		}
++		if len(workers) > 0 {
++			p.carrierClosesPool.Add(uint64(len(workers)))
++		}
++		for _, worker := range workers {
++			worker.close(ErrPoolClosed)
++		}
++	})
++	return nil
++}
+diff --git a/transport/muxcool/queue.go b/transport/muxcool/queue.go
+new file mode 100644
+index 0000000..717dbeb
+--- /dev/null
++++ b/transport/muxcool/queue.go
+@@ -0,0 +1,181 @@
++package muxcool
++
++import (
++	"errors"
++	"os"
++	"sync"
++
++	"github.com/metacubex/mihomo/common/net/deadline"
++)
++
++// errQueueClosed means the session ended and nothing is left to drain.
++var errQueueClosed = errors.New("mux.cool session queue is closed")
++
++// errQueueOverflow means the session's consumer fell too far behind. The
++// carrier read loop feeds every session on one physical connection, so it
++// must never wait on a single consumer: the caller turns an overflow into a
++// session reset instead of stalling the siblings.
++var errQueueOverflow = errors.New("mux.cool session queue is full")
++
++// byteQueue is a bounded FIFO between the carrier read loop and one session
++// consumer. Producers never block; the byte budget is the real limit and the
++// item count bounds per-item overhead. Ownership of an item passes to the
++// queue on a successful push and back to the consumer on pop or seal.
++type byteQueue[T any] struct {
++	mu       sync.Mutex
++	items    []T
++	bytes    int
++	closed   bool
++	notify   chan struct{}
++	maxBytes int
++	maxItems int
++	sizeOf   func(T) int
++	release  func(T)
++	charge   func(int) bool
++	credit   func(int)
++}
++
++func newByteQueue[T any](
++	sizeOf func(T) int,
++	release func(T),
++	maxBytes, maxItems int,
++) *byteQueue[T] {
++	return &byteQueue[T]{
++		notify:   make(chan struct{}),
++		maxBytes: maxBytes,
++		maxItems: maxItems,
++		sizeOf:   sizeOf,
++		release:  release,
++	}
++}
++
++// push appends item without waiting. It reports errQueueClosed when the
++// session ended, and errQueueOverflow when the item would exceed either
++// bound or the carrier-wide budget; in both cases item has been released.
++func (q *byteQueue[T]) push(item T) error {
++	size := q.sizeOf(item)
++	q.mu.Lock()
++	if q.closed {
++		q.mu.Unlock()
++		q.release(item)
++		return errQueueClosed
++	}
++	if q.maxItems > 0 && len(q.items) >= q.maxItems {
++		q.mu.Unlock()
++		q.release(item)
++		return errQueueOverflow
++	}
++	if q.maxBytes > 0 && q.bytes+size > q.maxBytes {
++		q.mu.Unlock()
++		q.release(item)
++		return errQueueOverflow
++	}
++	if q.charge != nil && size > 0 && !q.charge(size) {
++		q.mu.Unlock()
++		q.release(item)
++		return errQueueOverflow
++	}
++	q.items = append(q.items, item)
++	q.bytes += size
++	signal := q.notify
++	q.notify = make(chan struct{})
++	q.mu.Unlock()
++	close(signal)
++	return nil
++}
++
++func (q *byteQueue[T]) popLocked() (T, bool) {
++	if len(q.items) == 0 {
++		var zero T
++		return zero, false
++	}
++	item := q.items[0]
++	var zero T
++	q.items[0] = zero
++	q.items = q.items[1:]
++	size := q.sizeOf(item)
++	q.bytes -= size
++	if q.credit != nil && size > 0 {
++		q.credit(size)
++	}
++	return item, true
++}
++
++func (q *byteQueue[T]) pop() (T, bool) {
++	q.mu.Lock()
++	defer q.mu.Unlock()
++	return q.popLocked()
++}
++
++// wait returns the next item, blocking until one is queued, the queue is
++// sealed and drained (errQueueClosed), or the deadline fires. A queued item
++// is delivered even when the deadline has already passed, matching a network
++// read that started before the deadline.
++func (q *byteQueue[T]) wait(d *deadline.PipeDeadline) (T, error) {
++	for {
++		q.mu.Lock()
++		if item, ok := q.popLocked(); ok {
++			q.mu.Unlock()
++			return item, nil
++		}
++		if q.closed {
++			q.mu.Unlock()
++			var zero T
++			return zero, errQueueClosed
++		}
++		notify := q.notify
++		q.mu.Unlock()
++
++		if d == nil {
++			<-notify
++			continue
++		}
++		select {
++		case <-notify:
++		case <-d.Wait():
++			var zero T
++			return zero, os.ErrDeadlineExceeded
++		}
++	}
++}
++
++// seal stops new pushes and wakes waiters. With drop, queued items are
++// returned for the caller to release; without it they stay for the consumer
++// to drain before errQueueClosed.
++func (q *byteQueue[T]) seal(drop bool) []T {
++	q.mu.Lock()
++	if q.closed {
++		q.mu.Unlock()
++		return nil
++	}
++	q.closed = true
++	var dropped []T
++	if drop {
++		dropped = q.items
++		q.items = nil
++		if q.credit != nil && q.bytes > 0 {
++			q.credit(q.bytes)
++		}
++		q.bytes = 0
++	}
++	signal := q.notify
++	q.notify = make(chan struct{})
++	q.mu.Unlock()
++	close(signal)
++	return dropped
++}
++
++func deadlineExpired(d *deadline.PipeDeadline) bool {
++	select {
++	case <-d.Wait():
++		return true
++	default:
++		return false
++	}
++}
++
++func (q *byteQueue[T]) stats() (items, bytes int) {
++	q.mu.Lock()
++	defer q.mu.Unlock()
++	return len(q.items), q.bytes
++}
+diff --git a/transport/muxcool/soak_test.go b/transport/muxcool/soak_test.go
+new file mode 100644
+index 0000000..2fd3646
+--- /dev/null
++++ b/transport/muxcool/soak_test.go
+@@ -0,0 +1,426 @@
++package muxcool
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"os"
++	"runtime"
++	"strconv"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"syscall"
++	"testing"
++	"time"
++)
++
++// The soak is opt-in because it is a wall-clock stress run, not a unit test:
++//
++//	MIHOMO_SOAK_SECONDS=30 go test -run TestSoak -timeout 180s ./transport/muxcool/
++//
++// It mixes TCP and UDP sessions, carrier rotation, slow consumers that trip
++// ErrSessionOverflow, UDP datagram drops, and periodic carrier kills. The
++// contract under test is the same one the hardening series documented: a
++// session either echoes its payload, fails with one of the documented errors,
++// or is reset by its own overflow - never silently and never with a foreign
++// error - and the process goroutine count comes back to the pre-run baseline.
++
++func soakSettings(t *testing.T) (time.Duration, int) {
++	t.Helper()
++	rawSeconds := os.Getenv("MIHOMO_SOAK_SECONDS")
++	if rawSeconds == "" {
++		t.Skip("set MIHOMO_SOAK_SECONDS to run the mux.cool soak (e.g. MIHOMO_SOAK_SECONDS=30)")
++	}
++	seconds, err := strconv.Atoi(rawSeconds)
++	if err != nil || seconds <= 0 {
++		t.Fatalf("MIHOMO_SOAK_SECONDS = %q, want a positive integer", rawSeconds)
++	}
++	workers := 128
++	if rawWorkers := os.Getenv("MIHOMO_SOAK_WORKERS"); rawWorkers != "" {
++		parsed, err := strconv.Atoi(rawWorkers)
++		if err != nil || parsed < 100 {
++			t.Fatalf("MIHOMO_SOAK_WORKERS = %q, want an integer >= 100", rawWorkers)
++		}
++		workers = parsed
++	}
++	return time.Duration(seconds) * time.Second, workers
++}
++
++func soakCarrierSpec(seed *atomic.Int64) faultSpec {
++	return faultSpec{
++		readDelay:  time.Millisecond,
++		writeDelay: time.Millisecond,
++		jitter:     2 * time.Millisecond,
++		seed:       seed.Add(1),
++		shortWrite: 64,
++		readRate:   1 << 20,
++		writeRate:  1 << 20,
++	}
++}
++
++// errIntentionalCarrierKill is produced only by a faultConn whose peer was
++// closed by faultDialer.killOldest. It is the soak oracle's proof that a
++// truncated frame belongs to a carrier the harness deliberately killed;
++// io.ErrUnexpectedEOF without this marker is still an unexplained failure.
++var errIntentionalCarrierKill = errors.New("carrier intentionally killed by the fault harness")
++
++var soakAllowedErrors = []error{
++	ErrSessionOverflow,
++	ErrCarrierWriteTimeout,
++	ErrPoolClosed,
++	ErrPacketTooLarge,
++	errWorkerUnavailable,
++	errIntentionalCarrierKill,
++	net.ErrClosed,
++	io.EOF,
++	io.ErrClosedPipe,
++	io.ErrShortWrite,
++	os.ErrDeadlineExceeded,
++	context.Canceled,
++	context.DeadlineExceeded,
++	syscall.ECONNRESET,
++	syscall.EPIPE,
++}
++
++func soakErrorAllowed(err error) bool {
++	if err == nil {
++		return true
++	}
++	for _, allowed := range soakAllowedErrors {
++		if errors.Is(err, allowed) {
++			return true
++		}
++	}
++	return false
++}
++
++func soakPayload(worker, iteration int) []byte {
++	size := 1 + (worker*7+iteration*13)%512
++	payload := make([]byte, size)
++	for index := range payload {
++		payload[index] = byte(worker*31 + iteration*17 + index)
++	}
++	return payload
++}
++
++type soakOutcome struct {
++	echoed   bool
++	overflow bool
++}
++
++func soakTCPIteration(ctx context.Context, pool *Pool, worker, iteration int) (soakOutcome, error) {
++	switch iteration % 12 {
++	case 0:
++		// A consumer that never reads: its bounded downlink queue must reset
++		// only this session once it is more than sessionDownlinkFrames behind.
++		conn, err := pool.DialContext(ctx, fmt.Sprintf("slow-%d.example", worker), 443)
++		if err != nil {
++			return soakOutcome{}, err
++		}
++		defer func() { _ = conn.Close() }()
++		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
++		for index := 0; index < sessionDownlinkFrames+16; index++ {
++			if _, err := conn.Write([]byte("x")); err != nil {
++				return soakOutcome{}, err
++			}
++		}
++		_, err = conn.Read(make([]byte, 1))
++		return soakOutcome{overflow: errors.Is(err, ErrSessionOverflow)}, err
++	case 1:
++		// Open and close before the first payload: the first-payload timer
++		// and the End frame race, and neither may leak.
++		conn, err := pool.DialContext(ctx, fmt.Sprintf("churn-%d.example", worker), 443)
++		if err != nil {
++			return soakOutcome{}, err
++		}
++		return soakOutcome{}, conn.Close()
++	default:
++		payload := soakPayload(worker, iteration)
++		conn, err := pool.DialContext(ctx, fmt.Sprintf("soak-%d.example", worker), 443)
++		if err != nil {
++			return soakOutcome{}, err
++		}
++		defer func() { _ = conn.Close() }()
++		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
++		if _, err := conn.Write(payload); err != nil {
++			return soakOutcome{}, err
++		}
++		echo := make([]byte, len(payload))
++		if _, err := io.ReadFull(conn, echo); err != nil {
++			return soakOutcome{}, err
++		}
++		if !bytes.Equal(echo, payload) {
++			return soakOutcome{}, fmt.Errorf("TCP echo differs: got %d bytes, want %d", len(echo), len(payload))
++		}
++		return soakOutcome{echoed: true}, nil
++	}
++}
++
++func soakUDPIteration(ctx context.Context, pool *Pool, worker, iteration int) (soakOutcome, error) {
++	switch iteration % 12 {
++	case 0:
++		// A UDP consumer that never reads: the queue is allowed to drop
++		// datagrams, and the pool counts every drop.
++		packetConn, err := pool.ListenPacketContext(ctx, fmt.Sprintf("flood-%d.example", worker), 53, [8]byte{})
++		if err != nil {
++			return soakOutcome{}, err
++		}
++		defer func() { _ = packetConn.Close() }()
++		_ = packetConn.SetDeadline(time.Now().Add(2 * time.Second))
++		for index := 0; index < packetDownlinkFrames+32; index++ {
++			if _, err := packetConn.WriteTo([]byte("drop"), faultUDPTarget); err != nil {
++				return soakOutcome{}, err
++			}
++		}
++		return soakOutcome{}, nil
++	case 1:
++		packetConn, err := pool.ListenPacketContext(ctx, fmt.Sprintf("churn-udp-%d.example", worker), 53, [8]byte{})
++		if err != nil {
++			return soakOutcome{}, err
++		}
++		return soakOutcome{}, packetConn.Close()
++	default:
++		payload := soakPayload(worker, iteration)
++		packetConn, err := pool.ListenPacketContext(ctx, fmt.Sprintf("soak-udp-%d.example", worker), 53, [8]byte{})
++		if err != nil {
++			return soakOutcome{}, err
++		}
++		defer func() { _ = packetConn.Close() }()
++		_ = packetConn.SetDeadline(time.Now().Add(2 * time.Second))
++		if _, err := packetConn.WriteTo(payload, faultUDPTarget); err != nil {
++			return soakOutcome{}, err
++		}
++		buffer := make([]byte, len(payload)+16)
++		n, _, err := packetConn.ReadFrom(buffer)
++		if err != nil {
++			return soakOutcome{}, err
++		}
++		if !bytes.Equal(buffer[:n], payload) {
++			return soakOutcome{}, fmt.Errorf("UDP echo differs: got %d bytes, want %d", n, len(payload))
++		}
++		return soakOutcome{echoed: true}, nil
++	}
++}
++
++func TestSoakMixedSessionsUnderFaults(t *testing.T) {
++	duration, workers := soakSettings(t)
++	baseline := goroutineBaseline()
++
++	tcpSeed := &atomic.Int64{}
++	udpSeed := &atomic.Int64{}
++	tcpDialer := &faultDialer{mode: faultEchoTCP, spec: func() faultSpec { return soakCarrierSpec(tcpSeed) }}
++	udpDialer := &faultDialer{mode: faultEchoUDP, spec: func() faultSpec { return soakCarrierSpec(udpSeed) }}
++	t.Cleanup(func() {
++		tcpDialer.closeServers()
++		udpDialer.closeServers()
++	})
++
++	tcpOptions := faultPoolOptions()
++	tcpOptions.MaxConcurrency = 4
++	tcpOptions.MaxConnections = 6
++	tcpOptions.IdleTimeout = 2 * time.Second
++	tcpOptions.WriteTimeout = 300 * time.Millisecond
++	udpOptions := tcpOptions
++	tcpPool := NewPool(tcpDialer.dial, tcpOptions)
++	udpPool := NewPool(udpDialer.dial, udpOptions)
++
++	var (
++		iterations atomic.Int64
++		echoes     atomic.Int64
++		overflows  atomic.Int64
++		kills      atomic.Int64
++	)
++	var unexpectedMu sync.Mutex
++	var unexpected []string
++	record := func(where string, err error) {
++		if soakErrorAllowed(err) {
++			return
++		}
++		unexpectedMu.Lock()
++		if len(unexpected) < 20 {
++			unexpected = append(unexpected, where+": "+err.Error())
++		}
++		unexpectedMu.Unlock()
++	}
++
++	stop := make(chan struct{})
++	deadline := time.Now().Add(duration)
++	var wg sync.WaitGroup
++	for worker := 0; worker < workers; worker++ {
++		wg.Add(1)
++		go func(worker int) {
++			defer wg.Done()
++			protocol := "tcp"
++			if worker%2 == 1 {
++				protocol = "udp"
++			}
++			for iteration := 0; ; iteration++ {
++				select {
++				case <-stop:
++					return
++				default:
++				}
++				if !time.Now().Before(deadline) {
++					return
++				}
++				iterations.Add(1)
++				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
++				var outcome soakOutcome
++				var err error
++				if protocol == "tcp" {
++					outcome, err = soakTCPIteration(ctx, tcpPool, worker, iteration)
++				} else {
++					outcome, err = soakUDPIteration(ctx, udpPool, worker, iteration)
++				}
++				cancel()
++				if outcome.echoed {
++					echoes.Add(1)
++				}
++				if outcome.overflow || errors.Is(err, ErrSessionOverflow) {
++					overflows.Add(1)
++				}
++				record(fmt.Sprintf("%s worker %d iteration %d", protocol, worker, iteration), err)
++			}
++		}(worker)
++	}
++
++	killStop := make(chan struct{})
++	killDone := make(chan struct{})
++	go func() {
++		defer close(killDone)
++		ticker := time.NewTicker(150 * time.Millisecond)
++		defer ticker.Stop()
++		for {
++			select {
++			case <-killStop:
++				return
++			case <-ticker.C:
++				closed := tcpDialer.killOldest(1) + udpDialer.killOldest(1)
++				kills.Add(int64(closed))
++			}
++		}
++	}()
++
++	time.Sleep(duration)
++	close(stop)
++	wg.Wait()
++	close(killStop)
++	<-killDone
++
++	tcpStats := tcpPool.Stats()
++	udpStats := udpPool.Stats()
++	tcpCloseErr := tcpPool.Close()
++	udpCloseErr := udpPool.Close()
++	unexpectedMu.Lock()
++	problems := append([]string(nil), unexpected...)
++	unexpectedMu.Unlock()
++
++	// Emit the whole run's accounting before any assertion can fail, and only
++	// after every worker and the kill ticker have joined: a failed oracle must
++	// still say what the run actually did.
++	t.Logf("soak %v: workers=%d iterations=%d echoes=%d sessionOverflows=%d tcpOverflowEvents=%d udpDrops=%d carrierKills=%d unexpected=%d goroutines=%d",
++		duration, workers, iterations.Load(), echoes.Load(), overflows.Load(),
++		tcpStats.SessionOverflows, udpStats.DroppedDatagrams, kills.Load(), len(problems), runtime.NumGoroutine())
++
++	if tcpCloseErr != nil {
++		t.Errorf("TCP pool close: %v", tcpCloseErr)
++	}
++	if udpCloseErr != nil {
++		t.Errorf("UDP pool close: %v", udpCloseErr)
++	}
++	if echoes.Load() == 0 {
++		t.Error("no session completed an echo")
++	}
++	if tcpStats.SessionOverflows == 0 {
++		t.Errorf("no TCP session overflow: stats %+v", tcpStats)
++	}
++	if udpStats.DroppedDatagrams == 0 {
++		t.Errorf("no UDP datagram drop: stats %+v", udpStats)
++	}
++	if overflows.Load() == 0 {
++		t.Error("no iteration observed ErrSessionOverflow")
++	}
++	if kills.Load() == 0 {
++		t.Error("no carrier was killed")
++	}
++	after := waitForGoroutines(t, baseline+8, 20*time.Second)
++	t.Logf("soak goroutines: baseline %d, after %d", baseline, after)
++	if len(problems) > 0 {
++		t.Errorf("unexpected session errors:\n%s", strings.Join(problems, "\n"))
++	}
++}
++
++// TestSoakOracleCarrierKillProvenance pins the oracle's provenance rule: a
++// midframe truncation on a carrier that killOldest deliberately took down is
++// expected, while the identical truncation from an unexplained peer close is
++// still rejected. The carrier is driven through the real frame decoder, so
++// the test proves the codec wraps the provenance marker rather than the
++// oracle special-casing io.ErrUnexpectedEOF.
++func TestSoakOracleCarrierKillProvenance(t *testing.T) {
++	// Metadata length 8, then only 2 of the 8 metadata bytes before death.
++	prefix := []byte{0, 8, 1, 2}
++	cases := []struct {
++		name        string
++		kill        bool
++		wantAllowed bool
++	}{
++		{name: "intentional-midframe-kill", kill: true, wantAllowed: true},
++		{name: "unexplained-midframe-truncation", kill: false, wantAllowed: false},
++	}
++	for _, testCase := range cases {
++		t.Run(testCase.name, func(t *testing.T) {
++			client, server := net.Pipe()
++			faulty := newFaultConn(client, faultSpec{})
++			t.Cleanup(func() { _ = faulty.Close() })
++			t.Cleanup(func() { _ = server.Close() })
++			dialer := &faultDialer{mode: faultEchoTCP}
++			dialer.servers = []net.Conn{server}
++			dialer.clients = []net.Conn{faulty}
++
++			written := make(chan struct{})
++			go func() {
++				_, _ = server.Write(prefix)
++				close(written)
++			}()
++
++			decoded := make(chan error, 1)
++			go func() {
++				_, err := decodeFramePooled(faulty, make([]byte, MaxMetadataSize))
++				decoded <- err
++			}()
++
++			<-written // The decoder consumed the prefix and is midframe.
++			if testCase.kill {
++				if killed := dialer.killOldest(1); killed != 1 {
++					t.Fatalf("killOldest = %d carriers, want 1", killed)
++				}
++			} else {
++				_ = server.Close()
++			}
++
++			err := <-decoded
++			if err == nil {
++				t.Fatal("truncated frame decoded without error")
++			}
++			if got := soakErrorAllowed(err); got != testCase.wantAllowed {
++				t.Fatalf("soakErrorAllowed(%v) = %v, want %v", err, got, testCase.wantAllowed)
++			}
++			if testCase.kill {
++				if !errors.Is(err, errIntentionalCarrierKill) {
++					t.Fatalf("killed midframe error %v does not carry kill provenance", err)
++				}
++			} else {
++				if !errors.Is(err, io.ErrUnexpectedEOF) {
++					t.Fatalf("truncated midframe error = %v, want io.ErrUnexpectedEOF", err)
++				}
++				if errors.Is(err, errIntentionalCarrierKill) {
++					t.Fatalf("unexplained truncation was tagged with kill provenance: %v", err)
++				}
++			}
++		})
++	}
++}
+diff --git a/transport/muxcool/stats_test.go b/transport/muxcool/stats_test.go
+new file mode 100644
+index 0000000..b844155
+--- /dev/null
++++ b/transport/muxcool/stats_test.go
+@@ -0,0 +1,105 @@
++package muxcool
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"net"
++	"sync/atomic"
++	"testing"
++)
++
++var errTestDial = errors.New("test carrier dial failed")
++
++func TestPoolStatsReportsSessionsQueuesAndDrops(t *testing.T) {
++	tcpDialer := &fakeCarrierDialer{}
++	tcpPool := NewPool(tcpDialer.dial, testPoolOptions())
++	t.Cleanup(func() { _ = tcpPool.Close() })
++	stream, err := tcpPool.DialContext(context.Background(), "stats.example", 443)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = stream.Close() })
++
++	udpDialer := &fakeCarrierDialer{}
++	udpPool := NewPool(udpDialer.dial, testPoolOptions())
++	t.Cleanup(func() { _ = udpPool.Close() })
++	packetConn, err := udpPool.ListenPacketContext(context.Background(), "stats.example", 53, [8]byte{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = packetConn.Close() })
++
++	payload := bytes.Repeat([]byte{0x33}, MaxPayloadSize)
++	tcpCarrier := tcpDialer.carriers[0]
++	tcpCarrier.inject(t, Frame{SessionID: 1, Status: StatusKeep, Option: OptionData, Payload: payload})
++
++	udpCarrier := udpDialer.carriers[0]
++	for i := 0; i < packetDownlinkFrames*2; i++ {
++		udpCarrier.inject(t, Frame{
++			SessionID: 1, Status: StatusKeep, Option: OptionData, Network: NetworkUDP,
++			Destination: "1.1.1.1", Port: 53, Payload: []byte("datagram"),
++		})
++	}
++	waitFor(t, func() bool { return udpPool.Stats().DroppedDatagrams > 0 })
++
++	tcpStats := tcpPool.Stats()
++	if tcpStats.Carriers != 1 || tcpStats.TCPSessions != 1 || tcpStats.UDPSessions != 0 {
++		t.Fatalf("TCP stats = %+v, want one carrier with one TCP session", tcpStats)
++	}
++	udpStats := udpPool.Stats()
++	if udpStats.Carriers != 1 || udpStats.UDPSessions != 1 || udpStats.TCPSessions != 0 {
++		t.Fatalf("UDP stats = %+v, want one carrier with one UDP session", udpStats)
++	}
++	if udpStats.QueuedItems == 0 || udpStats.QueuedBytes == 0 {
++		t.Fatalf("UDP stats = %+v, want queued datagrams", udpStats)
++	}
++
++	// The TCP consumer never reads; the queue overflows and only that
++	// session resets.
++	for i := 0; i < sessionDownlinkFrames*2; i++ {
++		tcpCarrier.inject(t, Frame{SessionID: 1, Status: StatusKeep, Option: OptionData, Payload: payload})
++	}
++	waitFor(t, func() bool { return tcpPool.Stats().SessionOverflows == 1 })
++	waitFor(t, func() bool { return tcpPool.Stats().TCPSessions == 0 })
++
++	_ = stream.Close()
++	_ = packetConn.Close()
++	waitFor(t, func() bool { return tcpPool.Stats().IdleCarriers == 1 })
++	waitFor(t, func() bool { return udpPool.Stats().IdleCarriers == 1 })
++
++	_ = tcpPool.Close()
++	_ = udpPool.Close()
++	if closes := tcpPool.Stats().CarrierCloses["pool"]; closes != 1 {
++		t.Fatalf("TCP pool close count = %d, want 1", closes)
++	}
++	if closes := udpPool.Stats().CarrierCloses["pool"]; closes != 1 {
++		t.Fatalf("UDP pool close count = %d, want 1", closes)
++	}
++}
++
++func TestPoolStatsCountsDialFailures(t *testing.T) {
++	var calls atomic.Int64
++	pool := NewPool(func(context.Context) (net.Conn, error) {
++		calls.Add(1)
++		return nil, errTestDial
++	}, testPoolOptions())
++	t.Cleanup(func() { _ = pool.Close() })
++
++	if _, err := pool.DialContext(context.Background(), "fail.example", 80); err == nil {
++		t.Fatal("dial succeeded")
++	}
++	// 0051 retries the first carrier dial failure immediately, so one
++	// DialContext may perform one or two physical dials. The counter must
++	// follow the dials actually attempted, not a hard-coded single failure.
++	attempts := calls.Load()
++	if attempts < 1 || attempts > 2 {
++		t.Fatalf("carrier dials = %d, want 1 or 2", attempts)
++	}
++	if got := pool.Stats().DialFailures; got != uint64(attempts) {
++		t.Fatalf("dial failures = %d, want %d", got, attempts)
++	}
++	if got := pool.Stats().PendingOpens; got != 0 {
++		t.Fatalf("pending opens = %d, want 0", got)
++	}
++}
+diff --git a/transport/muxcool/worker.go b/transport/muxcool/worker.go
+new file mode 100644
+index 0000000..40da0e0
+--- /dev/null
++++ b/transport/muxcool/worker.go
+@@ -0,0 +1,416 @@
++package muxcool
++
++import (
++	"context"
++	"errors"
++	"net"
++	"os"
++	"sync"
++	"sync/atomic"
++	"time"
++)
++
++var (
++	errWorkerUnavailable = errors.New("mux.cool carrier is unavailable")
++	// ErrCarrierWriteTimeout reports a carrier whose underlying connection
++	// stopped accepting a frame. The carrier is closed: after a partial frame
++	// write the stream cannot be resumed without corrupting the framing.
++	ErrCarrierWriteTimeout = errors.New("mux.cool carrier write stalled")
++)
++
++type carrierWorker struct {
++	conn           net.Conn
++	maxActive      int
++	maxLifetime    int
++	onClosed       func(*carrierWorker)
++	onIdle         func(*carrierWorker)
++	onAvailable    func(*carrierWorker)
++	onOverflow     func()
++	onDatagramDrop func()
++
++	writeToken    chan struct{}
++	writeBuffer   []byte
++	writeTimeout  atomic.Int64
++	writeTimeouts atomic.Uint64
++	buffered      atomic.Int64
++	maxBuffered   atomic.Int64
++	// idleSince is guarded by the owning Pool's mu and records when the
++	// carrier last became idle for cross-pool reclaim grace.
++	idleSince  time.Time
++	mu         sync.Mutex
++	sessions   map[uint16]workerSession
++	nextID     uint32
++	lifetime   int
++	draining   bool
++	closed     bool
++	closedFast atomic.Bool
++	// failed marks a carrier whose write has already failed but whose close
++	// goroutine has not run yet. It must stop accepting sessions at once:
++	// handing one out would give the caller a session that dies with the
++	// carrier before its first byte.
++	failed    atomic.Bool
++	closeErr  error
++	closeOnce sync.Once
++	failOnce  sync.Once
++	closedCh  chan struct{}
++}
++
++func newCarrierWorker(conn net.Conn, maxActive, maxLifetime int, onClosed func(*carrierWorker)) *carrierWorker {
++	w := &carrierWorker{
++		conn:        conn,
++		maxActive:   maxActive,
++		maxLifetime: maxLifetime,
++		onClosed:    onClosed,
++		sessions:    make(map[uint16]workerSession),
++		writeToken:  make(chan struct{}, 1),
++		closedCh:    make(chan struct{}),
++	}
++	w.writeToken <- struct{}{}
++	go w.readLoop()
++	return w
++}
++
++func (w *carrierWorker) openSession(
++	ctx context.Context,
++	destination string,
++	port uint16,
++	firstPayloadTimeout time.Duration,
++) (net.Conn, error) {
++	// ctx bounds opening only: once returned, the session does not depend on it.
++	if err := context.Cause(ctx); err != nil {
++		return nil, err
++	}
++	w.mu.Lock()
++	id, err := w.allocateIDLocked()
++	if err != nil {
++		w.mu.Unlock()
++		return nil, err
++	}
++	conn, logicalSession := makeSession(w, id, destination, port)
++	w.sessions[id] = logicalSession
++	w.mu.Unlock()
++
++	logicalSession.start(firstPayloadTimeout)
++	return conn, nil
++}
++
++func (w *carrierWorker) openPacketSession(
++	destination string,
++	port uint16,
++	globalID [8]byte,
++) (net.PacketConn, error) {
++	w.mu.Lock()
++	id, err := w.allocateIDLocked()
++	if err != nil {
++		w.mu.Unlock()
++		return nil, err
++	}
++	logicalSession := makePacketSession(w, id, destination, port, globalID)
++	w.sessions[id] = logicalSession
++	w.mu.Unlock()
++
++	return logicalSession, nil
++}
++
++func (w *carrierWorker) allocateIDLocked() (uint16, error) {
++	if !w.availableLocked() {
++		err := w.closeErr
++		if err == nil {
++			err = errWorkerUnavailable
++		}
++		return 0, err
++	}
++	w.nextID++
++	w.lifetime++
++	if w.lifetime >= w.maxLifetime || w.nextID == uint32(^uint16(0)) {
++		w.draining = true
++	}
++	return uint16(w.nextID), nil
++}
++
++func (w *carrierWorker) availableLocked() bool {
++	return !w.closed && !w.failed.Load() && !w.draining && len(w.sessions) < w.maxActive && w.lifetime < w.maxLifetime && w.nextID < uint32(^uint16(0))
++}
++
++func (w *carrierWorker) activeSessions() int {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	return len(w.sessions)
++}
++
++func (w *carrierWorker) reportSessionOverflow() {
++	if w.onOverflow != nil {
++		w.onOverflow()
++	}
++}
++
++func (w *carrierWorker) reportDatagramDrop() {
++	if w.onDatagramDrop != nil {
++		w.onDatagramDrop()
++	}
++}
++
++func (w *carrierWorker) drainingState() bool {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	return w.draining
++}
++
++type workerStats struct {
++	carriers      int
++	idle          int
++	draining      int
++	tcpSessions   int
++	udpSessions   int
++	queuedItems   int
++	queuedBytes   int
++	writeTimeouts uint64
++}
++
++func (w *carrierWorker) stats() workerStats {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	stats := workerStats{
++		carriers:      1,
++		writeTimeouts: w.writeTimeouts.Load(),
++	}
++	if w.draining {
++		stats.draining = 1
++	}
++	if len(w.sessions) == 0 {
++		stats.idle = 1
++	}
++	for _, logicalSession := range w.sessions {
++		switch logicalSession.(type) {
++		case *packetSession:
++			stats.udpSessions++
++		default:
++			stats.tcpSessions++
++		}
++		session := logicalSession.stats()
++		stats.queuedItems += session.queuedItems
++		stats.queuedBytes += session.queuedBytes
++	}
++	return stats
++}
++
++// chargeDownlink reserves n bytes of the carrier-wide downlink budget. A
++// zero budget disables the cap; the per-session queue still bounds each
++// session.
++func (w *carrierWorker) chargeDownlink(n int) bool {
++	limit := w.maxBuffered.Load()
++	if limit <= 0 {
++		return true
++	}
++	total := w.buffered.Add(int64(n))
++	if total > limit {
++		w.buffered.Add(-int64(n))
++		return false
++	}
++	return true
++}
++
++func (w *carrierWorker) creditDownlink(n int) {
++	if w.maxBuffered.Load() <= 0 || n <= 0 {
++		return
++	}
++	w.buffered.Add(-int64(n))
++}
++
++func (w *carrierWorker) writeFrame(frame Frame) error {
++	return w.writeFrameDeadline(frame, time.Time{})
++}
++
++// writeFrameDeadline serializes one whole frame on the carrier. The deadline
++// bounds both the wait for the write turn and the physical write; a timeout
++// during the write closes the carrier because the frame may be partial. A
++// timeout while waiting for the turn leaves the carrier untouched.
++func (w *carrierWorker) writeFrameDeadline(frame Frame, deadline time.Time) error {
++	deadline, err := w.acquireWrite(deadline)
++	if err != nil {
++		return err
++	}
++	defer w.releaseWrite()
++
++	if w.closedFast.Load() {
++		return w.closeCause()
++	}
++	raw, err := encodeFrame(w.writeBuffer, frame)
++	if err != nil {
++		return err
++	}
++	w.writeBuffer = raw[:0]
++	if w.closedFast.Load() {
++		return w.closeCause()
++	}
++	if !deadline.IsZero() {
++		_ = w.conn.SetWriteDeadline(deadline)
++	} else {
++		_ = w.conn.SetWriteDeadline(time.Time{})
++	}
++	err = writeFull(w.conn, raw)
++	if err != nil {
++		if isNetTimeout(err) {
++			w.writeTimeouts.Add(1)
++			err = ErrCarrierWriteTimeout
++		}
++		w.fail(err)
++	}
++	return err
++}
++
++func (w *carrierWorker) acquireWrite(deadline time.Time) (time.Time, error) {
++	deadline = w.clampWriteDeadline(deadline)
++	// The uncontended path is one frame after another on the same carrier;
++	// a timer per frame would cost more than the frame itself.
++	select {
++	case <-w.writeToken:
++		if !deadline.IsZero() && !time.Now().Before(deadline) {
++			// Nothing was written; an expired caller deadline must not turn
++			// into a carrier write timeout and kill the connection.
++			w.releaseWrite()
++			return deadline, os.ErrDeadlineExceeded
++		}
++		return deadline, nil
++	default:
++	}
++	if !deadline.IsZero() && !time.Now().Before(deadline) {
++		return deadline, os.ErrDeadlineExceeded
++	}
++	if deadline.IsZero() {
++		select {
++		case <-w.writeToken:
++			return deadline, nil
++		case <-w.closedCh:
++			return deadline, w.closeCause()
++		}
++	}
++	timer := time.NewTimer(time.Until(deadline))
++	defer timer.Stop()
++	select {
++	case <-w.writeToken:
++		return deadline, nil
++	case <-timer.C:
++		return deadline, os.ErrDeadlineExceeded
++	case <-w.closedCh:
++		return deadline, w.closeCause()
++	}
++}
++
++func (w *carrierWorker) clampWriteDeadline(deadline time.Time) time.Time {
++	if timeout := time.Duration(w.writeTimeout.Load()); timeout > 0 {
++		limit := time.Now().Add(timeout)
++		if deadline.IsZero() || deadline.After(limit) {
++			return limit
++		}
++	}
++	return deadline
++}
++
++func (w *carrierWorker) releaseWrite() {
++	w.writeToken <- struct{}{}
++}
++
++func (w *carrierWorker) closeCause() error {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	if w.closeErr != nil {
++		return w.closeErr
++	}
++	return net.ErrClosed
++}
++
++// fail closes the carrier once. The close runs in its own goroutine because
++// it fans out to sessions whose End frames call writeFrame again; closing
++// inline would re-enter the write turn held by the failing caller.
++func (w *carrierWorker) fail(cause error) {
++	w.failOnce.Do(func() {
++		// The close runs in its own goroutine (see close), so the size of that
++		// window must not decide whether a new session lands on the dying
++		// carrier.
++		w.failed.Store(true)
++		go w.close(cause)
++	})
++}
++
++func (w *carrierWorker) removeSession(id uint16) {
++	w.mu.Lock()
++	wasFull := len(w.sessions) >= w.maxActive
++	delete(w.sessions, id)
++	isIdle := len(w.sessions) == 0
++	shouldClose := !w.closed && w.draining && isIdle
++	isAvailable := w.availableLocked()
++	w.mu.Unlock()
++	if shouldClose {
++		w.close(nil)
++		return
++	}
++	if wasFull && isAvailable && w.onAvailable != nil {
++		w.onAvailable(w)
++	}
++	if isIdle && w.onIdle != nil {
++		w.onIdle(w)
++	}
++}
++
++func (w *carrierWorker) readLoop() {
++	metadataBuffer := make([]byte, MaxMetadataSize)
++	for {
++		frame, err := decodeFramePooled(w.conn, metadataBuffer)
++		if err != nil {
++			w.close(err)
++			return
++		}
++		if frame.Status == StatusKeepAlive {
++			frame.releasePayload()
++			continue
++		}
++
++		w.mu.Lock()
++		logicalSession := w.sessions[frame.SessionID]
++		w.mu.Unlock()
++		if logicalSession == nil {
++			frame.releasePayload()
++			if frame.Status == StatusEnd {
++				continue
++			}
++			if err := w.writeFrame(Frame{SessionID: frame.SessionID, Status: StatusEnd}); err != nil {
++				return
++			}
++			continue
++		}
++
++		if err := logicalSession.deliverDecodedFrame(frame); err != nil && !errors.Is(err, net.ErrClosed) {
++			w.close(err)
++			return
++		}
++	}
++}
++
++func (w *carrierWorker) close(cause error) {
++	w.closeOnce.Do(func() {
++		if cause == nil {
++			cause = net.ErrClosed
++		}
++
++		w.closedFast.Store(true)
++		w.mu.Lock()
++		w.closed = true
++		w.closeErr = cause
++		sessions := make([]workerSession, 0, len(w.sessions))
++		for _, logicalSession := range w.sessions {
++			sessions = append(sessions, logicalSession)
++		}
++		w.sessions = nil
++		w.mu.Unlock()
++		close(w.closedCh)
++
++		_ = w.conn.Close()
++		for _, logicalSession := range sessions {
++			logicalSession.closeCarrier(cause)
++		}
++		if w.onClosed != nil {
++			w.onClosed(w)
++		}
++	})
++}

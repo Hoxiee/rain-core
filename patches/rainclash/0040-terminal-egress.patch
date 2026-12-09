@@ -1,0 +1,2093 @@
+Terminal egress ownership and resource domains
+
+Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
+
+diff --git a/adapter/adapter.go b/adapter/adapter.go
+index 9cd4fa0..454d249 100644
+--- a/adapter/adapter.go
++++ b/adapter/adapter.go
+@@ -317,3 +364,15 @@ func urlToMetadata(rawURL string) (addr C.Metadata, err error) {
+ 	err = addr.SetRemoteAddress(net.JoinHostPort(u.Hostname(), port))
+ 	return
+ }
++
++func (p *Proxy) dialMetadata(metadata *C.Metadata) *C.Metadata {
++	if !metadata.WorkPinnedIP.IsValid() {
++		return metadata
++	}
++	if _, group := p.ProxyAdapter.(interface{ Proxies() []C.Proxy }); group {
++		return metadata
++	}
++	copy := *metadata
++	copy.Host, copy.DstIP, copy.DNSMode = "", metadata.WorkPinnedIP, C.DNSNormal
++	return &copy
++}
+diff --git a/adapter/outbound/base.go b/adapter/outbound/base.go
+index dfd37bf..1fbe7ba 100644
+--- a/adapter/outbound/base.go
++++ b/adapter/outbound/base.go
+@@ -12,6 +12,7 @@ import (
+ 	N "github.com/metacubex/mihomo/common/net"
+ 	"github.com/metacubex/mihomo/common/utils"
+ 	"github.com/metacubex/mihomo/component/dialer"
++	"github.com/metacubex/mihomo/component/egress"
+ 	"github.com/metacubex/mihomo/component/fragment"
+ 	"github.com/metacubex/mihomo/component/proxydialer"
+ 	"github.com/metacubex/mihomo/component/resolver"
+@@ -145,6 +154,9 @@ func (b *Base) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
+ 
+ // DialOptions return []dialer.Option from struct
+ func (b *Base) DialOptions() (opts []dialer.Option) {
++	if b.domain != nil {
++		opts = append(opts, dialer.WithDomain(b.domain))
++	}
+ 	if b.iface != "" {
+ 		opts = append(opts, dialer.WithInterface(b.iface))
+ 	}
+@@ -224,6 +238,9 @@ func (b *BasicOption) NewDialer(opts []dialer.Option) C.Dialer {
+ 	if fragmentConfig, err := b.FragmentOpts.Parse(); err == nil {
+ 		cDialer = fragment.NewDialer(cDialer, fragmentConfig)
+ 	}
++	if b.DialerForAPI != nil || b.DialerProxy != "" {
++		return egress.Bind(dialer.NewDialer(opts...).Domain(), cDialer)
++	}
+ 	return cDialer
+ }
+ 
+diff --git a/adapter/outbound/dns.go b/adapter/outbound/dns.go
+index 2a2d07e..fcf7424 100644
+--- a/adapter/outbound/dns.go
++++ b/adapter/outbound/dns.go
+@@ -8,6 +8,7 @@ import (
+ 
+ 	N "github.com/metacubex/mihomo/common/net"
+ 	"github.com/metacubex/mihomo/common/pool"
++	"github.com/metacubex/mihomo/component/egress"
+ 	"github.com/metacubex/mihomo/component/resolver"
+ 	C "github.com/metacubex/mihomo/constant"
+ 	"github.com/metacubex/mihomo/log"
+@@ -40,6 +41,7 @@ func (d *Dns) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.
+ 
+ 	return NewPacketConn(&dnsPacketConn{
+ 		response: make(chan dnsPacket, 1),
++		domain:   d.domain,
+ 		ctx:      ctx,
+ 		cancel:   cancel,
+ 	}, d), nil
+@@ -60,6 +62,7 @@ type dnsPacket struct {
+ 
+ // dnsPacketConn implements net.PacketConn
+ type dnsPacketConn struct {
++	domain   egress.Domain
+ 	response chan dnsPacket
+ 	ctx      context.Context
+ 	cancel   context.CancelFunc
+@@ -107,21 +110,28 @@ func (d *dnsPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
+ 		ctx, cancel := context.WithTimeout(d.ctx, resolver.DefaultDnsRelayTimeout)
+ 		defer cancel()
+ 
+-		buf, err := resolver.RelayDnsPacket(ctx, buf[:len(p)], buf)
+-		if err != nil {
+-			put()
+-			return
+-		}
+-
+-		packet := dnsPacket{
+-			data: buf,
+-			put:  put,
+-			addr: addr,
+-		}
+-		select {
+-		case d.response <- packet:
+-			break
+-		case <-d.ctx.Done():
++		published := false
++		_ = egress.Run(d.domain, func(live context.Context) error {
++			stop := context.AfterFunc(live, cancel)
++			defer stop()
++			return resolver.RelayDnsPacketTo(ctx, buf[:len(p)], buf, func(buf []byte) error {
++				published = true
++
++				packet := dnsPacket{
++					data: buf,
++					put:  put,
++					addr: addr,
++				}
++				select {
++				case d.response <- packet:
++					return nil
++				case <-ctx.Done():
++					put()
++					return ctx.Err()
++				}
++			})
++		})
++		if !published {
+ 			put()
+ 		}
+ 	}()
+diff --git a/adapter/outbound/hysteria.go b/adapter/outbound/hysteria.go
+index 2603295..fdf1644 100644
+--- a/adapter/outbound/hysteria.go
++++ b/adapter/outbound/hysteria.go
+@@ -13,6 +13,7 @@ import (
+ 	"github.com/metacubex/mihomo/component/ca"
+ 	"github.com/metacubex/mihomo/component/dialer"
+ 	"github.com/metacubex/mihomo/component/ech"
++	"github.com/metacubex/mihomo/component/egress"
+ 	C "github.com/metacubex/mihomo/constant"
+ 	"github.com/metacubex/mihomo/log"
+ 	hyCongestion "github.com/metacubex/mihomo/transport/hysteria/congestion"
+@@ -72,7 +73,8 @@ func (h *Hysteria) ListenPacketContext(ctx context.Context, metadata *C.Metadata
+ 
+ func (h *Hysteria) genHdc(ctx context.Context) hyUtils.PacketDialer {
+ 	return &hyDialerWithContext{
+-		ctx: context.Background(),
++		domain: h.domain,
++		ctx:    context.Background(),
+ 		hyDialer: func(network string, rAddr net.Addr) (net.PacketConn, error) {
+ 			rAddrPort, _ := netip.ParseAddrPort(rAddr.String())
+ 			return h.dialer.ListenPacket(ctx, network, "", rAddrPort)
+@@ -304,7 +307,10 @@ func (c *hyPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
+ 	return
+ }
+ 
++func (h *hyDialerWithContext) Domain() egress.Domain { return h.domain }
++
+ type hyDialerWithContext struct {
++	domain     egress.Domain
+ 	hyDialer   func(network string, rAddr net.Addr) (net.PacketConn, error)
+ 	ctx        context.Context
+ 	remoteAddr func(host string) (net.Addr, error)
+diff --git a/adapter/outbound/wireguard.go b/adapter/outbound/wireguard.go
+index 54a671e..08355ff 100644
+--- a/adapter/outbound/wireguard.go
++++ b/adapter/outbound/wireguard.go
+@@ -16,6 +16,7 @@ import (
+ 
+ 	"github.com/metacubex/mihomo/common/atomic"
+ 	"github.com/metacubex/mihomo/component/dialer"
++	"github.com/metacubex/mihomo/component/egress"
+ 	"github.com/metacubex/mihomo/component/proxydialer"
+ 	"github.com/metacubex/mihomo/component/resolver"
+ 	"github.com/metacubex/mihomo/component/slowdown"
+@@ -43,6 +44,7 @@ const (
+ )
+ 
+ type wireguardGoDevice interface {
++	Up() error
+ 	Close()
+ 	IpcSet(uapiConf string) error
+ }
+@@ -840,6 +843,27 @@ func (w *WireGuard) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.
+ 	return NewConn(conn, w), nil
+ }
+ 
++func (w *WireGuard) StartTransport(ctx context.Context) error {
++	return egress.Run(w.domain, func(live context.Context) error {
++		ctx, cancel := context.WithCancel(ctx)
++		stop := context.AfterFunc(live, cancel)
++		defer stop()
++		defer cancel()
++		if err := w.init(ctx); err != nil {
++			return err
++		}
++		w.deviceMutex.Lock()
++		defer w.deviceMutex.Unlock()
++		if err := ctx.Err(); err != nil {
++			return err
++		}
++		if err := w.runCtx.Err(); err != nil {
++			return err
++		}
++		return w.device.Up()
++	})
++}
++
+ func (w *WireGuard) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (_ C.PacketConn, err error) {
+ 	var pc net.PacketConn
+ 	if err = w.init(ctx); err != nil {
+diff --git a/component/dialer/dialer.go b/component/dialer/dialer.go
+index 24ab67f..edda88b 100644
+--- a/component/dialer/dialer.go
++++ b/component/dialer/dialer.go
+@@ -13,6 +13,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/metacubex/mihomo/common/atomic"
++	"github.com/metacubex/mihomo/component/egress"
+ 	"github.com/metacubex/mihomo/component/keepalive"
+ 	"github.com/metacubex/mihomo/component/mptcp"
+ 	"github.com/metacubex/mihomo/component/resolver"
+@@ -39,6 +40,17 @@ func GetTcpConcurrent() bool {
+ 
+ func DialContext(ctx context.Context, network, address string, options ...Option) (net.Conn, error) {
+ 	opt := applyOptions(options...)
++	if !opt.domainSet {
++		if err := egress.CheckUnowned(); err != nil {
++			return nil, err
++		}
++		opt.domain, opt.domainSet = egress.Snapshot(), true
++	}
++	if checked, ok := opt.domain.(interface{ Check(string, string) error }); ok {
++		if err := checked.Check(network, address); err != nil {
++			return nil, err
++		}
++	}
+ 
+ 	if opt.network == 4 || opt.network == 6 {
+ 		if strings.Contains(network, "tcp") {
+@@ -50,7 +62,17 @@ func DialContext(ctx context.Context, network, address string, options ...Option
+ 		network = fmt.Sprintf("%s%d", network, opt.network)
+ 	}
+ 
+-	ips, port, err := parseAddr(ctx, network, address, opt.resolver)
++	var ips []netip.Addr
++	var port string
++	var err error
++	err = egress.Run(opt.domain, func(live context.Context) error {
++		lookupContext, cancel := context.WithCancel(ctx)
++		stop := context.AfterFunc(live, cancel)
++		defer stop()
++		defer cancel()
++		ips, port, err = parseAddr(egress.WithDomain(lookupContext, opt.domain), network, address, opt.resolver)
++		return err
++	})
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -83,15 +105,34 @@ func ListenPacket(ctx context.Context, network, address string, rAddrPort netip.
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	if !opt.domainSet {
++		if err := egress.CheckUnowned(); err != nil {
++			return nil, err
++		}
++		opt.domain, opt.domainSet = egress.Snapshot(), true
++	}
++	if opt.domain != nil {
++		return opt.domain.ListenPacket(ctx, network, address, lc.ListenPacket)
++	}
+ 	return lc.ListenPacket(ctx, network, address)
+ }
+ 
+ // Listen creates a TCP listener with the same socket policy as ListenPacket.
+ func Listen(ctx context.Context, network, address string, options ...Option) (net.Listener, error) {
+-	lc, address, err := listenConfig(network, address, netip.AddrPort{}, applyOptions(options...))
++	opt := applyOptions(options...)
++	lc, address, err := listenConfig(network, address, netip.AddrPort{}, opt)
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	if !opt.domainSet {
++		if err := egress.CheckUnowned(); err != nil {
++			return nil, err
++		}
++		opt.domain, opt.domainSet = egress.Snapshot(), true
++	}
++	if opt.domain != nil {
++		return opt.domain.Listen(ctx, network, address, lc.Listen)
++	}
+ 	return lc.Listen(ctx, network, address)
+ }
+ 
+@@ -138,6 +179,13 @@ func listenConfig(network, address string, rAddrPort netip.AddrPort, opt option)
+ }
+ 
+ func dialContext(ctx context.Context, network string, destination netip.Addr, port string, opt option) (net.Conn, error) {
++	if opt.domain != nil {
++		domain := opt.domain
++		opt.domain = nil
++		return domain.DialContext(ctx, network, net.JoinHostPort(destination.String(), port), func(ctx context.Context, _, _ string) (net.Conn, error) {
++			return dialContext(ctx, network, destination, port, opt)
++		})
++	}
+ 	var address string
+ 	destination, port = resolver.LookupIP4P(destination, port)
+ 	address = net.JoinHostPort(destination.String(), port)
+@@ -417,6 +465,8 @@ func listenAddressIsLoopback(address string) bool {
+ 	return err == nil && ip.Unmap().IsLoopback()
+ }
+ 
++func (d Dialer) Domain() egress.Domain { return d.Opt.domain }
++
+ type Dialer struct {
+ 	Opt option
+ }
+@@ -431,5 +481,12 @@ func (d Dialer) ListenPacket(ctx context.Context, network, address string, rAddr
+ 
+ func NewDialer(options ...Option) Dialer {
+ 	opt := applyOptions(options...)
++	if !opt.domainSet {
++		// A missing owner is not an owner: keep domainSet false so the dial
++		// path still runs CheckUnowned and takes the owner current then.
++		if domain := egress.Snapshot(); domain != nil {
++			opt.domain, opt.domainSet = domain, true
++		}
++	}
+ 	return Dialer{Opt: opt}
+ }
+diff --git a/component/dialer/egress_test.go b/component/dialer/egress_test.go
+new file mode 100644
+index 0000000..02d996e
+--- /dev/null
++++ b/component/dialer/egress_test.go
+@@ -0,0 +1,61 @@
++package dialer
++
++import (
++	"context"
++	"errors"
++	"io"
++	"net"
++	"net/netip"
++	"testing"
++
++	"github.com/metacubex/mihomo/component/egress"
++)
++
++var errRefused = errors.New("refused")
++
++type testDomain struct{}
++
++func (*testDomain) Run(f func(context.Context) error) error { return f(context.Background()) }
++func (*testDomain) DialContext(ctx context.Context, network, address string, dial func(context.Context, string, string) (net.Conn, error)) (net.Conn, error) {
++	return dial(ctx, network, address)
++}
++func (*testDomain) ListenPacket(ctx context.Context, network, address string, listen func(context.Context, string, string) (net.PacketConn, error)) (net.PacketConn, error) {
++	return listen(ctx, network, address)
++}
++func (*testDomain) Listen(ctx context.Context, network, address string, listen func(context.Context, string, string) (net.Listener, error)) (net.Listener, error) {
++	return listen(ctx, network, address)
++}
++func (*testDomain) Track(io.Closer) (func(), error) { return func() {}, nil }
++
++// A missing capture must not read as an owned transport: the unowned policy
++// still has to run, including for a dialer built before an owner appeared.
++func TestMissingOwnerStillChecksUnowned(t *testing.T) {
++	previousCapture, previousUnowned := egress.Capture, egress.Unowned
++	t.Cleanup(func() {
++		egress.Capture = previousCapture
++		egress.Unowned = previousUnowned
++	})
++	egress.Capture = func() egress.Domain { return nil }
++	egress.Unowned = func() error { return errRefused }
++
++	for name, dial := range map[string]func() error{
++		"new dialer": func() error {
++			_, err := NewDialer().DialContext(context.Background(), "tcp", "192.0.2.1:80")
++			return err
++		},
++		"explicit nil domain": func() error {
++			_, err := DialContext(context.Background(), "tcp", "192.0.2.1:80", WithDomain(nil))
++			return err
++		},
++		"listen packet": func() error {
++			_, err := NewDialer().ListenPacket(context.Background(), "udp", "192.0.2.1:80", netip.MustParseAddrPort("192.0.2.1:80"))
++			return err
++		},
++	} {
++		t.Run(name, func(t *testing.T) {
++			if err := dial(); !errors.Is(err, errRefused) {
++				t.Fatalf("dial error %v, want the unowned refusal", err)
++			}
++		})
++	}
++}
+diff --git a/component/dialer/options.go b/component/dialer/options.go
+index c1c622d..21cebcd 100644
+--- a/component/dialer/options.go
++++ b/component/dialer/options.go
+@@ -6,6 +6,7 @@ import (
+ 	"net/netip"
+ 
+ 	"github.com/metacubex/mihomo/common/atomic"
++	"github.com/metacubex/mihomo/component/egress"
+ 	"github.com/metacubex/mihomo/component/resolver"
+ )
+ 
+@@ -31,6 +32,8 @@ func (f NetDialerFunc) DialContext(ctx context.Context, network, address string)
+ }
+ 
+ type option struct {
++	domain        egress.Domain
++	domainSet     bool
+ 	interfaceName string
+ 	fallbackBind  bool
+ 	addrReuse     bool
+@@ -45,6 +48,10 @@ type option struct {
+ 
+ type Option func(opt *option)
+ 
++func WithDomain(domain egress.Domain) Option {
++	return func(opt *option) { opt.domain, opt.domainSet = domain, domain != nil }
++}
++
+ func WithInterface(name string) Option {
+ 	return func(opt *option) {
+ 		opt.interfaceName = name
+diff --git a/component/egress/domain.go b/component/egress/domain.go
+new file mode 100644
+index 0000000..b3cbe76
+--- /dev/null
++++ b/component/egress/domain.go
+@@ -0,0 +1,127 @@
++package egress
++
++import (
++	"context"
++	"errors"
++	"io"
++	"net"
++	"net/netip"
++	"reflect"
++)
++
++type Domain interface {
++	Run(func(context.Context) error) error
++	DialContext(context.Context, string, string, func(context.Context, string, string) (net.Conn, error)) (net.Conn, error)
++	ListenPacket(context.Context, string, string, func(context.Context, string, string) (net.PacketConn, error)) (net.PacketConn, error)
++	Listen(context.Context, string, string, func(context.Context, string, string) (net.Listener, error)) (net.Listener, error)
++}
++
++var Capture func() Domain
++var Unowned func() error
++var UDPPartition func() string
++
++type domainKey struct{}
++
++func WithDomain(ctx context.Context, domain Domain) context.Context {
++	if domain == nil {
++		return ctx
++	}
++	return context.WithValue(ctx, domainKey{}, domain)
++}
++
++func FromContext(ctx context.Context) Domain {
++	if domain, ok := ctx.Value(domainKey{}).(Domain); ok {
++		return domain
++	}
++	return Snapshot()
++}
++
++func FromConn(conn net.Conn) Domain {
++	var value any = conn
++	for value != nil {
++		if owner, ok := value.(interface{ Domain() Domain }); ok {
++			return owner.Domain()
++		}
++		switch wrapped := value.(type) {
++		case interface{ Upstream() any }:
++			value = wrapped.Upstream()
++		case interface{ NetConn() net.Conn }:
++			value = wrapped.NetConn()
++		default:
++			return Snapshot()
++		}
++	}
++	return Snapshot()
++}
++
++func Snapshot() Domain {
++	if Capture != nil {
++		return Capture()
++	}
++	return nil
++}
++
++// Same reports whether two domains name the same owner. A value whose type
++// cannot be compared is never reused, so its listeners are rebuilt.
++func Same(a, b Domain) bool {
++	if a == nil || b == nil {
++		return a == nil && b == nil
++	}
++	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
++	return ta == tb && ta.Comparable() && a == b
++}
++
++func CheckUnowned() error {
++	if Unowned != nil {
++		return Unowned()
++	}
++	return nil
++}
++
++func Run(domain Domain, effect func(context.Context) error) error {
++	if domain != nil {
++		return domain.Run(effect)
++	}
++	return effect(context.Background())
++}
++
++type Dialer interface {
++	DialContext(context.Context, string, string) (net.Conn, error)
++	ListenPacket(context.Context, string, string, netip.AddrPort) (net.PacketConn, error)
++}
++
++type domainDialer struct {
++	inner  Dialer
++	domain Domain
++}
++
++func (d *domainDialer) Domain() Domain { return d.domain }
++
++func (d *domainDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
++	return d.domain.DialContext(ctx, network, address, d.inner.DialContext)
++}
++
++func (d *domainDialer) ListenPacket(ctx context.Context, network, address string, remote netip.AddrPort) (net.PacketConn, error) {
++	return d.domain.ListenPacket(ctx, network, address, func(ctx context.Context, network, address string) (net.PacketConn, error) {
++		return d.inner.ListenPacket(ctx, network, address, remote)
++	})
++}
++
++func Bind(domain Domain, inner Dialer) Dialer {
++	if domain == nil {
++		return inner
++	}
++	return &domainDialer{inner: inner, domain: domain}
++}
++
++func Track(domain Domain, closer io.Closer) (func(), error) {
++	if domain == nil {
++		return func() {}, nil
++	}
++	if owner, ok := domain.(interface {
++		Track(io.Closer) (func(), error)
++	}); ok {
++		return owner.Track(closer)
++	}
++	return nil, errors.New("transport domain cannot track a resource")
++}
+diff --git a/component/http/http.go b/component/http/http.go
+index a0f8823..18d0089 100644
+--- a/component/http/http.go
++++ b/component/http/http.go
+@@ -11,6 +11,7 @@ import (
+ 
+ 	"github.com/metacubex/mihomo/component/ca"
+ 	"github.com/metacubex/mihomo/component/dialer"
++	"github.com/metacubex/mihomo/component/egress"
+ 	C "github.com/metacubex/mihomo/constant"
+ 	"github.com/metacubex/mihomo/listener/inner"
+ 
+@@ -30,6 +31,11 @@ func SetUA(UA string) {
+ }
+ 
+ func HttpRequest(ctx context.Context, url, method string, header map[string][]string, body io.Reader, options ...Option) (*http.Response, error) {
++	domain := egress.FromContext(ctx)
++	if err := egress.Run(domain, func(context.Context) error { return nil }); err != nil {
++		return nil, err
++	}
++	ctx = egress.WithDomain(ctx, domain)
+ 	opt := option{}
+ 	for _, o := range options {
+ 		o(&opt)
+@@ -76,13 +82,19 @@ func HttpRequest(ctx context.Context, url, method string, header map[string][]st
+ 		TLSHandshakeTimeout:   10 * time.Second,
+ 		ExpectContinueTimeout: 1 * time.Second,
+ 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+-			if opt.dialer != nil {
+-				return opt.dialer.DialContext(ctx, network, address)
++			dial := func(ctx context.Context, network, address string) (net.Conn, error) {
++				if opt.dialer != nil {
++					return opt.dialer.DialContext(ctx, network, address)
++				}
++				if conn, err := inner.HandleTcpContext(egress.WithDomain(ctx, domain), inner.GetTunnel(), address, opt.specialProxy); err == nil {
++					return conn, nil
++				}
++				return dialer.DialContext(ctx, network, address, dialer.WithDomain(domain))
+ 			}
+-			if conn, err := inner.HandleTcp(inner.GetTunnel(), address, opt.specialProxy); err == nil {
+-				return conn, nil
++			if domain != nil {
++				return domain.DialContext(ctx, network, address, dial)
+ 			}
+-			return dialer.DialContext(ctx, network, address)
++			return dial(ctx, network, address)
+ 		},
+ 		TLSClientConfig: tlsConfig,
+ 	}
+diff --git a/component/resolver/relay.go b/component/resolver/relay.go
+index aef6046..ae21115 100644
+--- a/component/resolver/relay.go
++++ b/component/resolver/relay.go
+@@ -56,27 +56,25 @@ func RelayDnsConn(ctx context.Context, conn net.Conn, readTimeout time.Duration)
+ 			defer cancel()
+ 			inData := buff[:n]
+ 			outBuff := buff[2:]
+-			msg, err := relayDnsPacket(ctx, inData, outBuff, 0)
+-			if err != nil {
+-				return err
+-			}
+-
+-			if &msg[0] == &outBuff[0] { // msg is still in the buff
+-				binary.BigEndian.PutUint16(buff[:2], uint16(len(msg)))
+-				outBuff = buff[:2+len(msg)]
+-			} else { // buff not big enough (WTF???)
+-				newBuff := pool.Get(len(msg) + 2)
+-				defer pool.Put(newBuff)
+-				binary.BigEndian.PutUint16(newBuff[:2], uint16(len(msg)))
+-				copy(newBuff[2:], msg)
+-				outBuff = newBuff
+-			}
+-
+-			_, err = conn.Write(outBuff)
+-			if err != nil {
+-				return err
+-			}
+-			return nil
++			return relayDnsPacketTo(ctx, inData, outBuff, 0, func(msg []byte) error {
++
++				if &msg[0] == &outBuff[0] { // msg is still in the buff
++					binary.BigEndian.PutUint16(buff[:2], uint16(len(msg)))
++					outBuff = buff[:2+len(msg)]
++				} else { // buff not big enough (WTF???)
++					newBuff := pool.Get(len(msg) + 2)
++					defer pool.Put(newBuff)
++					binary.BigEndian.PutUint16(newBuff[:2], uint16(len(msg)))
++					copy(newBuff[2:], msg)
++					outBuff = newBuff
++				}
++
++				_, err = conn.Write(outBuff)
++				if err != nil {
++					return err
++				}
++				return nil
++			})
+ 		}()
+ 		if err != nil {
+ 			return err
+@@ -85,38 +83,54 @@ func RelayDnsConn(ctx context.Context, conn net.Conn, readTimeout time.Duration)
+ 	return nil
+ }
+ 
+-func relayDnsPacket(ctx context.Context, payload []byte, target []byte, maxSize int) ([]byte, error) {
++func relayDnsPacket(ctx context.Context, payload []byte, target []byte, maxSize int) (reply []byte, err error) {
++	err = relayDnsPacketTo(ctx, payload, target, maxSize, func(data []byte) error { reply = data; return nil })
++	return
++}
++
++func RelayDnsPacketTo(ctx context.Context, payload, target []byte, publish func([]byte) error) error {
++	return relayDnsPacketTo(ctx, payload, target, SafeDnsPacketSize, publish)
++}
++
++func relayDnsPacketTo(ctx context.Context, payload []byte, target []byte, maxSize int, publish func([]byte) error) error {
+ 	msg := &D.Msg{}
+ 	if err := msg.Unpack(payload); err != nil {
+-		return nil, err
++		return err
+ 	}
++	published := false
++	err := ServeMsgTo(ctx, msg, func(r *D.Msg) error {
+ 
+-	r, err := ServeMsg(ctx, msg)
+-	if err != nil {
+-		m := new(D.Msg)
+-		m.SetRcode(msg, D.RcodeServerFailure)
+-		return m.PackBuffer(target)
+-	}
+-
+-	r.SetRcode(msg, r.Rcode)
+-	if maxSize > 0 { // udp
+-		if size := RequestUDPSize(msg); size < maxSize {
+-			maxSize = size
++		r.SetRcode(msg, r.Rcode)
++		if maxSize > 0 { // udp
++			if size := RequestUDPSize(msg); size < maxSize {
++				maxSize = size
++			}
++			r.Truncate(maxSize)
+ 		}
+-		r.Truncate(maxSize)
+-	}
+-	r.Compress = true
+-	data, err := r.PackBuffer(target)
+-	if err != nil {
+-		return nil, err
+-	}
+-	// PackBuffer sizes its scratch space by the *uncompressed* message length and may
+-	// have allocated a new slice even though the compressed result fits into target.
+-	// Callers (e.g. the tun dns hijack) assume the result is backed by target, so copy it back.
+-	if len(data) > 0 && len(data) <= len(target) && &data[0] != &target[0] {
+-		data = target[:copy(target, data)]
++		r.Compress = true
++		data, err := r.PackBuffer(target)
++		if err != nil {
++			return err
++		}
++		// PackBuffer sizes its scratch space by the *uncompressed* message length and may
++		// have allocated a new slice even though the compressed result fits into target.
++		// Callers (e.g. the tun dns hijack) assume the result is backed by target, so copy it back.
++		if len(data) > 0 && len(data) <= len(target) && &data[0] != &target[0] {
++			data = target[:copy(target, data)]
++		}
++		published = true
++		return publish(data)
++	})
++	if err != nil && !published {
++		failure := new(D.Msg)
++		failure.SetRcode(msg, D.RcodeServerFailure)
++		data, packErr := failure.PackBuffer(target)
++		if packErr != nil {
++			return packErr
++		}
++		return publish(data)
+ 	}
+-	return data, nil
++	return err
+ }
+ 
+ // RelayDnsPacket will truncate udp message up to SafeDnsPacketSize
+diff --git a/component/resolver/service.go b/component/resolver/service.go
+index 8b8f115..62e941b 100644
+--- a/component/resolver/service.go
++++ b/component/resolver/service.go
+@@ -8,6 +8,33 @@ import (
+ 
+ var DefaultService Service
+ 
++var WorkQueryHook func(context.Context, *D.Msg, func(*D.Msg) error) (bool, error)
++
++func ServeMsgTo(ctx context.Context, msg *D.Msg, publish func(*D.Msg) error) error {
++	return ServeServiceTo(ctx, DefaultService, msg, publish)
++}
++
++func ServeServiceTo(ctx context.Context, service Service, msg *D.Msg, publish func(*D.Msg) error) error {
++	if controlled, ok := service.(interface {
++		ServeMsgTo(context.Context, *D.Msg, func(*D.Msg) error) error
++	}); ok {
++		return controlled.ServeMsgTo(ctx, msg, publish)
++	}
++	if WorkQueryHook != nil {
++		if handled, err := WorkQueryHook(ctx, msg, publish); handled || err != nil {
++			return err
++		}
++	}
++	if service == nil {
++		return ErrIPNotFound
++	}
++	reply, err := service.ServeMsg(ctx, msg)
++	if err != nil {
++		return err
++	}
++	return publish(reply)
++}
++
+ type Service interface {
+ 	ServeMsg(ctx context.Context, msg *D.Msg) (*D.Msg, error)
+ }
+diff --git a/component/resource/fetcher.go b/component/resource/fetcher.go
+index 6d671c8..44cff41 100644
+--- a/component/resource/fetcher.go
++++ b/component/resource/fetcher.go
+@@ -9,6 +9,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/metacubex/mihomo/common/utils"
++	"github.com/metacubex/mihomo/component/egress"
+ 	"github.com/metacubex/mihomo/component/slowdown"
+ 	P "github.com/metacubex/mihomo/constant/provider"
+ 	"github.com/metacubex/mihomo/log"
+@@ -21,6 +22,7 @@ type Parser[V any] func([]byte) (V, error)
+ type BundleFile func() (fs.File, error)
+ 
+ type Fetcher[V any] struct {
++	domain       egress.Domain
+ 	ctx          context.Context
+ 	ctxCancel    context.CancelFunc
+ 	resourceType string
+@@ -53,7 +55,15 @@ func (f *Fetcher[V]) UpdatedAt() time.Time {
+ 	return f.updatedAt
+ }
+ 
+-func (f *Fetcher[V]) Initial() (V, error) {
++func (f *Fetcher[V]) Initial() (value V, err error) {
++	err = egress.Run(f.domain, func(context.Context) error {
++		value, err = f.initial()
++		return err
++	})
++	return
++}
++
++func (f *Fetcher[V]) initial() (V, error) {
+ 	if stat, fErr := os.Stat(f.vehicle.Path()); fErr == nil {
+ 		// local file exists, use it first
+ 		buf, err := os.ReadFile(f.vehicle.Path())
+@@ -113,7 +123,15 @@ func (f *Fetcher[V]) Initial() (V, error) {
+ 	return contents, nil
+ }
+ 
+-func (f *Fetcher[V]) Update() (V, bool, error) {
++func (f *Fetcher[V]) Update() (value V, same bool, err error) {
++	err = egress.Run(f.domain, func(context.Context) error {
++		value, same, err = f.update()
++		return err
++	})
++	return
++}
++
++func (f *Fetcher[V]) update() (V, bool, error) {
+ 	buf, hash, err := f.vehicle.Read(f.ctx, f.hash)
+ 	if err != nil {
+ 		f.backoff.AddAttempt() // add a failed attempt to backoff
+@@ -123,7 +141,14 @@ func (f *Fetcher[V]) Update() (V, bool, error) {
+ }
+ 
+ func (f *Fetcher[V]) SideUpdate(buf []byte) (V, bool, error) {
+-	return f.loadBuf(buf, utils.MakeHash(buf), true)
++	var value V
++	var same bool
++	err := egress.Run(f.domain, func(context.Context) error {
++		var err error
++		value, same, err = f.loadBuf(buf, utils.MakeHash(buf), true)
++		return err
++	})
++	return value, same, err
+ }
+ 
+ func (f *Fetcher[V]) loadBuf(buf []byte, hash utils.HashType, updateFile bool) (V, bool, error) {
+@@ -250,12 +275,14 @@ func (f *Fetcher[V]) updateWithLog() {
+ }
+ 
+ func NewFetcher[V any](name string, interval time.Duration, vehicle P.Vehicle, bundleFile BundleFile, parser Parser[V], onUpdate func(V)) *Fetcher[V] {
+-	ctx, cancel := context.WithCancel(context.Background())
++	domain := egress.Snapshot()
++	ctx, cancel := context.WithCancel(egress.WithDomain(context.Background(), domain))
+ 	minBackoff := 10 * time.Second
+ 	if interval < minBackoff {
+ 		minBackoff = interval
+ 	}
+ 	return &Fetcher[V]{
++		domain:     domain,
+ 		ctx:        ctx,
+ 		ctxCancel:  cancel,
+ 		name:       name,
+diff --git a/component/resource/vehicle.go b/component/resource/vehicle.go
+index 86fb394..f4c624b 100644
+--- a/component/resource/vehicle.go
++++ b/component/resource/vehicle.go
+@@ -85,6 +99,7 @@ func NewFileVehicle(path string) *FileVehicle {
+ }
+ 
+ type HTTPVehicle struct {
++	domain    egress.Domain
+ 	url       string
+ 	path      string
+ 	proxy     string
+diff --git a/component/updater/update_geo.go b/component/updater/update_geo.go
+index 2298338..717ccb5 100644
+--- a/component/updater/update_geo.go
++++ b/component/updater/update_geo.go
+@@ -10,6 +10,7 @@ import (
+ 
+ 	"github.com/metacubex/mihomo/common/atomic"
+ 	"github.com/metacubex/mihomo/common/utils"
++	"github.com/metacubex/mihomo/component/egress"
+ 	"github.com/metacubex/mihomo/component/geodata"
+ 	_ "github.com/metacubex/mihomo/component/geodata/standard"
+ 	"github.com/metacubex/mihomo/component/mmdb"
+@@ -260,6 +281,10 @@ func RegisterGeoUpdater() {
+ }
+ 
+ func registerGeoUpdater(ctx context.Context) {
++	domain := egress.FromContext(ctx)
++	update := func() error {
++		return egress.Run(domain, func(context.Context) error { return UpdateGeoDatabases() })
++	}
+ 	if updateInterval <= 0 {
+ 		log.Infoln("[GEO] Invalid update interval: %d", updateInterval)
+ 		return
+@@ -278,7 +303,7 @@ func registerGeoUpdater(ctx context.Context) {
+ 		log.Infoln("[GEO] last update time %s", lastUpdate)
+ 		if lastUpdate.Add(time.Duration(updateInterval) * time.Hour).Before(time.Now()) {
+ 			log.Infoln("[GEO] Database has not been updated for %v, update now", time.Duration(updateInterval)*time.Hour)
+-			if err := UpdateGeoDatabases(); err != nil {
++			if err := update(); err != nil {
+ 				log.Infoln("[GEO] Failed to update GEO database: %s", err.Error())
+ 				return
+ 			}
+@@ -291,7 +316,7 @@ func registerGeoUpdater(ctx context.Context) {
+ 				return
+ 			case <-ticker.C:
+ 				log.Infoln("[GEO] updating database every %d hours", updateInterval)
+-				if err := UpdateGeoDatabases(); err != nil {
++				if err := update(); err != nil {
+ 					log.Infoln("[GEO] Failed to update GEO database: %s", err.Error())
+ 				}
+ 			}
+diff --git a/constant/adapters.go b/constant/adapters.go
+index 71c59d3..e222348 100644
+--- a/constant/adapters.go
++++ b/constant/adapters.go
+@@ -12,6 +12,7 @@ import (
+ 	N "github.com/metacubex/mihomo/common/net"
+ 	"github.com/metacubex/mihomo/common/utils"
+ 	"github.com/metacubex/mihomo/component/dialer"
++	"github.com/metacubex/mihomo/component/egress"
+ )
+ 
+ // Adapter Type
+@@ -309,10 +314,19 @@ func (s *packetAdapter) Key() string {
+ }
+ 
+ func NewPacketAdapter(packet UDPPacket, metadata *Metadata) PacketAdapter {
++	if metadata.EgressDomain == nil {
++		metadata.EgressDomain = egress.Snapshot()
++	}
++	key := packet.LocalAddr().String()
++	if egress.UDPPartition != nil {
++		if epoch := egress.UDPPartition(); epoch != "" {
++			key += "\x00" + epoch + "\x00" + metadata.RemoteAddress() + "\x00" + metadata.DstIP.String()
++		}
++	}
+ 	return &packetAdapter{
+ 		packet,
+ 		metadata,
+-		packet.LocalAddr().String(),
++		key,
+ 	}
+ }
+ 
+diff --git a/constant/metadata.go b/constant/metadata.go
+index 4cf58b3..192f48b 100644
+--- a/constant/metadata.go
++++ b/constant/metadata.go
+@@ -3,6 +3,7 @@ package constant
+ import (
+ 	"encoding/json"
+ 	"fmt"
++	"github.com/metacubex/mihomo/component/egress"
+ 	"net"
+ 	"net/netip"
+ 	"strconv"
+@@ -188,6 +189,16 @@ func (t Type) MarshalJSON() ([]byte, error) {
+ 
+ // Metadata is used to store connection address
+ type Metadata struct {
++	WorkOriginalHost string        `json:"-"`
++	WorkOriginalIP   netip.Addr    `json:"-"`
++	WorkPinnedIP     netip.Addr    `json:"-"`
++	WorkOriginalSet  bool          `json:"-"`
++	EgressDomain     egress.Domain `json:"-"`
++	WorkAuthorized   bool          `json:"-"`
++	PolicyGeneration uint64        `json:"-"`
++	PolicyGlobal     bool          `json:"-"`
++	GroupLockTestURL string        `json:"-"`
++
+ 	NetWork      NetWork    `json:"network"`
+ 	Type         Type       `json:"type"`
+ 	SrcIP        netip.Addr `json:"sourceIP"`
+diff --git a/context/conn.go b/context/conn.go
+index bae07c2..37fc9e2 100644
+--- a/context/conn.go
++++ b/context/conn.go
+@@ -2,6 +2,7 @@ package context
+ 
+ import (
+ 	"github.com/metacubex/mihomo/common/utils"
++	"github.com/metacubex/mihomo/component/egress"
+ 	"net"
+ 
+ 	N "github.com/metacubex/mihomo/common/net"
+@@ -17,6 +18,9 @@ type ConnContext struct {
+ }
+ 
+ func NewConnContext(conn net.Conn, metadata *C.Metadata) *ConnContext {
++	if metadata.EgressDomain == nil {
++		metadata.EgressDomain = egress.FromConn(conn)
++	}
+ 	return &ConnContext{
+ 		id:       utils.NewUUIDV4(),
+ 		metadata: metadata,
+diff --git a/dns/resolver.go b/dns/resolver.go
+index 12619fa..c424b87 100644
+--- a/dns/resolver.go
++++ b/dns/resolver.go
+@@ -9,6 +9,7 @@ import (
+ 	"github.com/metacubex/mihomo/common/arc"
+ 	"github.com/metacubex/mihomo/common/lru"
+ 	"github.com/metacubex/mihomo/common/singleflight"
++	"github.com/metacubex/mihomo/component/egress"
+ 	"github.com/metacubex/mihomo/component/resolver"
+ 	"github.com/metacubex/mihomo/component/trie"
+ 	C "github.com/metacubex/mihomo/constant"
+@@ -37,6 +38,7 @@ type result struct {
+ }
+ 
+ type Resolver struct {
++	domain                egress.Domain
+ 	ipv6                  bool
+ 	ipv6Timeout           time.Duration
+ 	main                  []dnsClient
+@@ -156,6 +158,25 @@ func (r *Resolver) ResolveECH(ctx context.Context, host string) ([]byte, error)
+ 
+ // ExchangeContext a batch of dns request with context.Context, and it use cache
+ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
++	ctx = resolver.WithInitiator(ctx, queryInitiator(ctx))
++	err = egress.Run(r.domain, func(live context.Context) error {
++		ctx, cancel := context.WithCancel(ctx)
++		stop := context.AfterFunc(live, cancel)
++		defer stop()
++		defer cancel()
++		if resolver.WorkQueryHook != nil {
++			handled, err := resolver.WorkQueryHook(ctx, m, func(reply *D.Msg) error { msg = reply; return nil })
++			if handled || err != nil {
++				return err
++			}
++		}
++		msg, err = r.exchangeCached(ctx, m)
++		return err
++	})
++	return
++}
++
++func (r *Resolver) exchangeCached(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
+ 	if len(m.Question) == 0 {
+ 		return nil, errors.New("should have one question at least")
+ 	}
+@@ -249,8 +270,8 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
+ 	retryNum := 0
+ 	retryMax := 3
+ 	initiator := queryInitiator(ctx)
+-	fn := func() (result *D.Msg, err error) {
+-		ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout) // reset timeout in singleflight
++	exchange := func(live context.Context) (result *D.Msg, err error) {
++		ctx, cancel := context.WithTimeout(live, resolver.DefaultDNSTimeout) // reset timeout in singleflight
+ 		defer cancel()
+ 		ctx, trace := r.traceExchange(ctx, q, initiator)
+ 		cache := false
+@@ -283,6 +304,16 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
+ 		return
+ 	}
+ 
++	fn := func() (reply *D.Msg, err error) {
++		err = egress.Run(r.domain, func(live context.Context) error {
++			reply, err = exchange(live)
++			return err
++		})
++		if err != nil && reply == nil {
++			reply = &D.Msg{MsgHdr: D.MsgHdr{Opcode: retryMax}}
++		}
++		return
++	}
+ 	ch := r.group.DoChan(key, fn)
+ 
+ 	var result singleflight.Result[*D.Msg]
+@@ -585,9 +616,10 @@ func (rs Resolvers) ResetConnection() {
+ 
+ func NewResolverFromClient(client dnsClient) *Resolver {
+ 	return &Resolver{
+-		ipv6:  true,
+-		main:  []dnsClient{client},
+-		cache: Config{}.newCache(),
++		domain: egress.Snapshot(),
++		ipv6:   true,
++		main:   []dnsClient{client},
++		cache:  Config{}.newCache(),
+ 	}
+ }
+ 
+@@ -703,6 +735,7 @@ func NewResolver(config Config) (rs Resolvers) {
+ 
+ 	for _, res := range []*Resolver{defaultResolver, r, rs.ProxyResolver, rs.DirectResolver} {
+ 		if res != nil {
++			res.domain = egress.Snapshot()
+ 			res.noServeExpired = config.DisableServeExpired
+ 			res.serveExpiredTTL = config.ServeExpiredTTL
+ 			res.serveExpiredClientTimeout = config.ServeExpiredClientTimeout
+diff --git a/dns/server.go b/dns/server.go
+index d476c29..0231b1a 100644
+--- a/dns/server.go
++++ b/dns/server.go
+@@ -2,7 +2,11 @@ package dns
+ 
+ import (
+ 	"context"
++	"github.com/metacubex/mihomo/component/egress"
++	"io"
+ 	"net"
++	"sync"
++	"time"
+ 
+ 	"github.com/metacubex/mihomo/common/sockopt"
+ 	"github.com/metacubex/mihomo/component/resolver"
+@@ -32,21 +62,24 @@ type serverHandler struct {
+ 
+ // ServeDNS implement D.Handler ServeDNS
+ func (s serverHandler) ServeDNS(w D.ResponseWriter, r *D.Msg) {
+-	msg, err := s.service.ServeMsg(context.Background(), r)
+-	if err != nil {
+-		m := new(D.Msg)
+-		m.SetRcode(r, D.RcodeServerFailure)
+-		// does not matter if this write fails
+-		w.WriteMsg(m)
+-		return
+-	}
+-	if s.isUDP {
+-		// RFC 6891: fit the reply into the client's advertised buffer size,
+-		// setting the TC bit if records must be dropped; 512 when no OPT present
+-		msg.Truncate(resolver.RequestUDPSize(r))
+-	}
+-	msg.Compress = true
+-	w.WriteMsg(msg)
++	_ = egress.Run(s.domain, func(ctx context.Context) error {
++		s.serviceMu.RLock()
++		service := s.service
++		s.serviceMu.RUnlock()
++		err := resolver.ServeServiceTo(egress.WithDomain(ctx, s.domain), service, r, func(msg *D.Msg) error {
++			if s.isUDP {
++				msg.Truncate(resolver.RequestUDPSize(r))
++			}
++			msg.Compress = true
++			return w.WriteMsg(msg)
++		})
++		if err != nil {
++			m := new(D.Msg)
++			m.SetRcode(r, D.RcodeServerFailure)
++			return w.WriteMsg(m)
++		}
++		return nil
++	})
+ }
+ 
+ func (s *Server) UDPHandler() D.Handler {
+diff --git a/dns/service.go b/dns/service.go
+index 12e1781..2dd6597 100644
+--- a/dns/service.go
++++ b/dns/service.go
+@@ -4,17 +4,43 @@ import (
+ 	"context"
+ 	"errors"
+ 
++	"github.com/metacubex/mihomo/component/egress"
+ 	"github.com/metacubex/mihomo/component/resolver"
+ 	icontext "github.com/metacubex/mihomo/context"
+ 	D "github.com/miekg/dns"
+ )
+ 
+ type Service struct {
++	domain  egress.Domain
+ 	handler handler
+ }
+ 
+ // ServeMsg implement [resolver.Service] ResolveMsg
+-func (s *Service) ServeMsg(ctx context.Context, msg *D.Msg) (*D.Msg, error) {
++func (s *Service) ServeMsg(ctx context.Context, msg *D.Msg) (reply *D.Msg, err error) {
++	err = s.ServeMsgTo(ctx, msg, func(m *D.Msg) error { reply = m; return nil })
++	return
++}
++
++func (s *Service) ServeMsgTo(ctx context.Context, msg *D.Msg, publish func(*D.Msg) error) error {
++	return egress.Run(s.domain, func(live context.Context) error {
++		ctx, cancel := context.WithCancel(ctx)
++		stop := context.AfterFunc(live, cancel)
++		defer stop()
++		defer cancel()
++		if resolver.WorkQueryHook != nil {
++			if handled, err := resolver.WorkQueryHook(ctx, msg, publish); handled || err != nil {
++				return err
++			}
++		}
++		reply, err := s.serveMsg(ctx, msg)
++		if err != nil {
++			return err
++		}
++		return publish(reply)
++	})
++}
++
++func (s *Service) serveMsg(ctx context.Context, msg *D.Msg) (*D.Msg, error) {
+ 	if len(msg.Question) == 0 {
+ 		return nil, errors.New("at least one question is required")
+ 	}
+@@ -41,5 +67,5 @@ func (s *Service) ServeMsg(ctx context.Context, msg *D.Msg) (*D.Msg, error) {
+ var _ resolver.Service = (*Service)(nil)
+ 
+ func NewService(resolver resolver.Resolver, mapper *ResolverEnhancer) *Service {
+-	return &Service{handler: newHandler(resolver, mapper)}
++	return &Service{domain: egress.Snapshot(), handler: newHandler(resolver, mapper)}
+ }
+diff --git a/dns/system.go b/dns/system.go
+index ab6c010..3a49ba0 100644
+--- a/dns/system.go
++++ b/dns/system.go
+@@ -65,7 +65,9 @@ func newSystemClient() *systemClient {
+ 	}
+ }
+ 
+-func init() {
++func init() { ResetSystemResolver() }
++
++func ResetSystemResolver() {
+ 	r := NewResolver(Config{})
+ 	c := newSystemClient()
+ 	c.defaultNS = transform([]NameServer{{Addr: "114.114.114.114:53"}, {Addr: "8.8.8.8:53"}}, nil)
+diff --git a/hub/route/common.go b/hub/route/common.go
+index a0b9261..14eb006 100644
+--- a/hub/route/common.go
++++ b/hub/route/common.go
+@@ -2,6 +2,7 @@ package route
+ 
+ import (
+ 	"bufio"
++	"context"
+ 	"encoding/binary"
+ 	"errors"
+ 	"io"
+@@ -113,6 +114,8 @@ func wsUpgrade(r *http.Request, w http.ResponseWriter) (conn net.Conn, rw *bufio
+ 		return nil, nil, err
+ 	}
+ 
++	context.AfterFunc(r.Context(), func() { conn.Close() })
++
+ 	// Clear deadlines set by server.
+ 	conn.SetDeadline(time.Time{})
+ 
+diff --git a/hub/route/connections.go b/hub/route/connections.go
+index ddfa6c5..4cbddcf 100644
+--- a/hub/route/connections.go
++++ b/hub/route/connections.go
+@@ -63,7 +63,12 @@ func getConnections(w http.ResponseWriter, r *http.Request) {
+ 
+ 	tick := time.NewTicker(time.Millisecond * time.Duration(interval))
+ 	defer tick.Stop()
+-	for range tick.C {
++	for {
++		select {
++		case <-r.Context().Done():
++			return
++		case <-tick.C:
++		}
+ 		if err := sendSnapshot(); err != nil {
+ 			break
+ 		}
+diff --git a/hub/route/doh.go b/hub/route/doh.go
+index 3e0c30c..31d302d 100644
+--- a/hub/route/doh.go
++++ b/hub/route/doh.go
+@@ -50,14 +50,16 @@ func dohHandler(w http.ResponseWriter, r *http.Request) {
+ 	ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
+ 	defer cancel()
+ 
+-	dnsData, err = resolver.RelayDnsPacket(ctx, dnsData, dnsData)
++	err = resolver.RelayDnsPacketTo(ctx, dnsData, dnsData, func(data []byte) error {
++		w.Header().Set("Content-Type", "application/dns-message")
++		w.WriteHeader(http.StatusOK)
++		_, err := w.Write(data)
++		return err
++	})
+ 	if err != nil {
+ 		render.Status(r, http.StatusInternalServerError)
+ 		render.PlainText(w, r, err.Error())
+ 		return
+ 	}
+ 
+-	w.Header().Set("Content-Type", "application/dns-message")
+-	w.WriteHeader(http.StatusOK)
+-	_, _ = w.Write(dnsData)
+ }
+diff --git a/hub/route/server.go b/hub/route/server.go
+index b1659cd..f8011c7 100644
+--- a/hub/route/server.go
++++ b/hub/route/server.go
+@@ -5,11 +5,15 @@ import (
+ 	"context"
+ 	"crypto/subtle"
+ 	"encoding/json"
++	"github.com/metacubex/mihomo/component/egress"
+ 	"net"
+ 	"os"
+ 	"path/filepath"
+ 	"runtime/debug"
++	"slices"
+ 	"strings"
++	"sync"
++	"sync/atomic"
+ 	"syscall"
+ 	"time"
+ 
+@@ -89,12 +93,33 @@ func (c Cors) Apply(r chi.Router) {
+ 	}).Handler)
+ }
+ 
++var MutationPolicyHook func() error
++
++var controllerRevision atomic.Uint64
++var controllerLocks [4]sync.Mutex
++
+ func ReCreateServer(cfg *Config) {
+-	go start(cfg)
+-	go startTLS(cfg)
+-	go startUnix(cfg)
+-	if inbound.SupportNamedPipe {
+-		go startPipe(cfg)
++	copy := *cfg
++	copy.Cors.AllowOrigins = slices.Clone(cfg.Cors.AllowOrigins)
++	revision, domain := controllerRevision.Add(1), egress.Snapshot()
++	for index, start := range []func(*Config, egress.Domain, func()){start, startTLS, startUnix, startPipe} {
++		if index == 3 && !inbound.SupportNamedPipe {
++			continue
++		}
++		index, start := index, start
++		go func() {
++			_ = egress.Run(domain, func(context.Context) error {
++				controllerLocks[index].Lock()
++				var once sync.Once
++				unlock := func() { once.Do(controllerLocks[index].Unlock) }
++				defer unlock()
++				if revision != controllerRevision.Load() {
++					return nil
++				}
++				start(&copy, domain, unlock)
++				return nil
++			})
++		}()
+ 	}
+ }
+ 
+@@ -102,8 +127,26 @@ func SetUIPath(path string) {
+ 	uiPath = C.Path.Resolve(path)
+ }
+ 
+-func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
++func router(isDebug bool, secret string, dohServer string, cors Cors, domains ...egress.Domain) *chi.Mux {
++	domain := egress.Snapshot()
++	if len(domains) > 0 {
++		domain = domains[0]
++	}
+ 	r := chi.NewRouter()
++	r.Use(func(next http.Handler) http.Handler {
++		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			if err := egress.Run(domain, func(live context.Context) error {
++				ctx, cancel := context.WithCancel(egress.WithDomain(r.Context(), domain))
++				defer cancel()
++				stop := context.AfterFunc(live, cancel)
++				defer stop()
++				next.ServeHTTP(w, r.WithContext(ctx))
++				return nil
++			}); err != nil {
++				w.WriteHeader(http.StatusServiceUnavailable)
++			}
++		})
++	})
+ 	cors.Apply(r)
+ 	if isDebug {
+ 		r.Mount("/debug", func() http.Handler {
+@@ -120,6 +163,18 @@ func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
+ 		if secret != "" {
+ 			r.Use(authentication(secret))
+ 		}
++		r.Use(func(next http.Handler) http.Handler {
++			return http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
++				if request.Method != http.MethodGet && request.Method != http.MethodHead && request.Method != http.MethodOptions && MutationPolicyHook != nil {
++					if err := MutationPolicyHook(); err != nil {
++						render.Status(request, http.StatusConflict)
++						render.JSON(w, request, newError(err.Error()))
++						return
++					}
++				}
++				next.ServeHTTP(w, request)
++			})
++		})
+ 		r.Get("/", hello)
+ 		r.Get("/logs", getLogs)
+ 		r.Get("/traffic", traffic)
+@@ -159,7 +214,7 @@ func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
+ 	return r
+ }
+ 
+-func start(cfg *Config) {
++func start(cfg *Config, domain egress.Domain, unlock func()) {
+ 	// first stop existing server
+ 	if httpServer != nil {
+ 		_ = httpServer.Close()
+@@ -178,14 +233,24 @@ func start(cfg *Config) {
+ 		log.Infoln("RESTful API listening at: %s", l.Addr().String())
+ 
+ 		server := &http.Server{
+-			Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors),
++			Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors, domain),
+ 		}
+ 		httpServer = server
+-		_ = server.Serve(l)
++		release, trackErr := egress.Track(domain, server)
++		if trackErr != nil {
++			l.Close()
++			return
++		}
++		defer release()
++		defer server.Close()
++		unlock()
++		if err = server.Serve(l); err != nil {
++			log.Errorln("External controller serve error: %s", err)
++		}
+ 	}
+ }
+ 
+-func startTLS(cfg *Config) {
++func startTLS(cfg *Config, domain egress.Domain, unlock func()) {
+ 	// first stop existing server
+ 	if tlsServer != nil {
+ 		_ = tlsServer.Close()
+@@ -237,16 +302,24 @@ func startTLS(cfg *Config) {
+ 			}
+ 		}
+ 		server := &http.Server{
+-			Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors),
++			Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors, domain),
+ 		}
+ 		tlsServer = server
++		release, trackErr := egress.Track(domain, server)
++		if trackErr != nil {
++			l.Close()
++			return
++		}
++		defer release()
++		defer server.Close()
++		unlock()
+ 		if err = server.Serve(tls.NewListener(l, tlsConfig)); err != nil {
+ 			log.Errorln("External controller tls serve error: %s", err)
+ 		}
+ 	}
+ }
+ 
+-func startUnix(cfg *Config) {
++func startUnix(cfg *Config, domain egress.Domain, unlock func()) {
+ 	// first stop existing server
+ 	if unixServer != nil {
+ 		_ = unixServer.Close()
+@@ -285,16 +358,24 @@ func startUnix(cfg *Config) {
+ 		log.Infoln("RESTful API unix listening at: %s", l.Addr().String())
+ 
+ 		server := &http.Server{
+-			Handler: router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors),
++			Handler: router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors, domain),
+ 		}
+ 		unixServer = server
++		release, trackErr := egress.Track(domain, server)
++		if trackErr != nil {
++			l.Close()
++			return
++		}
++		defer release()
++		defer server.Close()
++		unlock()
+ 		if err = server.Serve(l); err != nil {
+ 			log.Errorln("External controller unix serve error: %s", err)
+ 		}
+ 	}
+ }
+ 
+-func startPipe(cfg *Config) {
++func startPipe(cfg *Config, domain egress.Domain, unlock func()) {
+ 	// first stop existing server
+ 	if pipeServer != nil {
+ 		_ = pipeServer.Close()
+@@ -316,9 +397,17 @@ func startPipe(cfg *Config) {
+ 		log.Infoln("RESTful API pipe listening at: %s", l.Addr().String())
+ 
+ 		server := &http.Server{
+-			Handler: router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors),
++			Handler: router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors, domain),
+ 		}
+ 		pipeServer = server
++		release, trackErr := egress.Track(domain, server)
++		if trackErr != nil {
++			l.Close()
++			return
++		}
++		defer release()
++		defer server.Close()
++		unlock()
+ 		if err = server.Serve(l); err != nil {
+ 			log.Errorln("External controller pipe serve error: %s", err)
+ 		}
+@@ -386,7 +475,12 @@ func traffic(w http.ResponseWriter, r *http.Request) {
+ 	t := statistic.DefaultManager
+ 	buf := &bytes.Buffer{}
+ 	var err error
+-	for range tick.C {
++	for {
++		select {
++		case <-r.Context().Done():
++			return
++		case <-tick.C:
++		}
+ 		buf.Reset()
+ 		up, down := t.Now()
+ 		upTotal, downTotal := t.Total()
+@@ -433,7 +527,12 @@ func memory(w http.ResponseWriter, r *http.Request) {
+ 	buf := &bytes.Buffer{}
+ 	var err error
+ 	first := true
+-	for range tick.C {
++	for {
++		select {
++		case <-r.Context().Done():
++			return
++		case <-tick.C:
++		}
+ 		buf.Reset()
+ 
+ 		inuse := t.Memory()
+@@ -525,7 +624,17 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
+ 		close(ch)
+ 	}()
+ 
+-	for logM := range ch {
++	for {
++		var logM log.Event
++		select {
++		case <-r.Context().Done():
++			return
++		case event, ok := <-ch:
++			if !ok {
++				return
++			}
++			logM = event
++		}
+ 		if logM.LogLevel < level {
+ 			continue
+ 		}
+diff --git a/listener/inner/tcp.go b/listener/inner/tcp.go
+index 95753fe..66744bd 100644
+--- a/listener/inner/tcp.go
++++ b/listener/inner/tcp.go
+@@ -1,7 +1,9 @@
+ package inner
+ 
+ import (
++	"context"
+ 	"errors"
++	"github.com/metacubex/mihomo/component/egress"
+ 	"net"
+ 
+ 	N "github.com/metacubex/mihomo/common/net"
+@@ -19,13 +21,17 @@ func GetTunnel() C.Tunnel {
+ }
+ 
+ func HandleTcp(tunnel C.Tunnel, address string, proxy string) (conn net.Conn, err error) {
++	return HandleTcpContext(context.Background(), tunnel, address, proxy)
++}
++
++func HandleTcpContext(ctx context.Context, tunnel C.Tunnel, address string, proxy string) (conn net.Conn, err error) {
+ 	if tunnel == nil {
+ 		return nil, errors.New("tunnel uninitialized")
+ 	}
+ 	// executor Parsed
+ 	conn1, conn2 := N.Pipe()
+ 
+-	metadata := &C.Metadata{}
++	metadata := &C.Metadata{EgressDomain: egress.FromContext(ctx)}
+ 	metadata.NetWork = C.TCP
+ 	metadata.Type = C.INNER
+ 	metadata.DNSMode = C.DNSNormal
+diff --git a/listener/patch.go b/listener/patch.go
+index 6ab5aa1..7efa769 100644
+--- a/listener/patch.go
++++ b/listener/patch.go
+@@ -1,6 +1,14 @@
+ package listener
+ 
+ func StopListener() {
++	StopProxyListeners()
++	if tunLister != nil {
++		_ = tunLister.Close()
++		tunLister = nil
++	}
++}
++
++func StopProxyListeners() {
+ 
+ 	if socksListener != nil {
+ 		_ = socksListener.Close()
+@@ -47,16 +55,6 @@ func StopListener() {
+ 		mixedUDPLister = nil
+ 	}
+ 
+-	if tunLister != nil {
+-		_ = tunLister.Close()
+-		tunLister = nil
+-	}
+-
+-	if shadowSocksListener != nil {
+-		_ = shadowSocksListener.Close()
+-		shadowSocksListener = nil
+-	}
+-
+ 	if shadowSocksListener != nil {
+ 		_ = shadowSocksListener.Close()
+ 		shadowSocksListener = nil
+diff --git a/listener/sing/sing.go b/listener/sing/sing.go
+index 7bb7417..d91a754 100644
+--- a/listener/sing/sing.go
++++ b/listener/sing/sing.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"errors"
+ 	"fmt"
++	"github.com/metacubex/mihomo/component/egress"
+ 	"net"
+ 	"net/netip"
+ 	"sync"
+@@ -133,8 +134,9 @@ func (h *ListenerHandler) NewConnection(ctx context.Context, conn net.Conn, meta
+ 	}
+ 
+ 	cMetadata := &C.Metadata{
+-		NetWork: C.TCP,
+-		Type:    h.Type,
++		NetWork:      C.TCP,
++		EgressDomain: egress.FromContext(ctx),
++		Type:         h.Type,
+ 	}
+ 	if metadata.Source.IsIP() && metadata.Source.Fqdn == "" {
+ 		cMetadata.RawSrcAddr = metadata.Source.Unwrap().TCPAddr()
+@@ -233,8 +235,9 @@ func (h *ListenerHandler) NewPacket(ctx context.Context, key netip.AddrPort, buf
+ 
+ func (h *ListenerHandler) handlePacket(ctx context.Context, cPacket *packet, source M.Socksaddr, destination M.Socksaddr) {
+ 	cMetadata := &C.Metadata{
+-		NetWork: C.UDP,
+-		Type:    h.Type,
++		NetWork:      C.UDP,
++		EgressDomain: egress.FromContext(ctx),
++		Type:         h.Type,
+ 	}
+ 	if source.IsIP() && source.Fqdn == "" {
+ 		cMetadata.RawSrcAddr = source.Unwrap().UDPAddr()
+diff --git a/listener/sing_tun/dns.go b/listener/sing_tun/dns.go
+index 3ae3981..dcf76f9 100644
+--- a/listener/sing_tun/dns.go
++++ b/listener/sing_tun/dns.go
+@@ -18,7 +18,12 @@ import (
+ 	"github.com/metacubex/sing/common/network"
+ )
+ 
++var WorkDestinationHook func(netip.Addr) bool
++
+ func (h *ListenerHandler) ShouldHijackDns(targetAddr netip.AddrPort) bool {
++	if WorkDestinationHook != nil && WorkDestinationHook(targetAddr.Addr()) {
++		return false
++	}
+ 	for _, addrPort := range h.DnsAddrPorts {
+ 		if addrPort == targetAddr || (addrPort.Addr().IsUnspecified() && targetAddr.Port() == 53) {
+ 			return true
+@@ -112,28 +117,33 @@ func relayDnsPacket(ctx context.Context, readBuff *buf.Buffer, rwOptions network
+ 	if len(writeBuff.FreeBytes()) < resolver.SafeDnsPacketSize { // only create a new buffer when space don't enough
+ 		writeBuff = rwOptions.NewPacketBuffer()
+ 	}
+-	msg, err := resolver.RelayDnsPacket(ctx, inData, writeBuff.FreeBytes())
+-	if writeBuff != readBuff {
+-		readBuff.Release()
+-	}
+-	if err != nil {
+-		writeBuff.Release()
+-		return
+-	}
+-	writeBuff.Truncate(len(msg))
+-	if mutex != nil {
+-		mutex.Lock()
+-		defer mutex.Unlock()
+-	}
+-	conn := *writer
+-	if conn == nil {
+-		writeBuff.Release()
+-		return
+-	}
+-	err = conn.WritePacket(writeBuff, dest) // WritePacket will release writeBuff
+-	if err != nil {
++	published := false
++	_ = resolver.RelayDnsPacketTo(ctx, inData, writeBuff.FreeBytes(), func(msg []byte) error {
++		published = true
++		if writeBuff != readBuff {
++			readBuff.Release()
++		}
++		writeBuff.Truncate(len(msg))
++		if mutex != nil {
++			mutex.Lock()
++			defer mutex.Unlock()
++		}
++		conn := *writer
++		if conn == nil {
++			writeBuff.Release()
++			return net.ErrClosed
++		}
++		err := conn.WritePacket(writeBuff, dest) // WritePacket will release writeBuff
++		if err != nil {
++			writeBuff.Release()
++		}
++		return err
++	})
++	if !published {
++		if writeBuff != readBuff {
++			readBuff.Release()
++		}
+ 		writeBuff.Release()
+-		return
+ 	}
+ }
+ 
+diff --git a/transport/finalmask/xicmp/xicmp.go b/transport/finalmask/xicmp/xicmp.go
+index 115f61d..615868c 100644
+--- a/transport/finalmask/xicmp/xicmp.go
++++ b/transport/finalmask/xicmp/xicmp.go
+@@ -16,6 +16,7 @@ import (
+ 	"sync"
+ 	"time"
+ 
++	"github.com/metacubex/mihomo/component/egress"
+ 	"github.com/metacubex/mihomo/constant/features"
+ 	"github.com/metacubex/mihomo/log"
+ 	"github.com/metacubex/mihomo/transport/finalmask"
+@@ -28,6 +29,7 @@ import (
+ 
+ // Config is the mask's settings, as written in the config.
+ type Config struct {
++	domain egress.Domain `proxy:"-"`
+ 	// DGRAM uses unprivileged datagram ICMP sockets instead of raw ones.
+ 	DGRAM bool `proxy:"dgram,omitempty"`
+ 	// IPs are the server addresses to send to, in turn; the destination's
+@@ -36,6 +38,7 @@ type Config struct {
+ }
+ 
+ func New(c Config) (*Config, error) {
++	c.domain = egress.Snapshot()
+ 	for _, ip := range c.IPs {
+ 		if _, err := netip.ParseAddr(ip); err != nil {
+ 			return nil, fmt.Errorf("xicmp: invalid ip %q", ip)
+@@ -51,13 +54,17 @@ func (c *Config) HandleDial() {}
+ // protect() and interface binding and loop back into the tunnel.
+ var errCMFA = goerrors.New("xicmp: not supported on Android, its ICMP sockets would bypass the VPN's socket protection")
+ 
+-func (c *Config) WrapPacketConnClient(_ context.Context, _ net.PacketConn, dest *finalmask.Destination, _ *finalmask.Dialer) (net.PacketConn, error) {
++func (c *Config) WrapPacketConnClient(ctx context.Context, _ net.PacketConn, dest *finalmask.Destination, _ *finalmask.Dialer) (net.PacketConn, error) {
+ 	if features.Android {
+ 		return nil, errCMFA
+ 	}
+ 	if _, ok := dest.IP(); !ok && len(c.IPs) == 0 {
+ 		return nil, goerrors.New("xicmp: the server is a domain, set ips")
+ 	}
++	create := func(context.Context, string, string) (net.PacketConn, error) { return NewConnClient(c, dest) }
++	if c.domain != nil {
++		return c.domain.ListenPacket(ctx, "icmp", dest.Addr(), create)
++	}
+ 	return NewConnClient(c, dest)
+ }
+ 
+diff --git a/transport/hysteria/transport/client.go b/transport/hysteria/transport/client.go
+index f30ee58..720e654 100644
+--- a/transport/hysteria/transport/client.go
++++ b/transport/hysteria/transport/client.go
+@@ -1,7 +1,9 @@
+ package transport
+ 
+ import (
++	"context"
+ 	"fmt"
++	"github.com/metacubex/mihomo/component/egress"
+ 	"net"
+ 	"time"
+ 
+@@ -46,17 +48,20 @@ func (ct *ClientTransport) quicPacketConn(proto string, rAddr net.Addr, serverPo
+ 		}
+ 		return wechat.NewObfsWeChatUDPConn(conn, obfs), nil
+ 	} else if proto == "faketcp" {
+-		var conn *faketcp.TCPConn
+-		conn, err := faketcp.Dial("tcp", server)
+-		if err != nil {
+-			return nil, err
+-		}
+-		if obfs != nil {
+-			oc := faketcp.NewObfsFakeTCPConn(conn, obfs)
+-			return oc, nil
+-		} else {
++		create := func(context.Context, string, string) (net.PacketConn, error) {
++			conn, err := faketcp.Dial("tcp", server)
++			if err != nil {
++				return nil, err
++			}
++			if obfs != nil {
++				return faketcp.NewObfsFakeTCPConn(conn, obfs), nil
++			}
+ 			return conn, nil
+ 		}
++		if owner, ok := dialer.(interface{ Domain() egress.Domain }); ok && owner.Domain() != nil {
++			return owner.Domain().ListenPacket(dialer.Context(), "faketcp", server, create)
++		}
++		return create(dialer.Context(), "faketcp", server)
+ 	} else {
+ 		return nil, fmt.Errorf("unsupported protocol: %s", proto)
+ 	}
+diff --git a/transport/shadowquic/dial.go b/transport/shadowquic/dial.go
+index 43af9c5..6b76f79 100644
+--- a/transport/shadowquic/dial.go
++++ b/transport/shadowquic/dial.go
+@@ -22,6 +22,7 @@ type DialQuicOption struct {
+ }
+ 
+ func DialQuic(ctx context.Context, address string, opts []dialer.Option, pDialer PacketDialer, tlsConf *tls.Config, conf *quic.Config, option DialQuicOption) (net.PacketConn, *quic.Conn, error) {
++	var connected quicNetConn
+ 	d := dialer.NewDialer(
+ 		dialer.WithOptions(opts...),
+ 		dialer.WithNetDialer(dialer.NetDialerFunc(func(ctx context.Context, network, address string) (net.Conn, error) {
+@@ -51,14 +52,15 @@ func DialQuic(ctx context.Context, address string, opts []dialer.Option, pDialer
+ 				_ = packetConn.Close()
+ 				return nil, err
+ 			}
+-			return quicNetConn{Conn: quicConn, pc: packetConn}, nil
++			connected = quicNetConn{Conn: quicConn, pc: packetConn}
++			return connected, nil
+ 		})),
+ 	)
+-	c, err := d.DialContext(ctx, "udp", address)
++	_, err := d.DialContext(ctx, "udp", address)
+ 	if err != nil {
+ 		return nil, nil, err
+ 	}
+-	nc := c.(quicNetConn)
++	nc := connected
+ 	return nc.pc, nc.Conn, nil
+ }
+ 
+diff --git a/transport/tuic/common/dial.go b/transport/tuic/common/dial.go
+index a0d4139..a2fbb44 100644
+--- a/transport/tuic/common/dial.go
++++ b/transport/tuic/common/dial.go
+@@ -22,6 +22,7 @@ type DialQuicOption struct {
+ }
+ 
+ func DialQuic(ctx context.Context, address string, opts []dialer.Option, pDialer PacketDialer, tlsConf *tls.Config, conf *quic.Config, option DialQuicOption) (net.PacketConn, *quic.Conn, error) {
++	var connected quicNetConn
+ 	d := dialer.NewDialer(
+ 		dialer.WithOptions(opts...),
+ 		dialer.WithNetDialer(dialer.NetDialerFunc(func(ctx context.Context, network, address string) (net.Conn, error) {
+@@ -51,14 +52,15 @@ func DialQuic(ctx context.Context, address string, opts []dialer.Option, pDialer
+ 				_ = packetConn.Close()
+ 				return nil, err
+ 			}
+-			return quicNetConn{Conn: quicConn, pc: packetConn}, nil
++			connected = quicNetConn{Conn: quicConn, pc: packetConn}
++			return connected, nil
+ 		})),
+ 	)
+-	c, err := d.DialContext(ctx, "udp", address)
++	_, err := d.DialContext(ctx, "udp", address)
+ 	if err != nil {
+ 		return nil, nil, err
+ 	}
+-	nc := c.(quicNetConn)
++	nc := connected
+ 	return nc.pc, nc.Conn, nil
+ }
+ 
+diff --git a/transport/xdrive/client.go b/transport/xdrive/client.go
+index f59ddd4..fdaca81 100644
+--- a/transport/xdrive/client.go
++++ b/transport/xdrive/client.go
+@@ -5,6 +5,7 @@ package xdrive
+ import (
+ 	"context"
+ 	"github.com/metacubex/http"
++	"github.com/metacubex/mihomo/component/egress"
+ 	"io"
+ 	"sync"
+ 	"time"
+@@ -108,9 +109,22 @@ func (b *progressBody) Close() error {
+ // NewHTTPClient uses the caller's dialer for storage HTTP requests. HTTPS is
+ // negotiated per API URL; TLS belongs to these requests, not the storage stream.
+ func NewHTTPClient(dial, dialTLS func(context.Context, string, string) (net.Conn, error)) *http.Client {
++	domain := egress.Snapshot()
+ 	if dial == nil {
+ 		dial = (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+ 	}
++	if domain != nil {
++		inner := dial
++		dial = func(ctx context.Context, network, address string) (net.Conn, error) {
++			return domain.DialContext(ctx, network, address, inner)
++		}
++		if dialTLS != nil {
++			innerTLS := dialTLS
++			dialTLS = func(ctx context.Context, network, address string) (net.Conn, error) {
++				return domain.DialContext(ctx, network, address, innerTLS)
++			}
++		}
++	}
+ 	if dialTLS == nil {
+ 		dialTLS = func(ctx context.Context, network, addr string) (net.Conn, error) {
+ 			raw, err := dial(ctx, network, addr)
+diff --git a/tunnel/connection.go b/tunnel/connection.go
+index 3a66a76..57be4a2 100644
+--- a/tunnel/connection.go
++++ b/tunnel/connection.go
+@@ -9,6 +9,7 @@ import (
+ 	"time"
+ 
+ 	N "github.com/metacubex/mihomo/common/net"
++	"github.com/metacubex/mihomo/component/egress"
+ 	C "github.com/metacubex/mihomo/constant"
+ 	"github.com/metacubex/mihomo/log"
+ )
+@@ -24,6 +25,8 @@ type packetSender struct {
+ 	mappingMutex   sync.RWMutex
+ }
+ 
++var UDPSendHook func(*C.Metadata, *C.Metadata, C.PacketConn) error
++
+ // newPacketSender return a chan based C.PacketSender
+ // It ensures that packets can be sent sequentially and without blocking
+ func newPacketSender() C.PacketSender {
+@@ -98,6 +101,16 @@ func (s *packetSender) processPacket(pc C.PacketConn, packet C.PacketAdapter) {
+ 		s.AddMapping(originMetadata, metadata)
+ 		addr = metadata.UDPAddr()
+ 	}
++	if UDPSendHook != nil {
++		resolved := metadata.Clone()
++		if err := preHandleMetadata(resolved); err != nil {
++			return
++		}
++		resolved.DstIP = addr.AddrPort().Addr().Unmap()
++		if err := UDPSendHook(metadata, resolved, pc); err != nil {
++			return
++		}
++	}
+ 	_ = handleUDPToRemote(packet, pc, addr)
+ }
+ 
+@@ -165,11 +178,11 @@ func handleUDPToRemote(packet C.UDPPacket, pc C.PacketConn, addr *net.UDPAddr) e
+ 	return nil
+ }
+ 
+-func handleUDPToLocal(writeBack C.WriteBack, pc C.PacketConn, sender C.PacketSender, key string, oAddrPort netip.AddrPort) {
++func handleUDPToLocal(writeBack C.WriteBack, pc C.PacketConn, sender C.PacketSender, key, sourceKey string, oAddrPort netip.AddrPort, domain egress.Domain) {
+ 	defer func() {
+ 		sender.Close()
+ 		_ = pc.Close()
+-		closeAllLocalCoon(key)
++		closeAllLocalCoon(sourceKey)
+ 		natTable.Delete(key)
+ 	}()
+ 
+@@ -197,7 +210,10 @@ func handleUDPToLocal(writeBack C.WriteBack, pc C.PacketConn, sender C.PacketSen
+ 
+ 		fromAddrPort = netip.AddrPortFrom(fromAddr, fromAddrPort.Port())
+ 
+-		_, err = writeBack.WriteBack(data, net.UDPAddrFromAddrPort(fromAddrPort))
++		err = egress.Run(domain, func(context.Context) error {
++			_, err := writeBack.WriteBack(data, net.UDPAddrFromAddrPort(fromAddrPort))
++			return err
++		})
+ 		if put != nil {
+ 			put()
+ 		}
+diff --git a/tunnel/dns_dialer.go b/tunnel/dns_dialer.go
+index c409a29..6f2e58b 100644
+--- a/tunnel/dns_dialer.go
++++ b/tunnel/dns_dialer.go
+@@ -10,6 +10,7 @@ import (
+ 
+ 	N "github.com/metacubex/mihomo/common/net"
+ 	"github.com/metacubex/mihomo/component/dialer"
++	"github.com/metacubex/mihomo/component/egress"
+ 	"github.com/metacubex/mihomo/component/resolver"
+ 	C "github.com/metacubex/mihomo/constant"
+ 	"github.com/metacubex/mihomo/tunnel/statistic"
+@@ -18,20 +19,21 @@ import (
+ const DnsRespectRules = "RULES"
+ 
+ type DNSDialer struct {
++	domain       egress.Domain
+ 	r            resolver.Resolver
+ 	proxyAdapter C.ProxyAdapter
+ 	proxyName    string
+ }
+ 
+ func NewDNSDialer(r resolver.Resolver, proxyAdapter C.ProxyAdapter, proxyName string) *DNSDialer {
+-	return &DNSDialer{r: r, proxyAdapter: proxyAdapter, proxyName: proxyName}
++	return &DNSDialer{domain: egress.Snapshot(), r: r, proxyAdapter: proxyAdapter, proxyName: proxyName}
+ }
+ 
+ func (d *DNSDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+ 	r := d.r
+ 	proxyName := d.proxyName
+ 	proxyAdapter := d.proxyAdapter
+-	var opts []dialer.Option
++	opts := []dialer.Option{dialer.WithDomain(d.domain)}
+ 	var rule C.Rule
+ 	metadata := &C.Metadata{
+ 		NetWork: C.TCP,
+@@ -132,7 +134,7 @@ func (d *DNSDialer) ListenPacket(ctx context.Context, network, addr string) (net
+ 	r := d.r
+ 	proxyAdapter := d.proxyAdapter
+ 	proxyName := d.proxyName
+-	var opts []dialer.Option
++	opts := []dialer.Option{dialer.WithDomain(d.domain)}
+ 	metadata := &C.Metadata{
+ 		NetWork: C.UDP,
+ 		Type:    C.INNER,
+diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
+index ddcadce..6bfd02d 100644
+--- a/tunnel/tunnel.go
++++ b/tunnel/tunnel.go
+@@ -15,6 +15,7 @@ import (
+ 	"github.com/metacubex/mihomo/common/atomic"
+ 	N "github.com/metacubex/mihomo/common/net"
+ 	"github.com/metacubex/mihomo/common/utils"
++	"github.com/metacubex/mihomo/component/egress"
+ 	"github.com/metacubex/mihomo/component/loopback"
+ 	"github.com/metacubex/mihomo/component/nat"
+ 	"github.com/metacubex/mihomo/component/process"
+@@ -281,6 +287,10 @@ func fixMetadata(metadata *C.Metadata) {
+ 		metadata.DstIP = ip.Unmap()
+ 		metadata.Host = ""
+ 	}
++	if !metadata.WorkOriginalSet {
++		metadata.WorkOriginalHost, metadata.WorkOriginalIP = metadata.Host, metadata.DstIP
++		metadata.WorkOriginalSet = true
++	}
+ }
+ 
+ func needLookupIP(metadata *C.Metadata) bool {
+@@ -315,14 +325,26 @@ func preHandleMetadata(metadata *C.Metadata) error {
+ 	return nil
+ }
+ 
++var WorkClaimHook func(*C.Metadata) (C.Proxy, error)
++
+ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err error) {
+-	if metadata.SpecialProxy != "" {
+-		var exist bool
+-		proxy, exist = proxies[metadata.SpecialProxy]
+-		if !exist {
+-			err = fmt.Errorf("proxy %s not found", metadata.SpecialProxy)
++	if err := egress.Run(metadata.EgressDomain, func(context.Context) error { return nil }); err != nil {
++		return nil, nil, err
++	}
++	if WorkClaimHook != nil {
++		claimed, err := WorkClaimHook(metadata)
++		if claimed != nil || err != nil {
++			return claimed, nil, err
+ 		}
+-		return
++	}
++	metadata.PolicyGlobal = metadata.PolicyGlobal || mode == Global
++	if MetadataPolicyHook != nil {
++		if err := MetadataPolicyHook(metadata); err != nil {
++			return nil, nil, err
++		}
++	}
++	if metadata.SpecialProxy != "" && (SiteLockHook == nil || metadata.Type == C.INNER) {
++		return specialProxy(metadata)
+ 	}
+ 	var (
+ 		resolved             bool
+@@ -483,7 +524,7 @@ func handleUDPConn(packet C.PacketAdapter) {
+ 			oAddrPort := dialMetadata.AddrPort()
+ 			writeBackProxy := nat.NewWriteBackProxy(packet)
+ 
+-			go handleUDPToLocal(writeBackProxy, pc, sender, key, oAddrPort)
++			go handleUDPToLocal(writeBackProxy, pc, sender, key, packet.LocalAddr().String(), oAddrPort, metadata.EgressDomain)
+ 			return pc, writeBackProxy, nil
+ 		}
+ 

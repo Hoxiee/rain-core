@@ -1,0 +1,804 @@
+QUIC MTU, TCP connect timeout, gRPC frames, Snell warning, graceful options and UDPHop
+
+Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
+
+diff --git a/adapter/outbound/hysteria2.go b/adapter/outbound/hysteria2.go
+index 4731611..a574f52 100644
+--- a/adapter/outbound/hysteria2.go
++++ b/adapter/outbound/hysteria2.go
+@@ -70,6 +70,7 @@ type Hysteria2Option struct {
+ 	MaxStreamReceiveWindow         uint64 `proxy:"max-stream-receive-window,omitempty"`
+ 	InitialConnectionReceiveWindow uint64 `proxy:"initial-connection-receive-window,omitempty"`
+ 	MaxConnectionReceiveWindow     uint64 `proxy:"max-connection-receive-window,omitempty"`
++	DisableMTUDiscovery            bool   `proxy:"disable-mtu-discovery,omitempty"`
+ }
+ 
+ type Hysteria2RealmOption struct {
+@@ -226,6 +227,12 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
+ 			if err != nil {
+ 				return nil, nil, err
+ 			}
++			// disable-mtu-discovery (ClashFest core patch 0011, Citrus commit 993e6429): sing-quic
++			// picks DisablePathMTUDiscovery by OS and overwrites ours, so it is applied here
++			if option.DisableMTUDiscovery && !cfg.DisablePathMTUDiscovery {
++				cfg = cfg.Clone()
++				cfg.DisablePathMTUDiscovery = true
++			}
+ 			return common.DialQuic(ctx, addr, outbound.DialOptions(), dialer, tlsCfg, cfg, common.DialQuicOption{Early: early})
+ 		}),
+ 		SetBBRCongestion: func(quicConn *quic.Conn) {
+diff --git a/adapter/outbound/masque_mtu_test.go b/adapter/outbound/masque_mtu_test.go
+new file mode 100644
+index 0000000..cccc0b5
+--- /dev/null
++++ b/adapter/outbound/masque_mtu_test.go
+@@ -0,0 +1,25 @@
++package outbound
++
++import "testing"
++
++// ClashFest core patch 0011: masque disable-mtu-discovery reaches the QUIC config.
++func TestMasqueDisableMTUDiscovery(t *testing.T) {
++	for _, disable := range []bool{false, true} {
++		m, err := NewMasque(MasqueOption{
++			Name:                "masque",
++			Server:              "162.159.198.1",
++			Port:                443,
++			PrivateKey:          "MHcCAQEEILI1eOtnbEIh89Fj4yNDuFR6UjayCKI3NdLl3DhetimWoAoGCCqGSM49AwEHoUQDQgAEgyXrE8v+hHsHy3ewSb3WcRjYgCrM9T9hiE0Uv6k2DZ1+4kefrDT9v1Q/8wdRigTf6t6gGNUV8W+IUMdrfUt+9g==",
++			PublicKey:           "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG7SxI8tsW8OR1A5tv/zCzVbCRRh2t87/kxnP6lAy0lkr7qYwu+ox+k3dr6w==",
++			Ip:                  "172.16.0.2",
++			DisableMTUDiscovery: disable,
++		})
++		if err != nil {
++			t.Fatal(err)
++		}
++		if m.quicConfig.DisablePathMTUDiscovery != disable {
++			t.Fatalf("disable-mtu-discovery %v: quic DisablePathMTUDiscovery = %v", disable, m.quicConfig.DisablePathMTUDiscovery)
++		}
++		_ = m.Close()
++	}
++}
+diff --git a/adapter/outbound/snell.go b/adapter/outbound/snell.go
+index ce5c58c..0974f4c 100644
+--- a/adapter/outbound/snell.go
++++ b/adapter/outbound/snell.go
+@@ -9,6 +9,7 @@ import (
+ 	N "github.com/metacubex/mihomo/common/net"
+ 	"github.com/metacubex/mihomo/common/structure"
+ 	C "github.com/metacubex/mihomo/constant"
++	"github.com/metacubex/mihomo/log"
+ 	"github.com/metacubex/mihomo/transport/jls"
+ 	"github.com/metacubex/mihomo/transport/restls"
+ 	"github.com/metacubex/mihomo/transport/shadowtls"
+@@ -277,6 +278,12 @@ func NewSnell(option SnellOption) (*Snell, error) {
+ 		if err != nil {
+ 			return nil, fmt.Errorf("snell %s %w", addr, err)
+ 		}
++		if v6Mode == snell.V6ModeUnsafeRaw {
++			// unsafe-raw never uses the psk: no authentication and no
++			// encryption. It stays accepted, as in stock mihomo, but the
++			// config load says so once per proxy.
++			log.Warnln("snell %s: mode unsafe-raw does not use the psk: no authentication and no encryption, traffic to this server is plaintext; use mode default or unshaped", option.Name)
++		}
+ 	default:
+ 		return nil, fmt.Errorf("snell version error: %d", option.Version)
+ 	}
+diff --git a/adapter/outbound/snell_unsafe_raw_test.go b/adapter/outbound/snell_unsafe_raw_test.go
+new file mode 100644
+index 0000000..d3ab83f
+--- /dev/null
++++ b/adapter/outbound/snell_unsafe_raw_test.go
+@@ -0,0 +1,108 @@
++package outbound
++
++import (
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/log"
++	"github.com/metacubex/mihomo/transport/snell"
++)
++
++// snellWarnings constructs the proxies in order and returns how many
++// "snell <name>: ..." warnings each name got. The last proxy must warn: the
++// log keeps order, so once its warning arrives every earlier proxy's warning
++// (if any) has arrived too.
++func snellWarnings(t *testing.T, build func(name string), names []string) (map[string]int, map[string]string) {
++	t.Helper()
++	sub := log.Subscribe()
++	defer log.UnSubscribe(sub)
++
++	for _, name := range names {
++		build(name)
++	}
++	last := names[len(names)-1]
++	counts := map[string]int{}
++	payloads := map[string]string{}
++	deadline := time.After(5 * time.Second)
++	for counts[last] == 0 {
++		select {
++		case event := <-sub:
++			if event.LogLevel != log.WARNING || !strings.HasPrefix(event.Payload, "snell ") {
++				continue
++			}
++			rest := strings.TrimPrefix(event.Payload, "snell ")
++			i := strings.Index(rest, ":")
++			if i < 0 {
++				continue
++			}
++			name := rest[:i]
++			counts[name]++
++			payloads[name] = event.Payload
++		case <-deadline:
++			t.Fatalf("no warning for %s", last)
++		}
++	}
++	return counts, payloads
++}
++
++func TestSnellV6UnsafeRawWarnsOnce(t *testing.T) {
++	modes := map[string]string{
++		"snell-warn-test-unset":    "",
++		"snell-warn-test-default":  "default",
++		"snell-warn-test-unshaped": "unshaped",
++		"snell-warn-test-raw":      "unsafe-raw",
++		"snell-warn-test-sentinel": "unsafe-raw",
++	}
++	names := []string{"snell-warn-test-unset", "snell-warn-test-default", "snell-warn-test-unshaped", "snell-warn-test-raw", "snell-warn-test-sentinel"}
++	counts, payloads := snellWarnings(t, func(name string) {
++		p, err := NewSnell(SnellOption{
++			Name:    name,
++			Server:  "127.0.0.1",
++			Port:    443,
++			Psk:     "snell-v6-test-psk",
++			Version: snell.Version6,
++			Mode:    modes[name],
++		})
++		if err != nil {
++			t.Fatalf("%s: mode %q must still be accepted: %v", name, modes[name], err)
++		}
++		want, _ := snell.ParseV6Mode(modes[name])
++		if p.v6Mode != want {
++			t.Fatalf("%s: v6 mode %v, want %v", name, p.v6Mode, want)
++		}
++	}, names)
++
++	for _, name := range []string{"snell-warn-test-unset", "snell-warn-test-default", "snell-warn-test-unshaped"} {
++		if counts[name] != 0 {
++			t.Errorf("%s (mode %q) warned: %s", name, modes[name], payloads[name])
++		}
++	}
++	if counts["snell-warn-test-raw"] != 1 {
++		t.Fatalf("unsafe-raw proxy warned %d times, want once", counts["snell-warn-test-raw"])
++	}
++	payload := payloads["snell-warn-test-raw"]
++	for _, want := range []string{"unsafe-raw", "does not use the psk", "no authentication and no encryption", "plaintext"} {
++		if !strings.Contains(payload, want) {
++			t.Errorf("warning %q lacks %q", payload, want)
++		}
++	}
++}
++
++func TestSnellV4NoUnsafeRawWarning(t *testing.T) {
++	names := []string{"snell-warn-test-v4", "snell-warn-test-v4-sentinel"}
++	counts, payloads := snellWarnings(t, func(name string) {
++		option := SnellOption{Name: name, Server: "127.0.0.1", Port: 443, Psk: "psk"}
++		if name == "snell-warn-test-v4-sentinel" {
++			option.Psk = "snell-v6-test-psk"
++			option.Version = snell.Version6
++			option.Mode = "unsafe-raw"
++		}
++		if _, err := NewSnell(option); err != nil {
++			t.Fatalf("%s: %v", name, err)
++		}
++	}, names)
++	if counts["snell-warn-test-v4"] != 0 {
++		t.Errorf("v4 proxy warned: %s", payloads["snell-warn-test-v4"])
++	}
++}
+diff --git a/adapter/parser.go b/adapter/parser.go
+index 68bccdb..4a09450 100644
+--- a/adapter/parser.go
++++ b/adapter/parser.go
+@@ -15,6 +20,30 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
+ 		return nil, fmt.Errorf("missing type")
+ 	}
+ 
++	// ClashFest core patch 0033: fragment-opts is checked once at load time,
++	// not on every dial. Patch 0040 (from Rerowros/veles): an unusable block is
++	// dropped with a warning and the proxy loads without fragmentation, as
++	// stock mihomo ignores keys it does not know.
++	if _, ok := mapping["fragment-opts"]; ok {
++		var fragmentOption struct {
++			FragmentOpts fragment.Options `proxy:"fragment-opts,omitempty"`
++		}
++		fragErr := decoder.Decode(mapping, &fragmentOption)
++		if fragErr == nil {
++			_, fragErr = fragmentOption.FragmentOpts.Parse()
++		}
++		if fragErr != nil {
++			log.Warnln("[Proxy] %v: ignore unsupported fragment-opts: %s", mapping["name"], fragErr.Error())
++			cleaned := make(map[string]any, len(mapping))
++			for k, v := range mapping {
++				if k != "fragment-opts" {
++					cleaned[k] = v
++				}
++			}
++			mapping = cleaned
++		}
++	}
++
+ 	opt := applyProxyOptions(options...)
+ 	basicOption := outbound.BasicOption{
+ 		DialerForAPI: opt.DialerForAPI,
+diff --git a/adapter/parser_fragment_test.go b/adapter/parser_fragment_test.go
+new file mode 100644
+index 0000000..045bccc
+--- /dev/null
++++ b/adapter/parser_fragment_test.go
+@@ -0,0 +1,64 @@
++package adapter
++
++// ClashFest core patch 0033 tests, from Rerowros/veles (GPL-3.0).
++
++import (
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/log"
++
++	"github.com/stretchr/testify/require"
++)
++
++func fragmentVlessMapping(fragmentOpts map[string]any) map[string]any {
++	m := map[string]any{
++		"name": "n", "type": "vless", "server": "127.0.0.1", "port": 443,
++		"uuid": "11111111-2222-3333-4444-555555555555", "tls": true, "servername": "example.com",
++	}
++	if fragmentOpts != nil {
++		m["fragment-opts"] = fragmentOpts
++	}
++	return m
++}
++
++func TestParseProxyFragmentOpts(t *testing.T) {
++	_, err := ParseProxy(fragmentVlessMapping(nil))
++	require.NoError(t, err)
++	// YAML numbers are accepted where Xray accepts them
++	_, err = ParseProxy(fragmentVlessMapping(map[string]any{"packets": "tlshello", "length": "10-20", "delay": 0}))
++	require.NoError(t, err)
++	_, err = ParseProxy(fragmentVlessMapping(map[string]any{"packets": "1-3", "length": 50, "delay": "5-10", "max-split": 4}))
++	require.NoError(t, err)
++
++	// Patch 0040: an unusable block is dropped with a warning, the proxy loads.
++	sub := log.Subscribe()
++	defer log.UnSubscribe(sub)
++	bad := []map[string]any{
++		{"packets": "tlshello", "length": "0-5"},
++		{"packets": "first"},
++		{"delay": "soon"},
++		{"packets": []any{1, 2}},
++	}
++	for _, opts := range bad {
++		mapping := fragmentVlessMapping(opts)
++		proxy, err := ParseProxy(mapping)
++		require.NoError(t, err, "fragment-opts %v", opts)
++		require.NotNil(t, proxy)
++		_ = proxy.Close()
++		require.Contains(t, mapping, "fragment-opts", "the caller's mapping must not be modified")
++	}
++	warned := 0
++	deadline := time.After(5 * time.Second)
++	for warned < len(bad) {
++		select {
++		case event := <-sub:
++			if event.LogLevel == log.WARNING && strings.Contains(event.Payload, "ignore unsupported fragment-opts") {
++				warned++
++			}
++		case <-deadline:
++			t.Fatalf("got %d fragment-opts warnings, want %d", warned, len(bad))
++		}
++	}
++}
+diff --git a/config/config.go b/config/config.go
+index cc8c101..defd31e 100644
+--- a/config/config.go
++++ b/config/config.go
+@@ -60,6 +60,7 @@ type General struct {
+ 	GeodataLoader     string                  `json:"geodata-loader"`
+ 	GeositeMatcher    string                  `json:"geosite-matcher"`
+ 	TCPConcurrent     bool                    `json:"tcp-concurrent"`
++	TCPConnectTimeout int64                   `json:"tcp-connect-timeout"` // ClashFest core patch 0012
+ 	FindProcessMode   process.FindProcessMode `json:"find-process-mode"`
+ 	Sniffing          bool                    `json:"sniffing"`
+ 	GlobalUA          string                  `json:"global-ua"`
+@@ -441,6 +451,7 @@ type RawConfig struct {
+ 	GeodataLoader                 string                  `yaml:"geodata-loader" json:"geodata-loader"`
+ 	GeositeMatcher                string                  `yaml:"geosite-matcher" json:"geosite-matcher"`
+ 	TCPConcurrent                 bool                    `yaml:"tcp-concurrent" json:"tcp-concurrent"`
++	TCPConnectTimeout             int64                   `yaml:"tcp-connect-timeout" json:"tcp-connect-timeout"`
+ 	FindProcessMode               process.FindProcessMode `yaml:"find-process-mode" json:"find-process-mode"`
+ 	GlobalClientFingerprint       string                  `yaml:"global-client-fingerprint" json:"global-client-fingerprint"`
+ 	GlobalUA                      string                  `yaml:"global-ua" json:"global-ua"`
+@@ -500,6 +511,7 @@ func DefaultRawConfig() *RawConfig {
+ 		Proxy:             []map[string]any{},
+ 		ProxyGroup:        []map[string]any{},
+ 		TCPConcurrent:     false,
++		TCPConnectTimeout: T.DefaultTCPConnectTimeout,
+ 		FindProcessMode:   process.FindProcessStrict,
+ 		GlobalUA:          "clash.meta/" + C.Version,
+ 		ETagSupport:       true,
+@@ -762,6 +775,14 @@ func parseGeneral(cfg *RawConfig) (*General, error) {
+ 	if cfg.GlobalClientFingerprint != "" {
+ 		log.Errorln("The `global-client-fingerprint` configuration is removed, please set `client-fingerprint` directly on the proxy instead")
+ 	}
++	if err := T.ValidateTCPConnectTimeout(cfg.TCPConnectTimeout); err != nil {
++		if cfg.TCPConnectTimeout < T.MinTCPConnectTimeout {
++			cfg.TCPConnectTimeout = T.MinTCPConnectTimeout
++		} else if cfg.TCPConnectTimeout > T.MaxTCPConnectTimeout {
++			cfg.TCPConnectTimeout = T.MaxTCPConnectTimeout
++		}
++		log.Warnln("tcp-connect-timeout: %v; using %d ms", err, cfg.TCPConnectTimeout)
++	}
+ 	return &General{
+ 		Inbound: Inbound{
+ 			Port:              cfg.Port,
+@@ -797,6 +818,7 @@ func parseGeneral(cfg *RawConfig) (*General, error) {
+ 		GeodataLoader:     cfg.GeodataLoader,
+ 		GeositeMatcher:    cfg.GeositeMatcher,
+ 		TCPConcurrent:     cfg.TCPConcurrent,
++		TCPConnectTimeout: cfg.TCPConnectTimeout,
+ 		FindProcessMode:   cfg.FindProcessMode,
+ 		GlobalUA:          cfg.GlobalUA,
+ 		ETagSupport:       cfg.ETagSupport,
+diff --git a/config/tcp_connect_timeout_test.go b/config/tcp_connect_timeout_test.go
+new file mode 100644
+index 0000000..3057379
+--- /dev/null
++++ b/config/tcp_connect_timeout_test.go
+@@ -0,0 +1,34 @@
++package config
++
++import (
++	"testing"
++
++	T "github.com/metacubex/mihomo/tunnel"
++)
++
++// parseGeneral clamps a tcp-connect-timeout outside the accepted range
++// instead of failing the whole profile, as ClashFest patch 0040 does for
++// other options.
++func TestTCPConnectTimeoutOutOfRangeIsClamped(t *testing.T) {
++	for _, tt := range []struct {
++		name string
++		in   int64
++		want int64
++	}{
++		{name: "below the minimum", in: 0, want: T.MinTCPConnectTimeout},
++		{name: "above the maximum", in: T.MaxTCPConnectTimeout + 1, want: T.MaxTCPConnectTimeout},
++		{name: "in range", in: 15000, want: 15000},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			cfg := DefaultRawConfig()
++			cfg.TCPConnectTimeout = tt.in
++			general, err := parseGeneral(cfg)
++			if err != nil {
++				t.Fatalf("parseGeneral = %v", err)
++			}
++			if general.TCPConnectTimeout != tt.want {
++				t.Fatalf("tcp-connect-timeout = %d, want %d", general.TCPConnectTimeout, tt.want)
++			}
++		})
++	}
++}
+diff --git a/hub/executor/executor.go b/hub/executor/executor.go
+index 796face..a3dbe3c 100644
+--- a/hub/executor/executor.go
++++ b/hub/executor/executor.go
+@@ -171,6 +171,7 @@ func GetGeneral() *config.General {
+ 		GeodataLoader:     geodata.LoaderName(),
+ 		GeositeMatcher:    geodata.SiteMatcherName(),
+ 		TCPConcurrent:     dialer.GetTcpConcurrent(),
++		TCPConnectTimeout: tunnel.TCPConnectTimeout().Milliseconds(),
+ 		FindProcessMode:   tunnel.FindProcessMode(),
+ 		Sniffing:          tunnel.IsSniffing(),
+ 		GlobalUA:          mihomoHttp.UA(),
+@@ -396,6 +401,7 @@ func updateGeneral(general *config.General, logging bool) {
+ 	resolver.DisableIPv6 = !general.IPv6
+ 
+ 	dialer.SetTcpConcurrent(general.TCPConcurrent)
++	_ = tunnel.SetTCPConnectTimeout(general.TCPConnectTimeout)
+ 	if logging && general.TCPConcurrent {
+ 		log.Infoln("Use tcp concurrent")
+ 	}
+diff --git a/listener/parse.go b/listener/parse.go
+index a446c97..fe7cf33 100644
+--- a/listener/parse.go
++++ b/listener/parse.go
+@@ -6,6 +6,7 @@ import (
+ 	"github.com/metacubex/mihomo/common/structure"
+ 	C "github.com/metacubex/mihomo/constant"
+ 	IN "github.com/metacubex/mihomo/listener/inbound"
++	"github.com/metacubex/mihomo/log"
+ )
+ 
+ func ParseListener(mapping map[string]any) (C.InboundListener, error) {
+@@ -86,6 +87,13 @@ func ParseListener(mapping map[string]any) (C.InboundListener, error) {
+ 			return nil, err
+ 		}
+ 		listener, err = IN.NewSnell(snellOption)
++		if err == nil && snellOption.Version == 6 && snellOption.Mode == "unsafe-raw" {
++			// unsafe-raw never uses the psk: no authentication and no
++			// encryption, so anyone who reaches the port can use the listener.
++			// It stays accepted, as in stock mihomo, but the config load says
++			// so once per listener.
++			log.Warnln("snell inbound %s: mode unsafe-raw does not use the psk: no authentication and no encryption, this listener is an open proxy and its traffic is plaintext; use mode default or unshaped", snellOption.Name())
++		}
+ 	case "vmess":
+ 		vmessOption := &IN.VmessOption{}
+ 		err = decoder.Decode(mapping, vmessOption)
+diff --git a/listener/snell_unsafe_raw_test.go b/listener/snell_unsafe_raw_test.go
+new file mode 100644
+index 0000000..1290018
+--- /dev/null
++++ b/listener/snell_unsafe_raw_test.go
+@@ -0,0 +1,77 @@
++package listener
++
++import (
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/log"
++)
++
++// An unsafe-raw Snell v6 listener stays accepted but warns once, at config
++// load, that it is an open proxy; other modes and versions do not warn.
++func TestSnellV6UnsafeRawListenerWarnsOnce(t *testing.T) {
++	listeners := []map[string]any{
++		{"name": "snell-in-warn-test-v4"},
++		{"name": "snell-in-warn-test-unset", "version": 6},
++		{"name": "snell-in-warn-test-default", "version": 6, "mode": "default"},
++		{"name": "snell-in-warn-test-unshaped", "version": 6, "mode": "unshaped"},
++		{"name": "snell-in-warn-test-raw", "version": 6, "mode": "unsafe-raw"},
++		// The log keeps order: once this one's warning arrives, every
++		// earlier listener's warning (if any) has arrived too.
++		{"name": "snell-in-warn-test-sentinel", "version": 6, "mode": "unsafe-raw"},
++	}
++
++	sub := log.Subscribe()
++	defer log.UnSubscribe(sub)
++	for _, mapping := range listeners {
++		mapping["type"] = "snell"
++		mapping["listen"] = "127.0.0.1"
++		mapping["port"] = 0
++		mapping["psk"] = "snell-v6-test-psk"
++		l, err := ParseListener(mapping)
++		if err != nil {
++			t.Fatalf("%s: mode %v must still be accepted: %v", mapping["name"], mapping["mode"], err)
++		}
++		if l.Name() != mapping["name"] {
++			t.Fatalf("listener name %q, want %q", l.Name(), mapping["name"])
++		}
++	}
++
++	counts := map[string]int{}
++	payloads := map[string]string{}
++	deadline := time.After(5 * time.Second)
++	for counts["snell-in-warn-test-sentinel"] == 0 {
++		select {
++		case event := <-sub:
++			if event.LogLevel != log.WARNING || !strings.HasPrefix(event.Payload, "snell inbound ") {
++				continue
++			}
++			rest := strings.TrimPrefix(event.Payload, "snell inbound ")
++			i := strings.Index(rest, ":")
++			if i < 0 {
++				continue
++			}
++			counts[rest[:i]]++
++			payloads[rest[:i]] = event.Payload
++		case <-deadline:
++			t.Fatal("no warning for the unsafe-raw sentinel listener")
++		}
++	}
++
++	for _, mapping := range listeners[:4] {
++		name := mapping["name"].(string)
++		if counts[name] != 0 {
++			t.Errorf("%s (version %v, mode %v) warned: %s", name, mapping["version"], mapping["mode"], payloads[name])
++		}
++	}
++	if counts["snell-in-warn-test-raw"] != 1 {
++		t.Fatalf("unsafe-raw listener warned %d times, want once", counts["snell-in-warn-test-raw"])
++	}
++	payload := payloads["snell-in-warn-test-raw"]
++	for _, want := range []string{"unsafe-raw", "does not use the psk", "no authentication and no encryption", "open proxy", "plaintext"} {
++		if !strings.Contains(payload, want) {
++			t.Errorf("warning %q lacks %q", payload, want)
++		}
++	}
++}
+diff --git a/transport/gun/gun.go b/transport/gun/gun.go
+index 39bf21f..586b9b0 100644
+--- a/transport/gun/gun.go
++++ b/transport/gun/gun.go
+@@ -9,6 +9,7 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"io"
++	"math"
+ 	"net"
+ 	"net/url"
+ 	"strings"
+@@ -102,33 +103,40 @@ func (g *Conn) Read(b []byte) (n int, err error) {
+ }
+ 
+ func (g *Conn) read(b []byte) (n int, err error) {
+-	if g.remain > 0 {
+-		size := g.remain
+-		if len(b) < size {
+-			size = len(b)
++	// ClashFest core patch 0034 (from Rerowros/veles): a loop, not a recursive
++	// call per frame header, so a peer sending empty frames cannot grow the
++	// stack, it only costs reads; and a payload length beyond its gRPC message
++	// is refused instead of being trusted.
++	for g.remain <= 0 {
++		// 0x00 grpclength(uint32) 0x0A uleb128 payload
++		var header [6]byte
++		_, err = io.ReadFull(g.reader, header[:])
++		if err != nil {
++			if err == io.ErrUnexpectedEOF {
++				err = io.EOF
++			}
++			return 0, err
+ 		}
+ 
+-		n, err = g.reader.Read(b[:size])
+-		g.remain -= n
+-		return
+-	}
+-
+-	// 0x00 grpclength(uint32) 0x0A uleb128 payload
+-	var discard [6]byte
+-	_, err = io.ReadFull(g.reader, discard[:])
+-	if err != nil {
+-		if err == io.ErrUnexpectedEOF {
+-			err = io.EOF
++		protobufPayloadLen, err := ReadUVariant(g.reader)
++		if err != nil {
++			return 0, ErrInvalidLength
++		}
++		// the payload is a part of the gRPC message, whose length is a uint32
++		if grpcLen := binary.BigEndian.Uint32(header[1:5]); protobufPayloadLen > uint64(grpcLen) || protobufPayloadLen > math.MaxInt32 {
++			return 0, ErrInvalidLength
+ 		}
+-		return 0, err
++		g.remain = int(protobufPayloadLen)
+ 	}
+ 
+-	protobufPayloadLen, err := ReadUVariant(g.reader)
+-	if err != nil {
+-		return 0, ErrInvalidLength
++	size := g.remain
++	if len(b) < size {
++		size = len(b)
+ 	}
+-	g.remain = int(protobufPayloadLen)
+-	return g.read(b)
++
++	n, err = g.reader.Read(b[:size])
++	g.remain -= n
++	return
+ }
+ 
+ func (g *Conn) Write(b []byte) (n int, err error) {
+diff --git a/transport/gun/gun_test.go b/transport/gun/gun_test.go
+new file mode 100644
+index 0000000..11d362f
+--- /dev/null
++++ b/transport/gun/gun_test.go
+@@ -0,0 +1,90 @@
++package gun
++
++// ClashFest core patch 0034 tests, from Rerowros/veles (GPL-3.0).
++
++import (
++	"bytes"
++	"encoding/binary"
++	"errors"
++	"io"
++	"runtime/debug"
++	"testing"
++
++	"github.com/metacubex/mihomo/common/httputils"
++)
++
++// frame builds one gun frame: 0x00, grpc length, 0x0A, uvarint length, payload.
++func frame(grpcLen uint32, protoLen uint64, payload []byte) []byte {
++	var b bytes.Buffer
++	b.WriteByte(0)
++	_ = binary.Write(&b, binary.BigEndian, grpcLen)
++	b.WriteByte(0x0A)
++	b.Write(binary.AppendUvarint(nil, protoLen))
++	b.Write(payload)
++	return b.Bytes()
++}
++
++func readerConn(data []byte) *Conn {
++	return &Conn{
++		initFn: func(*httputils.NetAddr) (io.ReadCloser, error) {
++			return io.NopCloser(bytes.NewReader(data)), nil
++		},
++		writer: io.Discard,
++	}
++}
++
++// Empty frames, which a peer can send before the inner protocol has seen any
++// credential, used to recurse once per frame. With a small stack limit the
++// old code dies with a fatal stack overflow; the loop reads through them.
++func TestReadManyEmptyFramesBoundedStack(t *testing.T) {
++	const frames = 200_000
++	empty := frame(2, 0, nil)
++	data := bytes.Repeat(empty, frames)
++	data = append(data, frame(2+5, 5, []byte("hello"))...)
++
++	old := debug.SetMaxStack(1 << 20)
++	defer debug.SetMaxStack(old)
++
++	conn := readerConn(data)
++	buf := make([]byte, 16)
++	n, err := conn.Read(buf)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if got := string(buf[:n]); got != "hello" {
++		t.Fatalf("read %q, want %q", got, "hello")
++	}
++}
++
++func TestReadRejectsLengthBeyondGRPCMessage(t *testing.T) {
++	for _, protoLen := range []uint64{100, 1 << 40, 1<<64 - 1} {
++		conn := readerConn(frame(10, protoLen, make([]byte, 16)))
++		if _, err := conn.Read(make([]byte, 16)); !errors.Is(err, ErrInvalidLength) {
++			t.Fatalf("length %d: err = %v, want ErrInvalidLength", protoLen, err)
++		}
++	}
++}
++
++func TestReadSplitsPayloadAcrossReads(t *testing.T) {
++	data := append(frame(2+6, 6, []byte("abcdef")), frame(2+2, 2, []byte("gh"))...)
++	conn := readerConn(data)
++	got, err := io.ReadAll(&chunkReader{conn, 4})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if string(got) != "abcdefgh" {
++		t.Fatalf("read %q", got)
++	}
++}
++
++type chunkReader struct {
++	r io.Reader
++	n int
++}
++
++func (c *chunkReader) Read(b []byte) (int, error) {
++	if len(b) > c.n {
++		b = b[:c.n]
++	}
++	return c.r.Read(b)
++}
+diff --git a/tunnel/tcp_connect_timeout.go b/tunnel/tcp_connect_timeout.go
+new file mode 100644
+index 0000000..305c18e
+--- /dev/null
++++ b/tunnel/tcp_connect_timeout.go
+@@ -0,0 +1,54 @@
++package tunnel
++
++// ClashFest core patch 0012: tcp-connect-timeout, the total budget in
++// milliseconds for a new tunnel TCP connection (proxy handshake and retries
++// included), instead of the constant 5 s of C.DefaultTCPTimeout. Slow chains
++// and lossy mobile links need more. From Citrus PR #29 (commits up to
++// 0906f57e); the controller PATCH of the same PR is left out.
++
++import (
++	"context"
++	"fmt"
++	"time"
++
++	"github.com/metacubex/mihomo/common/atomic"
++	C "github.com/metacubex/mihomo/constant"
++)
++
++const (
++	// MinTCPConnectTimeout is the smallest accepted value in milliseconds. A lower
++	// one cannot fit a proxy handshake and most likely was written in seconds.
++	MinTCPConnectTimeout int64 = 100
++	// MaxTCPConnectTimeout is the largest accepted value (10 minutes).
++	MaxTCPConnectTimeout int64 = 10 * 60 * 1000
++	// DefaultTCPConnectTimeout keeps mihomo's behaviour.
++	DefaultTCPConnectTimeout = int64(C.DefaultTCPTimeout / time.Millisecond)
++)
++
++var tcpConnectTimeout = atomic.NewTypedValue(C.DefaultTCPTimeout)
++
++// ValidateTCPConnectTimeout validates a connection budget in milliseconds.
++func ValidateTCPConnectTimeout(milliseconds int64) error {
++	if milliseconds < MinTCPConnectTimeout || milliseconds > MaxTCPConnectTimeout {
++		return fmt.Errorf("tcp-connect-timeout must be between %d and %d milliseconds, got %d",
++			MinTCPConnectTimeout, MaxTCPConnectTimeout, milliseconds)
++	}
++	return nil
++}
++
++// SetTCPConnectTimeout changes the budget for new tunnel TCP connections.
++func SetTCPConnectTimeout(milliseconds int64) error {
++	if err := ValidateTCPConnectTimeout(milliseconds); err != nil {
++		return err
++	}
++	tcpConnectTimeout.Store(time.Duration(milliseconds) * time.Millisecond)
++	return nil
++}
++
++func TCPConnectTimeout() time.Duration {
++	return tcpConnectTimeout.Load()
++}
++
++func tcpConnectContext(parent context.Context) (context.Context, context.CancelFunc) {
++	return context.WithTimeout(parent, TCPConnectTimeout())
++}
+diff --git a/tunnel/tcp_connect_timeout_test.go b/tunnel/tcp_connect_timeout_test.go
+new file mode 100644
+index 0000000..b1142aa
+--- /dev/null
++++ b/tunnel/tcp_connect_timeout_test.go
+@@ -0,0 +1,31 @@
++package tunnel
++
++import (
++	"context"
++	"testing"
++	"time"
++)
++
++func TestTCPConnectTimeout(t *testing.T) {
++	defer func() { _ = SetTCPConnectTimeout(DefaultTCPConnectTimeout) }()
++	if DefaultTCPConnectTimeout != 5000 {
++		t.Fatalf("default = %d ms, mihomo's is 5000", DefaultTCPConnectTimeout)
++	}
++	for _, bad := range []int64{0, 99, MaxTCPConnectTimeout + 1, -1} {
++		if err := SetTCPConnectTimeout(bad); err == nil {
++			t.Fatalf("accepted %d", bad)
++		}
++	}
++	if TCPConnectTimeout() != 5*time.Second {
++		t.Fatalf("a rejected value changed the timeout to %v", TCPConnectTimeout())
++	}
++	if err := SetTCPConnectTimeout(15000); err != nil {
++		t.Fatal(err)
++	}
++	ctx, cancel := tcpConnectContext(context.Background())
++	defer cancel()
++	deadline, ok := ctx.Deadline()
++	if left := time.Until(deadline); !ok || left < 14*time.Second || left > 15*time.Second {
++		t.Fatalf("deadline in %v, want about 15s", left)
++	}
++}
+diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
+index 86dbc14..be897aa 100644
+--- a/tunnel/tunnel.go
++++ b/tunnel/tunnel.go
+@@ -571,7 +571,7 @@ func handleTCPConn(connCtx C.ConnContext) {
+ 	var peekBytes []byte
+ 	var peekLen int
+ 
+-	ctx, cancel := context.WithTimeout(context.Background(), C.DefaultTCPTimeout)
++	ctx, cancel := tcpConnectContext(context.Background())
+ 	defer cancel()
+ 	remoteConn, err := retry(ctx, func(ctx context.Context) (remoteConn C.Conn, err error) {
+ 		remoteConn, err = proxy.DialContext(ctx, dialMetadata)

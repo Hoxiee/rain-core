@@ -1,0 +1,588 @@
+Flow evidence, connection progress and dial failure notifications
+
+Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
+
+diff --git a/tunnel/evidence.go b/tunnel/evidence.go
+new file mode 100644
+index 0000000..0ed1da4
+--- /dev/null
++++ b/tunnel/evidence.go
+@@ -0,0 +1,105 @@
++package tunnel
++
++import (
++	"context"
++	"errors"
++	"net"
++	"net/netip"
++	"syscall"
++	"time"
++
++	C "github.com/metacubex/mihomo/constant"
++)
++
++type FlowEvidenceStage string
++
++const (
++	FlowEvidenceIngress         FlowEvidenceStage = "ingress"
++	FlowEvidencePreHandleFailed FlowEvidenceStage = "preHandleFailed"
++	FlowEvidenceRouteResolved   FlowEvidenceStage = "routeResolved"
++	FlowEvidenceRouteFailed     FlowEvidenceStage = "routeFailed"
++	FlowEvidenceDialStarted     FlowEvidenceStage = "dialStarted"
++	FlowEvidenceDialFinished    FlowEvidenceStage = "dialFinished"
++)
++
++type FlowEvidence struct {
++	Stage       FlowEvidenceStage
++	At          time.Time
++	Network     C.NetWork
++	InboundType C.Type
++	InboundName string
++	SourceIP    netip.Addr
++	SourcePort  uint16
++	TargetIP    netip.Addr
++	TargetPort  uint16
++	TargetHost  string
++	UID         uint32
++	RuleType    string
++	Outbound    string
++	ErrorClass  string
++	Duration    time.Duration
++}
++
++type FlowEvidenceNotify func(event FlowEvidence)
++
++var DefaultFlowEvidenceNotify FlowEvidenceNotify
++
++func notifyFlowEvidence(stage FlowEvidenceStage, metadata *C.Metadata, rule C.Rule, proxy C.ProxyAdapter, conn C.Connection, err error, duration time.Duration) {
++	notify := DefaultFlowEvidenceNotify
++	if notify == nil || metadata == nil {
++		return
++	}
++	event := FlowEvidence{
++		Stage:       stage,
++		At:          time.Now(),
++		Network:     metadata.NetWork,
++		InboundType: metadata.Type,
++		InboundName: metadata.InName,
++		SourceIP:    metadata.SrcIP,
++		SourcePort:  metadata.SrcPort,
++		TargetIP:    metadata.DstIP,
++		TargetPort:  metadata.DstPort,
++		TargetHost:  metadata.Host,
++		UID:         metadata.Uid,
++		ErrorClass:  flowErrorClass(err),
++		Duration:    duration,
++	}
++	if rule != nil {
++		event.RuleType = rule.RuleType().String()
++	}
++	if conn != nil && err == nil {
++		event.Outbound = conn.Chains().Last()
++	}
++	if event.Outbound == "" && proxy != nil {
++		// Without an established connection, only the rule target is known, not the selected node.
++		event.Outbound = proxy.Name()
++	}
++	notify(event)
++}
++
++func flowErrorClass(err error) string {
++	if err == nil {
++		return ""
++	}
++	switch {
++	case errors.Is(err, context.Canceled):
++		return "cancelled"
++	case errors.Is(err, context.DeadlineExceeded):
++		return "timeout"
++	case errors.Is(err, syscall.ECONNREFUSED):
++		return "refused"
++	case errors.Is(err, syscall.ECONNRESET):
++		return "reset"
++	case errors.Is(err, syscall.ENETUNREACH), errors.Is(err, syscall.EHOSTUNREACH):
++		return "unreachable"
++	}
++	var netErr net.Error
++	if errors.As(err, &netErr) && netErr.Timeout() {
++		return "timeout"
++	}
++	var dnsErr *net.DNSError
++	if errors.As(err, &dnsErr) {
++		return "dns"
++	}
++	return "other"
++}
+diff --git a/tunnel/evidence_test.go b/tunnel/evidence_test.go
+new file mode 100644
+index 0000000..93ad844
+--- /dev/null
++++ b/tunnel/evidence_test.go
+@@ -0,0 +1,105 @@
++package tunnel
++
++import (
++	"context"
++	"errors"
++	"net/netip"
++	"syscall"
++	"testing"
++	"time"
++
++	C "github.com/metacubex/mihomo/constant"
++)
++
++func TestNotifyFlowEvidenceCopiesMetadata(t *testing.T) {
++	previous := DefaultFlowEvidenceNotify
++	t.Cleanup(func() { DefaultFlowEvidenceNotify = previous })
++
++	var got FlowEvidence
++	DefaultFlowEvidenceNotify = func(event FlowEvidence) {
++		got = event
++	}
++	metadata := &C.Metadata{
++		NetWork: C.TCP,
++		Type:    C.TUN,
++		SrcIP:   netip.MustParseAddr("10.0.0.2"),
++		SrcPort: 42000,
++		DstIP:   netip.MustParseAddr("203.0.113.8"),
++		DstPort: 443,
++		Host:    "example.test",
++		InName:  "tun0",
++		Uid:     10042,
++	}
++
++	notifyFlowEvidence(FlowEvidenceIngress, metadata, nil, nil, nil, nil, time.Second)
++	metadata.Host = "changed.test"
++	metadata.SrcPort = 1
++
++	if got.Stage != FlowEvidenceIngress || got.SourcePort != 42000 || got.TargetHost != "example.test" {
++		t.Fatalf("unexpected copied event: %+v", got)
++	}
++	if got.Network != C.TCP || got.InboundType != C.TUN || got.Duration != time.Second {
++		t.Fatalf("missing normalized metadata: %+v", got)
++	}
++}
++
++func TestFlowErrorClass(t *testing.T) {
++	tests := []struct {
++		name string
++		err  error
++		want string
++	}{
++		{name: "none", want: ""},
++		{name: "cancelled", err: context.Canceled, want: "cancelled"},
++		{name: "deadline", err: context.DeadlineExceeded, want: "timeout"},
++		{name: "refused", err: syscall.ECONNREFUSED, want: "refused"},
++		{name: "reset", err: syscall.ECONNRESET, want: "reset"},
++		{name: "unreachable", err: syscall.ENETUNREACH, want: "unreachable"},
++		{name: "wrapped", err: errors.Join(errors.New("dial"), syscall.EHOSTUNREACH), want: "unreachable"},
++		{name: "other", err: errors.New("opaque"), want: "other"},
++	}
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			if got := flowErrorClass(test.err); got != test.want {
++				t.Fatalf("flowErrorClass() = %q, want %q", got, test.want)
++			}
++		})
++	}
++}
++
++type evidenceProxy struct {
++	C.ProxyAdapter
++	name string
++}
++
++func (p evidenceProxy) Name() string { return p.name }
++
++func (p evidenceProxy) Unwrap(*C.Metadata, bool) C.Proxy {
++	panic("repeated node selection")
++}
++
++type evidenceConn struct {
++	C.Connection
++	chain C.Chain
++}
++
++func (c evidenceConn) Chains() C.Chain { return c.chain }
++
++func TestFlowEvidenceUsesDialedLeafAndNeverPredictsAnotherNode(t *testing.T) {
++	previous := DefaultFlowEvidenceNotify
++	t.Cleanup(func() { DefaultFlowEvidenceNotify = previous })
++	var got FlowEvidence
++	DefaultFlowEvidenceNotify = func(event FlowEvidence) { got = event }
++	group := evidenceProxy{name: "round-robin"}
++	for _, network := range []C.NetWork{C.TCP, C.UDP} {
++		metadata := &C.Metadata{NetWork: network}
++		notifyFlowEvidence(FlowEvidenceDialFinished, metadata, nil, group, evidenceConn{chain: C.Chain{"dialed", "nested", "round-robin"}}, nil, time.Second)
++		if got.Outbound != "dialed" || got.Network != network {
++			t.Fatalf("want the connected node: %+v", got)
++		}
++		notifyFlowEvidence(FlowEvidenceDialFinished, metadata, nil, group, nil, syscall.ECONNREFUSED, time.Second)
++		if got.Outbound != "round-robin" || got.ErrorClass != "refused" {
++			t.Fatalf("want the group name on failure: %+v", got)
++		}
++	}
++}
+diff --git a/tunnel/statistic/manager.go b/tunnel/statistic/manager.go
+index eeb3cd4..95a355e 100644
+--- a/tunnel/statistic/manager.go
++++ b/tunnel/statistic/manager.go
+@@ -44,10 +44,19 @@ type Manager struct {
+ }
+ 
+ func (m *Manager) Join(c Tracker) {
++	m.join(c)
++}
++
++func (m *Manager) join(c Tracker) bool {
++	m.connections.Store(c.ID(), c)
++	if DefaultConnectionAdmission != nil && !DefaultConnectionAdmission(c) {
++		m.connections.Delete(c.ID())
++		return false
++	}
+ 	if DefaultRequestNotify != nil {
+ 		DefaultRequestNotify(c)
+ 	}
+-	m.connections.Store(c.ID(), c)
++	return true
+ }
+ 
+ func (m *Manager) Leave(c Tracker) {
+diff --git a/tunnel/statistic/patch.go b/tunnel/statistic/patch.go
+index e3e11f3..ade3785 100644
+--- a/tunnel/statistic/patch.go
++++ b/tunnel/statistic/patch.go
+@@ -2,7 +2,11 @@ package statistic
+ 
+ type RequestNotify func(c Tracker)
+ 
+-var DefaultRequestNotify RequestNotify
++var (
++	DefaultConnectionAdmission func(Tracker) bool
++	DefaultRequestNotify       RequestNotify
++	DefaultFirstProgressNotify RequestNotify
++)
+ 
+ // IsDirect reports whether the named outbound reaches the destination without
+ // a proxy. A direct proxy may carry any name, so the tunnel, which knows each
+diff --git a/tunnel/statistic/progress_test.go b/tunnel/statistic/progress_test.go
+new file mode 100644
+index 0000000..711455d
+--- /dev/null
++++ b/tunnel/statistic/progress_test.go
+@@ -0,0 +1,68 @@
++package statistic
++
++import (
++	"testing"
++
++	C "github.com/metacubex/mihomo/constant"
++)
++
++func TestTCPTrackerFirstProgressOnly(t *testing.T) {
++	previous := DefaultFirstProgressNotify
++	t.Cleanup(func() { DefaultFirstProgressNotify = previous })
++
++	calls := 0
++	DefaultFirstProgressNotify = func(Tracker) { calls++ }
++	tracker := &tcpTracker{}
++
++	tracker.notifyProgress(0)
++	tracker.notifyProgress(2)
++	tracker.notifyProgress(3)
++
++	if calls != 1 {
++		t.Fatalf("progress notifications = %d, want 1", calls)
++	}
++}
++
++func TestUDPTrackerFirstProgressOnly(t *testing.T) {
++	previous := DefaultFirstProgressNotify
++	t.Cleanup(func() { DefaultFirstProgressNotify = previous })
++
++	calls := 0
++	DefaultFirstProgressNotify = func(Tracker) { calls++ }
++	tracker := &udpTracker{}
++
++	tracker.notifyProgress(1)
++	tracker.notifyProgress(1)
++
++	if calls != 1 {
++		t.Fatalf("progress notifications = %d, want 1", calls)
++	}
++}
++
++type progressTCP struct{ C.Conn }
++
++func (progressTCP) RemoteDestination() string { return "example.test" }
++func (progressTCP) Chains() C.Chain           { return C.Chain{"proxy"} }
++func (progressTCP) ProviderChains() C.Chain   { return nil }
++
++type progressUDP struct{ C.PacketConn }
++
++func (progressUDP) RemoteDestination() string { return "example.test" }
++func (progressUDP) Chains() C.Chain           { return C.Chain{"proxy"} }
++func (progressUDP) ProviderChains() C.Chain   { return nil }
++
++func TestRejectedTrackersDoNotPublishProgress(t *testing.T) {
++	prevAdmission, prevProgress := DefaultConnectionAdmission, DefaultFirstProgressNotify
++	t.Cleanup(func() { DefaultConnectionAdmission, DefaultFirstProgressNotify = prevAdmission, prevProgress })
++	DefaultConnectionAdmission = func(Tracker) bool { return false }
++	calls := 0
++	DefaultFirstProgressNotify = func(Tracker) { calls++ }
++	manager := &Manager{}
++	tcp := NewTCPTracker(progressTCP{}, manager, &C.Metadata{}, nil, 42, 0, false)
++	udp := NewUDPTracker(progressUDP{}, manager, &C.Metadata{}, nil, 0, 42, false)
++	tcp.notifyProgress(1)
++	udp.notifyProgress(1)
++	if calls != 0 || manager.Get(tcp.ID()) != nil || manager.Get(udp.ID()) != nil {
++		t.Fatalf("rejected connection published: %d notifications", calls)
++	}
++}
+diff --git a/tunnel/statistic/tracker.go b/tunnel/statistic/tracker.go
+index 78a53c8..7f3050b 100644
+--- a/tunnel/statistic/tracker.go
++++ b/tunnel/statistic/tracker.go
+@@ -36,7 +36,8 @@ type TrackerInfo struct {
+ type tcpTracker struct {
+ 	C.Conn `json:"-"`
+ 	*TrackerInfo
+-	manager *Manager
++	manager  *Manager
++	progress atomic.Bool
+ 
+ 	pushToManager bool `json:"-"`
+ 	direct        bool `json:"-"`
+@@ -50,6 +51,15 @@ func (tt *tcpTracker) Info() *TrackerInfo {
+ 	return tt.TrackerInfo
+ }
+ 
++func (tt *tcpTracker) notifyProgress(size int64) {
++	if size <= 0 || !tt.progress.CompareAndSwap(false, true) {
++		return
++	}
++	if DefaultFirstProgressNotify != nil {
++		DefaultFirstProgressNotify(tt)
++	}
++}
++
+ func (tt *tcpTracker) Read(b []byte) (int, error) {
+ 	n, err := tt.Conn.Read(b)
+ 	download := int64(n)
+@@ -57,6 +67,7 @@ func (tt *tcpTracker) Read(b []byte) (int, error) {
+ 		tt.manager.PushDownloaded(tt.direct, download)
+ 	}
+ 	tt.DownloadTotal.Add(download)
++	tt.notifyProgress(download)
+ 	return n, err
+ }
+ 
+@@ -67,6 +78,7 @@ func (tt *tcpTracker) ReadBuffer(buffer *buf.Buffer) (err error) {
+ 		tt.manager.PushDownloaded(tt.direct, download)
+ 	}
+ 	tt.DownloadTotal.Add(download)
++	tt.notifyProgress(download)
+ 	return
+ }
+ 
+@@ -76,6 +88,7 @@ func (tt *tcpTracker) UnwrapReader() (io.Reader, []N.CountFunc) {
+ 			tt.manager.PushDownloaded(tt.direct, download)
+ 		}
+ 		tt.DownloadTotal.Add(download)
++		tt.notifyProgress(download)
+ 	}}
+ }
+ 
+@@ -86,6 +99,7 @@ func (tt *tcpTracker) Write(b []byte) (int, error) {
+ 		tt.manager.PushUploaded(tt.direct, upload)
+ 	}
+ 	tt.UploadTotal.Add(upload)
++	tt.notifyProgress(upload)
+ 	return n, err
+ }
+ 
+@@ -96,6 +110,7 @@ func (tt *tcpTracker) WriteBuffer(buffer *buf.Buffer) (err error) {
+ 		tt.manager.PushUploaded(tt.direct, upload)
+ 	}
+ 	tt.UploadTotal.Add(upload)
++	tt.notifyProgress(upload)
+ 	return
+ }
+ 
+@@ -105,6 +120,7 @@ func (tt *tcpTracker) UnwrapWriter() (io.Writer, []N.CountFunc) {
+ 			tt.manager.PushUploaded(tt.direct, upload)
+ 		}
+ 		tt.UploadTotal.Add(upload)
++		tt.notifyProgress(upload)
+ 	}}
+ }
+ 
+@@ -151,14 +167,19 @@ func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.R
+ 		tt.TrackerInfo.RulePayload = rule.Payload()
+ 	}
+ 
+-	manager.Join(tt)
++	if manager.join(tt) {
++		tt.notifyProgress(uploadTotal + downloadTotal)
++	} else {
++		tt.progress.Store(true)
++	}
+ 	return tt
+ }
+ 
+ type udpTracker struct {
+ 	C.PacketConn `json:"-"`
+ 	*TrackerInfo
+-	manager *Manager
++	manager  *Manager
++	progress atomic.Bool
+ 
+ 	pushToManager bool `json:"-"`
+ 	direct        bool `json:"-"`
+@@ -172,6 +193,15 @@ func (ut *udpTracker) Info() *TrackerInfo {
+ 	return ut.TrackerInfo
+ }
+ 
++func (ut *udpTracker) notifyProgress(size int64) {
++	if size <= 0 || !ut.progress.CompareAndSwap(false, true) {
++		return
++	}
++	if DefaultFirstProgressNotify != nil {
++		DefaultFirstProgressNotify(ut)
++	}
++}
++
+ func (ut *udpTracker) ReadFrom(b []byte) (int, net.Addr, error) {
+ 	n, addr, err := ut.PacketConn.ReadFrom(b)
+ 	download := int64(n)
+@@ -179,6 +209,7 @@ func (ut *udpTracker) ReadFrom(b []byte) (int, net.Addr, error) {
+ 		ut.manager.PushDownloaded(ut.direct, download)
+ 	}
+ 	ut.DownloadTotal.Add(download)
++	ut.notifyProgress(download)
+ 	return n, addr, err
+ }
+ 
+@@ -189,6 +220,7 @@ func (ut *udpTracker) WaitReadFrom() (data []byte, put func(), addr net.Addr, er
+ 		ut.manager.PushDownloaded(ut.direct, download)
+ 	}
+ 	ut.DownloadTotal.Add(download)
++	ut.notifyProgress(download)
+ 	return
+ }
+ 
+@@ -199,6 +231,7 @@ func (ut *udpTracker) WriteTo(b []byte, addr net.Addr) (int, error) {
+ 		ut.manager.PushUploaded(ut.direct, upload)
+ 	}
+ 	ut.UploadTotal.Add(upload)
++	ut.notifyProgress(upload)
+ 	return n, err
+ }
+ 
+@@ -245,6 +278,10 @@ func NewUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, ru
+ 		ut.TrackerInfo.RulePayload = rule.Payload()
+ 	}
+ 
+-	manager.Join(ut)
++	if manager.join(ut) {
++		ut.notifyProgress(uploadTotal + downloadTotal)
++	} else {
++		ut.progress.Store(true)
++	}
+ 	return ut
+ }
+diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
+index ddcadce..6bfd02d 100644
+--- a/tunnel/tunnel.go
++++ b/tunnel/tunnel.go
+@@ -78,6 +79,7 @@ var _ P.Tunnel = Tunnel
+ var _ proxydialer.Tunnel = Tunnel
+ 
+ func (t tunnel) HandleTCPConn(conn net.Conn, metadata *C.Metadata) {
++	notifyFlowEvidence(FlowEvidenceIngress, metadata, nil, nil, nil, nil, 0)
+ 	connCtx := icontext.NewConnContext(conn, metadata)
+ 	handleTCPConn(connCtx)
+ }
+@@ -97,6 +99,7 @@ func initUDP() {
+ }
+ 
+ func (t tunnel) HandleUDPPacket(packet C.UDPPacket, metadata *C.Metadata) {
++	notifyFlowEvidence(FlowEvidenceIngress, metadata, nil, nil, nil, nil, 0)
+ 	udpInit.Do(initUDP)
+ 
+ 	packetAdapter := C.NewPacketAdapter(packet, metadata)
+@@ -435,6 +469,7 @@ func handleUDPConn(packet C.PacketAdapter) {
+ 	if err := preHandleMetadata(metadata.Clone()); err != nil { // precheck without modify metadata
+ 		packet.Drop()
+ 		log.Debugln("[Metadata PreHandle] error: %s", err)
++		notifyFlowEvidence(FlowEvidencePreHandleFailed, metadata, nil, nil, nil, err, 0)
+ 		return
+ 	}
+ 
+@@ -461,18 +496,24 @@ func handleUDPConn(packet C.PacketAdapter) {
+ 			proxy, rule, err := resolveMetadata(metadata)
+ 			if err != nil {
+ 				log.Warnln("[UDP] Parse metadata failed: %s", err.Error())
++				notifyFlowEvidence(FlowEvidenceRouteFailed, metadata, rule, proxy, nil, err, 0)
+ 				return nil, nil, err
+ 			}
++			notifyFlowEvidence(FlowEvidenceRouteResolved, metadata, rule, proxy, nil, nil, 0)
+ 
+ 			dialMetadata := metadata.Pure()
+ 			ctx, cancel := context.WithTimeout(context.Background(), C.DefaultUDPTimeout)
+ 			defer cancel()
++			dialStarted := time.Now()
++			notifyFlowEvidence(FlowEvidenceDialStarted, metadata, rule, proxy, nil, nil, 0)
+ 			rawPc, err := retry(ctx, func(ctx context.Context) (C.PacketConn, error) {
+ 				return proxy.ListenPacketContext(ctx, dialMetadata)
+ 			}, func(err error) {
+ 				logMetadataErr(metadata, rule, proxy, err)
+ 			})
++			notifyFlowEvidence(FlowEvidenceDialFinished, metadata, rule, proxy, rawPc, err, time.Since(dialStarted))
+ 			if err != nil {
++				notifyDialFailure(metadata, rule, proxy, err)
+ 				return nil, nil, err
+ 			}
+ 			logMetadata(metadata, rule, rawPc)
+@@ -536,8 +577,10 @@ func handleTCPConn(connCtx C.ConnContext) {
+ 
+ 	// If both trials have failed, we can do nothing but give up
+ 	if preHandleFailed {
++		err := errors.New("metadata pre-handle failed")
+ 		log.Debugln("[Metadata PreHandle] failed to sniff a domain for connection %s --> %s, give up",
+ 			metadata.SourceDetail(), metadata.RemoteAddress())
++		notifyFlowEvidence(FlowEvidencePreHandleFailed, metadata, nil, nil, nil, err, 0)
+ 		return
+ 	}
+ 
+@@ -555,8 +598,10 @@ func handleTCPConn(connCtx C.ConnContext) {
+ 	proxy, rule, err := resolveMetadata(metadata)
+ 	if err != nil {
+ 		log.Warnln("[Metadata] parse failed: %s", err.Error())
++		notifyFlowEvidence(FlowEvidenceRouteFailed, metadata, rule, proxy, nil, err, 0)
+ 		return
+ 	}
++	notifyFlowEvidence(FlowEvidenceRouteResolved, metadata, rule, proxy, nil, nil, 0)
+ 
+ 	dialMetadata := metadata
+ 	if len(metadata.Host) > 0 {
+@@ -574,6 +619,8 @@ func handleTCPConn(connCtx C.ConnContext) {
+ 
+ 	ctx, cancel := tcpConnectContext(context.Background())
+ 	defer cancel()
++	dialStarted := time.Now()
++	notifyFlowEvidence(FlowEvidenceDialStarted, metadata, rule, proxy, nil, nil, 0)
+ 	remoteConn, err := retry(ctx, func(ctx context.Context) (remoteConn C.Conn, err error) {
+ 		remoteConn, err = proxy.DialContext(ctx, dialMetadata)
+ 		if err != nil {
+@@ -608,7 +655,9 @@ func handleTCPConn(connCtx C.ConnContext) {
+ 	}, func(err error) {
+ 		logMetadataErr(metadata, rule, proxy, err)
+ 	})
++	notifyFlowEvidence(FlowEvidenceDialFinished, metadata, rule, proxy, remoteConn, err, time.Since(dialStarted))
+ 	if err != nil {
++		notifyDialFailure(metadata, rule, proxy, err)
+ 		return
+ 	}
+ 	logMetadata(metadata, rule, remoteConn)

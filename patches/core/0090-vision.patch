@@ -1,0 +1,102 @@
+VLESS Vision concurrent classification
+
+Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
+
+diff --git a/transport/vless/vision/concurrency_test.go b/transport/vless/vision/concurrency_test.go
+new file mode 100644
+index 0000000..c642856
+--- /dev/null
++++ b/transport/vless/vision/concurrency_test.go
+@@ -0,0 +1,32 @@
++package vision
++
++import (
++	"io"
++	"sync"
++	"testing"
++
++	N "github.com/metacubex/mihomo/common/net"
++)
++
++func TestConcurrentTLSFilteringAndWrite(t *testing.T) {
++	c := &Conn{ExtendedWriter: N.NewExtendedWriter(io.Discard), packetsToFilter: 100000, writeFilterApplicationData: true}
++	hello := []byte{0x16, 0x03, 0x03, 0, 1, 1, 0, 0}
++	var wg sync.WaitGroup
++	wg.Add(2)
++	go func() {
++		defer wg.Done()
++		for i := 0; i < 1000; i++ {
++			c.FilterTLS(hello, false)
++		}
++	}()
++	go func() {
++		defer wg.Done()
++		for i := 0; i < 1000; i++ {
++			if _, err := c.Write(append([]byte(nil), hello...)); err != nil {
++				t.Error(err)
++				return
++			}
++		}
++	}()
++	wg.Wait()
++}
+diff --git a/transport/vless/vision/conn.go b/transport/vless/vision/conn.go
+index a4d236c..40a7e94 100644
+--- a/transport/vless/vision/conn.go
++++ b/transport/vless/vision/conn.go
+@@ -7,6 +7,7 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"net"
++	"sync"
+ 	"unsafe"
+ 
+ 	"github.com/metacubex/mihomo/common/buf"
+@@ -200,26 +201,27 @@ func (vc *Conn) WriteBuffer(buffer *buf.Buffer) (err error) {
+ 			return vc.ExtendedWriter.WriteBuffer(buffer)
+ 		}
+ 
+-		vc.FilterTLS(buffer.Bytes())
++		vc.FilterTLS(buffer.Bytes(), true)
+ 		buffers := vc.ReshapeBuffer(buffer)
+ 		applyPadding := true
+ 		for i, buffer := range buffers {
+ 			command := commandPaddingContinue
+ 			if applyPadding {
+-				if vc.isTLS && buffer.Len() > 6 && bytes.Equal(tlsApplicationDataStart, buffer.To(3)) {
++				state := vc.tlsState()
++				if state.isTLS && buffer.Len() > 6 && bytes.Equal(tlsApplicationDataStart, buffer.To(3)) {
+ 					command = commandPaddingEnd
+-					if vc.enableXTLS {
++					if state.enableXTLS {
+ 						command = commandPaddingDirect
+ 						vc.writeDirect = true
+ 					}
+ 					vc.writeFilterApplicationData = false
+ 					applyPadding = false
+-				} else if !vc.isTLS12orAbove && vc.packetsToFilter <= 1 {
++				} else if !state.isTLS12orAbove && state.packetsToFilter <= 1 {
+ 					command = commandPaddingEnd
+ 					vc.writeFilterApplicationData = false
+ 					applyPadding = false
+ 				}
+-				ApplyPadding(buffer, command, &vc.writeOnceUserUUID, vc.isTLS)
++				ApplyPadding(buffer, command, &vc.writeOnceUserUUID, state.isTLS)
+ 			}
+ 
+ 			err = vc.ExtendedWriter.WriteBuffer(buffer)
+@@ -230,14 +232,10 @@ func (vc *Conn) WriteBuffer(buffer *buf.Buffer) (err error) {
+ 			if command == commandPaddingDirect {
+ 				vc.ExtendedWriter = N.NewExtendedWriter(vc.netConn)
+ 				log.Debugln("XTLS Vision direct write start")
+-				//time.Sleep(5 * time.Millisecond)
+ 			}
+ 		}
+ 		return err
+ 	}
+-	/*if vc.writeDirect {
+-		log.Debugln("XTLS Vision Direct write, payloadLen=%d", buffer.Len())
+-	}*/
+ 	return vc.ExtendedWriter.WriteBuffer(buffer)
+ }
+ 

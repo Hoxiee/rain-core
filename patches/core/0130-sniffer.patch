@@ -1,0 +1,573 @@
+Sniffer skip threshold and BitTorrent detection
+
+Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
+
+diff --git a/component/sniffer/bittorrent_sniffer.go b/component/sniffer/bittorrent_sniffer.go
+new file mode 100644
+index 0000000..e55b939
+--- /dev/null
++++ b/component/sniffer/bittorrent_sniffer.go
+@@ -0,0 +1,131 @@
++package sniffer
++
++import (
++	"encoding/binary"
++	"errors"
++
++	"github.com/metacubex/mihomo/common/utils"
++	C "github.com/metacubex/mihomo/constant"
++	"github.com/metacubex/mihomo/constant/sniffer"
++)
++
++// BitTorrent sniffing is ported from sing-box common/sniff/bittorrent.go
++// (GPL-3.0, commit df1b8e62) and Xray-core common/protocol/bittorrent
++// (MPL-2.0).
++const (
++	bittorrentHandshake = "BitTorrent protocol"
++	bittorrentHeaderLen = 20
++	trackerProtocolID   = 0x41727101980
++	trackerConnectFlag  = 0
++	trackerHeaderLen    = 16
++)
++
++var errNotBittorrent = errors.New("not bittorrent header")
++
++type BittorrentSniffer struct {
++	*BaseSniffer
++}
++
++var _ sniffer.Sniffer = (*BittorrentSniffer)(nil)
++var _ sniffer.ProtocolSniffer = (*BittorrentSniffer)(nil)
++
++func NewBittorrentSniffer(snifferConfig SnifferConfig) (*BittorrentSniffer, error) {
++	ports := snifferConfig.Ports
++	if len(ports) == 0 {
++		// BitTorrent peers use arbitrary ports, so an unconfigured sniffer
++		// covers every port instead of a protocol default.
++		ports = utils.IntRanges[uint16]{utils.NewRange[uint16](1, 65535)}
++	}
++	return &BittorrentSniffer{
++		BaseSniffer: NewBaseSniffer(ports, C.ALLNet),
++	}, nil
++}
++
++func (b *BittorrentSniffer) Protocol() string {
++	return "bittorrent"
++}
++
++// SniffData is unused: BitTorrent has no domain, and the dispatcher routes it
++// through SniffProtocol instead.
++func (b *BittorrentSniffer) SniffData([]byte) (string, error) {
++	return "", errNotBittorrent
++}
++
++func (b *BittorrentSniffer) SniffProtocol(data []byte, network C.NetWork) error {
++	if network == C.UDP {
++		if err := sniffBittorrentUTP(data); err == nil {
++			return nil
++		}
++		return sniffBittorrentTracker(data)
++	}
++	return sniffBittorrentTCP(data)
++}
++
++func sniffBittorrentTCP(data []byte) error {
++	if len(data) < bittorrentHeaderLen {
++		return &errNeedAtLeastData{length: bittorrentHeaderLen, err: errNotBittorrent}
++	}
++	if data[0] == 19 && string(data[1:bittorrentHeaderLen]) == bittorrentHandshake {
++		return nil
++	}
++	return errNotBittorrent
++}
++
++// sniffBittorrentUTP detects a uTP ST_SYN, which is the first packet of a
++// BitTorrent peer connection and has no payload.
++func sniffBittorrentUTP(data []byte) error {
++	if len(data) < bittorrentHeaderLen {
++		return errNotBittorrent
++	}
++	// type 4 (ST_SYN), version 1
++	if data[0] != 0x41 {
++		return errNotBittorrent
++	}
++	// timestamp_difference is always 0 in new connections
++	if binary.BigEndian.Uint32(data[8:12]) != 0 {
++		return errNotBittorrent
++	}
++	extension, offset := data[1], bittorrentHeaderLen
++	for extension != 0 {
++		if len(data) < offset+2 {
++			return errNotBittorrent
++		}
++		length := int(data[offset+1])
++		switch extension {
++		case 1: // selective ack
++			if length < 4 || length%4 != 0 {
++				return errNotBittorrent
++			}
++		case 2: // extension bits: fixed 8 bytes, sent in ST_SYN by µTorrent
++			if length != 8 {
++				return errNotBittorrent
++			}
++		default:
++			return errNotBittorrent
++		}
++		if len(data) < offset+2+length {
++			return errNotBittorrent
++		}
++		extension = data[offset]
++		offset += 2 + length
++	}
++	if len(data) != offset {
++		return errNotBittorrent
++	}
++	return nil
++}
++
++// sniffBittorrentTracker detects a UDP tracker connect request
++// (BEP 15).
++func sniffBittorrentTracker(data []byte) error {
++	if len(data) < trackerHeaderLen {
++		return errNotBittorrent
++	}
++	if binary.BigEndian.Uint64(data[:8]) != trackerProtocolID {
++		return errNotBittorrent
++	}
++	if binary.BigEndian.Uint32(data[8:12]) != trackerConnectFlag {
++		return errNotBittorrent
++	}
++	return nil
++}
+diff --git a/component/sniffer/bittorrent_sniffer_test.go b/component/sniffer/bittorrent_sniffer_test.go
+new file mode 100644
+index 0000000..032b44d
+--- /dev/null
++++ b/component/sniffer/bittorrent_sniffer_test.go
+@@ -0,0 +1,71 @@
++package sniffer
++
++import (
++	"encoding/binary"
++	"testing"
++
++	C "github.com/metacubex/mihomo/constant"
++
++	"github.com/stretchr/testify/assert"
++)
++
++func bittorrentHandshakeBytes() []byte {
++	data := make([]byte, bittorrentHeaderLen)
++	data[0] = 19
++	copy(data[1:], bittorrentHandshake)
++	return data
++}
++
++func bittorrentUTPSyn() []byte {
++	data := make([]byte, bittorrentHeaderLen)
++	data[0] = 0x41 // ST_SYN, version 1; extension and timestamp are zero
++	return data
++}
++
++func bittorrentTrackerConnect() []byte {
++	data := make([]byte, trackerHeaderLen)
++	binary.BigEndian.PutUint64(data[:8], trackerProtocolID)
++	// action 0
++	return data
++}
++
++func TestBittorrentSnifferPorts(t *testing.T) {
++	s, err := NewBittorrentSniffer(SnifferConfig{})
++	assert.NoError(t, err)
++	assert.Equal(t, "bittorrent", s.Protocol())
++	for _, port := range []uint16{1, 443, 6881, 65535} {
++		assert.True(t, s.SupportPort(port), port)
++	}
++	assert.False(t, s.SupportPort(0))
++}
++
++func TestBittorrentSnifferTCP(t *testing.T) {
++	s, err := NewBittorrentSniffer(SnifferConfig{})
++	assert.NoError(t, err)
++
++	assert.NoError(t, s.SniffProtocol(bittorrentHandshakeBytes(), C.TCP))
++	assert.Error(t, s.SniffProtocol(make([]byte, bittorrentHeaderLen), C.TCP))
++	assert.Error(t, s.SniffProtocol(bittorrentHandshakeBytes()[:bittorrentHeaderLen-1], C.TCP))
++
++	tlsLike := make([]byte, bittorrentHeaderLen)
++	tlsLike[0] = 0x16
++	assert.Error(t, s.SniffProtocol(tlsLike, C.TCP))
++}
++
++func TestBittorrentSnifferUDP(t *testing.T) {
++	s, err := NewBittorrentSniffer(SnifferConfig{})
++	assert.NoError(t, err)
++
++	assert.NoError(t, s.SniffProtocol(bittorrentUTPSyn(), C.UDP))
++	assert.NoError(t, s.SniffProtocol(bittorrentTrackerConnect(), C.UDP))
++	assert.Error(t, s.SniffProtocol(make([]byte, bittorrentHeaderLen), C.UDP))
++	assert.Error(t, s.SniffProtocol(bittorrentTrackerConnect()[:trackerHeaderLen-1], C.UDP))
++
++	badUTP := bittorrentUTPSyn()
++	binary.BigEndian.PutUint32(badUTP[8:12], 1)
++	assert.Error(t, s.SniffProtocol(badUTP, C.UDP))
++
++	badTracker := bittorrentTrackerConnect()
++	binary.BigEndian.PutUint32(badTracker[8:12], 1)
++	assert.Error(t, s.SniffProtocol(badTracker, C.UDP))
++}
+diff --git a/component/sniffer/dispatcher.go b/component/sniffer/dispatcher.go
+index 3f5180e..7d5def6 100644
+--- a/component/sniffer/dispatcher.go
++++ b/component/sniffer/dispatcher.go
+@@ -3,6 +3,8 @@ package sniffer
+ import (
+ 	"bufio"
+ 	"errors"
++	"fmt"
++	"math"
+ 	"net/netip"
+ 	"time"
+ 
+@@ -295,19 +476,44 @@ func (sd *Dispatcher) sniffDomain(conn *N.BufferedConn, metadata *C.Metadata) (s
+ 		want = nextWant
+ 	}
+ 
+-	return "", SnifferConfig{}, ErrorSniffFailed
++	return "", "", SnifferConfig{}, ErrorSniffFailed
++}
++
++// skipFailed reports whether sniffing dst failed more than skipThreshold times
++func (sd *Dispatcher) skipFailed(dst netip.AddrPort) bool {
++	if sd.skipThreshold < 0 || !dst.Addr().IsValid() {
++		return false
++	}
++	count, ok := sd.skipList.Get(dst)
++	return ok && int(count) > sd.skipThreshold
+ }
+ 
+ func (sd *Dispatcher) cacheSniffFailed(metadata *C.Metadata) {
++	if sd.skipThreshold < 0 || !metadata.DstIP.IsValid() {
++		// Known-host connections have no destination IP; one shared entry would
++		// switch off classification for every host on the port.
++		return
++	}
+ 	dst := metadata.AddrPort()
+ 	sd.skipList.Compute(dst, func(oldValue uint8, loaded bool) (newValue uint8, delete bool) {
+-		if oldValue <= 5 {
++		// one past the threshold is enough to skip, and keeps the counter in uint8
++		if int(oldValue) <= sd.skipThreshold {
+ 			oldValue++
+ 		}
+ 		return oldValue, false
+ 	})
+ }
+ 
++// sniffer.skip-threshold, ClashFest core patch 0013 (Citrus commit 9710dee3):
++// the number of failed sniffs after which a destination is not sniffed for
++// 10 minutes was the constant 5.
++const (
++	// DefaultSkipThreshold is the skip-threshold used when none is configured
++	DefaultSkipThreshold = 5
++	// MaxSkipThreshold is the largest skip-threshold the uint8 failure counter can hold
++	MaxSkipThreshold = math.MaxUint8 - 1
++)
++
+ type Config struct {
+ 	Enable          bool
+ 	Sniffers        map[sniffer.Type]SnifferConfig
+@@ -317,19 +523,33 @@ type Config struct {
+ 	SkipDomain      []C.DomainMatcher
+ 	ForceDnsMapping bool
+ 	ParsePureIp     bool
++	// SkipThreshold: a destination stops being sniffed for a while once more
++	// than this many sniffs to it failed. nil = DefaultSkipThreshold,
++	// negative = never skip.
++	SkipThreshold *int
+ }
+ 
+ func NewDispatcher(snifferConfig *Config) (*Dispatcher, error) {
++	skipThreshold := DefaultSkipThreshold
++	if snifferConfig.SkipThreshold != nil {
++		skipThreshold = *snifferConfig.SkipThreshold
++	}
++	if skipThreshold > MaxSkipThreshold {
++		return &Dispatcher{enable: false}, fmt.Errorf("skip-threshold %d is above %d", skipThreshold, MaxSkipThreshold)
++	}
++
+ 	dispatcher := Dispatcher{
+-		enable:          snifferConfig.Enable,
+-		forceDomain:     snifferConfig.ForceDomain,
+-		skipSrcAddress:  snifferConfig.SkipSrcAddress,
+-		skipDstAddress:  snifferConfig.SkipDstAddress,
+-		skipDomain:      snifferConfig.SkipDomain,
+-		skipList:        lru.New(lru.WithSize[netip.AddrPort, uint8](128), lru.WithAge[netip.AddrPort, uint8](600)),
+-		forceDnsMapping: snifferConfig.ForceDnsMapping,
+-		parsePureIp:     snifferConfig.ParsePureIp,
+-		sniffers:        make([]configuredSniffer, 0, len(snifferConfig.Sniffers)),
++		enable:           snifferConfig.Enable,
++		forceDomain:      snifferConfig.ForceDomain,
++		skipSrcAddress:   snifferConfig.SkipSrcAddress,
++		skipDstAddress:   snifferConfig.SkipDstAddress,
++		skipDomain:       snifferConfig.SkipDomain,
++		skipList:         lru.New(lru.WithSize[netip.AddrPort, uint8](128), lru.WithAge[netip.AddrPort, uint8](600)),
++		forceDnsMapping:  snifferConfig.ForceDnsMapping,
++		parsePureIp:      snifferConfig.ParsePureIp,
++		skipThreshold:    skipThreshold,
++		sniffers:         make([]configuredSniffer, 0, len(snifferConfig.Sniffers)),
++		protocolSniffers: make([]configuredProtocolSniffer, 0, len(snifferConfig.Sniffers)),
+ 	}
+ 
+ 	// Configuration is map-based, but protocol order must remain deterministic
+@@ -375,6 +612,8 @@ func NewSniffer(name sniffer.Type, snifferConfig SnifferConfig) (sniffer.Sniffer
+ 		return NewHTTPSniffer(snifferConfig)
+ 	case sniffer.QUIC:
+ 		return NewQUICSniffer(snifferConfig)
++	case sniffer.BITTORRENT:
++		return NewBittorrentSniffer(snifferConfig)
+ 	default:
+ 		return nil, ErrorUnsupportedSniffer
+ 	}
+diff --git a/component/sniffer/dispatcher_bittorrent_test.go b/component/sniffer/dispatcher_bittorrent_test.go
+new file mode 100644
+index 0000000..ab69368
+--- /dev/null
++++ b/component/sniffer/dispatcher_bittorrent_test.go
+@@ -0,0 +1,52 @@
++package sniffer
++
++import (
++	"encoding/hex"
++	"net/netip"
++	"testing"
++
++	N "github.com/metacubex/mihomo/common/net"
++	C "github.com/metacubex/mihomo/constant"
++	"github.com/metacubex/mihomo/constant/sniffer"
++
++	"github.com/stretchr/testify/assert"
++)
++
++func bittorrentDispatcher(t *testing.T) *Dispatcher {
++	t.Helper()
++	sd, err := NewDispatcher(&Config{
++		Enable:      true,
++		ParsePureIp: true,
++		Sniffers:    map[sniffer.Type]SnifferConfig{sniffer.BITTORRENT: {}},
++	})
++	assert.NoError(t, err)
++	return sd
++}
++
++func TestDispatcherBittorrentTCP(t *testing.T) {
++	sd := bittorrentDispatcher(t)
++	raw := &chunkedConn{t: t, chunks: [][]byte{bittorrentHandshakeBytes()}}
++	t.Cleanup(raw.stopTimer)
++	metadata := &C.Metadata{
++		NetWork: C.TCP,
++		DstIP:   netip.MustParseAddr("192.0.2.1"),
++		DstPort: 6881,
++	}
++
++	assert.False(t, sd.TCPSniff(N.NewBufferedConn(raw), metadata))
++	assert.Equal(t, "bittorrent", metadata.SniffedProtocol)
++	assert.Empty(t, metadata.SniffHost)
++	assert.True(t, raw.deadline.IsZero())
++}
++
++func TestDispatcherBittorrentUDP(t *testing.T) {
++	sd := bittorrentDispatcher(t)
++	packet := asPacket(hex.EncodeToString(bittorrentTrackerConnect()))
++	metadata := packet.Metadata()
++	metadata.NetWork = C.UDP
++	metadata.DstIP = netip.MustParseAddr("192.0.2.1")
++	metadata.DstPort = 6881
++
++	sd.UDPSniff(packet, &fakeSender{})
++	assert.Equal(t, "bittorrent", metadata.SniffedProtocol)
++}
+diff --git a/component/sniffer/skip_threshold_test.go b/component/sniffer/skip_threshold_test.go
+new file mode 100644
+index 0000000..18f0adf
+--- /dev/null
++++ b/component/sniffer/skip_threshold_test.go
+@@ -0,0 +1,56 @@
++package sniffer
++
++import (
++	"net/netip"
++	"testing"
++
++	C "github.com/metacubex/mihomo/constant"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestDispatcherSkipThreshold(t *testing.T) {
++	metadata := &C.Metadata{
++		NetWork: C.TCP,
++		DstIP:   netip.MustParseAddr("192.0.2.1"),
++		DstPort: 443,
++	}
++	dst := metadata.AddrPort()
++	intPtr := func(v int) *int { return &v }
++
++	// failures it takes before dst is skipped, 0 = never
++	for _, tt := range []struct {
++		name      string
++		threshold *int
++		skipAfter int
++	}{
++		{name: "default", threshold: nil, skipAfter: 6},
++		{name: "zero skips after the first failure", threshold: intPtr(0), skipAfter: 1},
++		{name: "above the old uint8 cap", threshold: intPtr(200), skipAfter: 201},
++		{name: "largest", threshold: intPtr(MaxSkipThreshold), skipAfter: MaxSkipThreshold + 1},
++		{name: "never", threshold: intPtr(-1), skipAfter: 0},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			sd, err := NewDispatcher(&Config{Enable: true, SkipThreshold: tt.threshold})
++			require.NoError(t, err)
++
++			rounds := tt.skipAfter
++			if rounds == 0 {
++				rounds = 300
++			}
++			for i := 1; i <= rounds+10; i++ {
++				sd.cacheSniffFailed(metadata)
++				want := tt.skipAfter != 0 && i >= tt.skipAfter
++				require.Equal(t, want, sd.skipFailed(dst), "after %d failures", i)
++			}
++			if tt.skipAfter == 0 {
++				_, cached := sd.skipList.Get(dst)
++				assert.False(t, cached, "failures are not even counted")
++			}
++		})
++	}
++
++	_, err := NewDispatcher(&Config{SkipThreshold: intPtr(MaxSkipThreshold + 1)})
++	assert.Error(t, err)
++}
+diff --git a/config/bittorrent_sniffer_test.go b/config/bittorrent_sniffer_test.go
+new file mode 100644
+index 0000000..1d7e8cc
+--- /dev/null
++++ b/config/bittorrent_sniffer_test.go
+@@ -0,0 +1,21 @@
++package config
++
++import (
++	"testing"
++
++	snifferTypes "github.com/metacubex/mihomo/constant/sniffer"
++
++	"github.com/stretchr/testify/assert"
++)
++
++func TestParseBittorrentSniffer(t *testing.T) {
++	cfg, err := parseSniffer(RawSniffer{
++		Enable: true,
++		Sniff: map[string]RawSniffingConfig{
++			"BITTORRENT": {},
++		},
++	}, nil)
++	assert.NoError(t, err)
++	_, ok := cfg.Sniffers[snifferTypes.BITTORRENT]
++	assert.True(t, ok)
++}
+diff --git a/config/config.go b/config/config.go
+index cc8c101..defd31e 100644
+--- a/config/config.go
++++ b/config/config.go
+@@ -383,6 +392,7 @@ type RawSniffer struct {
+ 	Ports           []string `yaml:"port-whitelist" json:"port-whitelist"`
+ 	ForceDnsMapping bool     `yaml:"force-dns-mapping" json:"force-dns-mapping"`
+ 	ParsePureIp     bool     `yaml:"parse-pure-ip" json:"parse-pure-ip"`
++	SkipThreshold   *int     `yaml:"skip-threshold" json:"skip-threshold"`
+ 
+ 	Sniff map[string]RawSniffingConfig `yaml:"sniff" json:"sniff"`
+ }
+@@ -1776,6 +1809,19 @@ func parseSniffer(snifferRaw RawSniffer, ruleProviders map[string]P.RuleProvider
+ 		Enable:          snifferRaw.Enable,
+ 		ForceDnsMapping: snifferRaw.ForceDnsMapping,
+ 		ParsePureIp:     snifferRaw.ParsePureIp,
++		SkipThreshold:   snifferRaw.SkipThreshold,
++	}
++	if t := snifferRaw.SkipThreshold; t != nil {
++		clamped := *t
++		if clamped > sniffer.MaxSkipThreshold {
++			clamped = sniffer.MaxSkipThreshold
++		} else if clamped < -1 {
++			clamped = -1
++		}
++		if clamped != *t {
++			log.Warnln("sniffer.skip-threshold %d is outside -1-%d; using %d", *t, sniffer.MaxSkipThreshold, clamped)
++			snifferConfig.SkipThreshold = &clamped
++		}
+ 	}
+ 	loadSniffer := make(map[snifferTypes.Type]sniffer.SnifferConfig)
+ 
+diff --git a/config/skip_threshold_test.go b/config/skip_threshold_test.go
+new file mode 100644
+index 0000000..38ca663
+--- /dev/null
++++ b/config/skip_threshold_test.go
+@@ -0,0 +1,32 @@
++package config
++
++import (
++	"testing"
++
++	"github.com/metacubex/mihomo/component/sniffer"
++)
++
++// parseSniffer clamps an out-of-range skip-threshold instead of failing the
++// profile, as ClashFest patch 0040 does for other options.
++func TestSkipThresholdOutOfRangeIsClamped(t *testing.T) {
++	value := func(v int) *int { return &v }
++	for _, tt := range []struct {
++		name string
++		in   int
++		want int
++	}{
++		{name: "above the cap", in: sniffer.MaxSkipThreshold + 10, want: sniffer.MaxSkipThreshold},
++		{name: "below never-skip", in: -5, want: -1},
++		{name: "in range", in: 20, want: 20},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			cfg, err := parseSniffer(RawSniffer{Enable: true, SkipThreshold: value(tt.in)}, nil)
++			if err != nil {
++				t.Fatalf("parseSniffer = %v", err)
++			}
++			if cfg.SkipThreshold == nil || *cfg.SkipThreshold != tt.want {
++				t.Fatalf("skip-threshold = %v, want %d", cfg.SkipThreshold, tt.want)
++			}
++		})
++	}
++}
+diff --git a/constant/sniffer/sniffer.go b/constant/sniffer/sniffer.go
+index 7418b67..3d6a18e 100644
+--- a/constant/sniffer/sniffer.go
++++ b/constant/sniffer/sniffer.go
+@@ -20,10 +29,11 @@ const (
+ 	TLS Type = iota
+ 	HTTP
+ 	QUIC
++	BITTORRENT
+ )
+ 
+ var (
+-	List = []Type{TLS, HTTP, QUIC}
++	List = []Type{TLS, HTTP, QUIC, BITTORRENT}
+ )
+ 
+ type Type int
+@@ -36,6 +46,8 @@ func (rt Type) String() string {
+ 		return "HTTP"
+ 	case QUIC:
+ 		return "QUIC"
++	case BITTORRENT:
++		return "BITTORRENT"
+ 	default:
+ 		return "Unknown"
+ 	}

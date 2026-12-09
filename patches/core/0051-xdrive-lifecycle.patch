@@ -1,0 +1,576 @@
+XDRIVE worker, token, stall-timer and shutdown lifecycle
+
+Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
+
+diff --git a/transport/xdrive/accept_close_test.go b/transport/xdrive/accept_close_test.go
+new file mode 100644
+index 0000000..e520b0f
+--- /dev/null
++++ b/transport/xdrive/accept_close_test.go
+@@ -0,0 +1,26 @@
++package xdrive
++
++import (
++	"context"
++	"errors"
++	"net"
++	"testing"
++)
++
++func TestAcceptAfterCancellationRejectsQueuedConnection(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel()
++	l := &Listener{ctx: ctx, accepted: make(chan net.Conn, 1)}
++	a, b := net.Pipe()
++	defer a.Close()
++	defer b.Close()
++	for i := 0; i < 128; i++ {
++		if len(l.accepted) == 0 {
++			l.accepted <- a
++		}
++		conn, err := l.Accept()
++		if conn != nil || !errors.Is(err, net.ErrClosed) {
++			t.Fatalf("Accept after cancellation: conn=%v err=%v", conn, err)
++		}
++	}
++}
+diff --git a/transport/xdrive/close_contract_test.go b/transport/xdrive/close_contract_test.go
+new file mode 100644
+index 0000000..2e3ca98
+--- /dev/null
++++ b/transport/xdrive/close_contract_test.go
+@@ -0,0 +1,311 @@
++package xdrive
++
++import (
++	"context"
++	"errors"
++	"net"
++	"os"
++	"strings"
++	"sync"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"github.com/metacubex/http"
++)
++
++// memoryStorage keeps objects in memory and refuses work once its context is
++// canceled, like the HTTP-backed storages.
++type memoryStorage struct {
++	mu      sync.Mutex
++	objects map[string][]byte
++	failEnd bool
++	closed  bool
++}
++
++func newMemoryStorage() *memoryStorage {
++	return &memoryStorage{objects: map[string][]byte{}}
++}
++
++var errStorageClosed = errors.New("storage closed")
++
++func (s *memoryStorage) Put(ctx context.Context, name string, data []byte) error {
++	if err := ctx.Err(); err != nil {
++		return err
++	}
++	if s.failEnd && strings.HasSuffix(name, endSuffix) {
++		return errStorageClosed
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.objects[name] = append([]byte(nil), data...)
++	return nil
++}
++func (s *memoryStorage) Get(ctx context.Context, name string) ([]byte, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if data, ok := s.objects[name]; ok {
++		return data, nil
++	}
++	return nil, errNotFound
++}
++func (s *memoryStorage) Delete(ctx context.Context, name string) error {
++	if err := ctx.Err(); err != nil {
++		return err
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	delete(s.objects, name)
++	return nil
++}
++func (s *memoryStorage) List(ctx context.Context, prefix string) ([]Entry, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	var entries []Entry
++	for name := range s.objects {
++		if strings.HasPrefix(name, prefix+"/") {
++			entries = append(entries, Entry{Name: strings.TrimPrefix(name, prefix+"/")})
++		}
++	}
++	return entries, nil
++}
++func (s *memoryStorage) Close() error {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.closed = true
++	return nil
++}
++
++func (s *memoryStorage) has(suffix string) bool {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	for name := range s.objects {
++		if strings.HasSuffix(name, suffix) {
++			return true
++		}
++	}
++	return false
++}
++
++func testParams() params {
++	return paramsFromConfig(&Config{SegmentBytes: 4, Concurrency: 1})
++}
++
++func TestClientCloseFlushesBeforeCanceling(t *testing.T) {
++	store := newMemoryStorage()
++	ctx, cancel := context.WithCancel(context.Background())
++	client := &Client{ctx: ctx, cancel: cancel, storage: store, http: &http.Client{}, params: testParams(), conns: map[*Conn]bool{}}
++	conn := newConn(ctx, store, "up", "down", client.params, nil)
++	client.conns[conn] = true
++	if n, err := conn.Write([]byte("data")); n != 4 || err != nil {
++		t.Fatalf("Write: %d %v", n, err)
++	}
++
++	if err := client.Close(); err != nil {
++		t.Fatalf("Close: %v", err)
++	}
++	if !store.has(endSuffix) {
++		t.Fatal("the end marker was not written; the connection was canceled before it flushed")
++	}
++}
++
++func TestClientCloseJoinsConnectionErrors(t *testing.T) {
++	store := newMemoryStorage()
++	store.failEnd = true
++	ctx, cancel := context.WithCancel(context.Background())
++	client := &Client{ctx: ctx, cancel: cancel, storage: store, http: &http.Client{}, params: testParams(), conns: map[*Conn]bool{}}
++	client.conns[newConn(ctx, store, "up", "down", client.params, nil)] = true
++
++	if err := client.Close(); !errors.Is(err, errStorageClosed) {
++		t.Fatalf("Close reported %v, want the connection error", err)
++	}
++}
++
++func TestListenerCloseFlushesBeforeCanceling(t *testing.T) {
++	store := newMemoryStorage()
++	ctx, cancel := context.WithCancel(context.Background())
++	listener := &Listener{
++		ctx: ctx, cancel: cancel, storage: store, http: &http.Client{}, params: testParams(),
++		accepted: make(chan net.Conn, 32), runDone: make(chan struct{}),
++		active: map[string]*Conn{}, handled: map[string]time.Time{}, idleSince: map[string]time.Time{},
++	}
++	go listener.run()
++	conn := newConn(ctx, store, "down", "up", listener.params, nil)
++	listener.active["session"] = conn
++	if n, err := conn.Write([]byte("data")); n != 4 || err != nil {
++		t.Fatalf("Write: %d %v", n, err)
++	}
++
++	if err := listener.Close(); err != nil {
++		t.Fatalf("Close: %v", err)
++	}
++	if !store.has(endSuffix) {
++		t.Fatal("the end marker was not written; the connection was canceled before it flushed")
++	}
++}
++
++// A Storage that ignores cancellation must not make Close wait forever.
++func TestConnCloseBoundedWithStuckStorage(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		release := make(chan struct{})
++		store := &stuckStorage{release: release}
++		conn := newConn(context.Background(), store, "up", "down", testParams(), nil)
++		started := time.Now()
++		if err := conn.Close(); !errors.Is(err, os.ErrDeadlineExceeded) {
++			t.Fatalf("Close: %v", err)
++		}
++		if elapsed := time.Since(started); elapsed != closeGrace+2*closeAbortGrace {
++			t.Fatalf("close blocked for %v, want %v", elapsed, closeGrace+2*closeAbortGrace)
++		}
++		close(release)
++		synctest.Wait()
++	})
++}
++
++// stuckStorage ignores its context, like a transport that ignores cancellation.
++type stuckStorage struct {
++	release chan struct{}
++}
++
++func (s *stuckStorage) Put(context.Context, string, []byte) error {
++	<-s.release
++	return nil
++}
++func (s *stuckStorage) Get(context.Context, string) ([]byte, error) {
++	<-s.release
++	return nil, errNotFound
++}
++func (s *stuckStorage) Delete(context.Context, string) error {
++	<-s.release
++	return nil
++}
++func (s *stuckStorage) List(context.Context, string) ([]Entry, error) {
++	<-s.release
++	return nil, nil
++}
++func (s *stuckStorage) Close() error { return nil }
++
++// stuckListStorage writes normally but blocks discovery reads, ignoring ctx.
++type stuckListStorage struct {
++	*memoryStorage
++	entered chan struct{}
++	release chan struct{}
++}
++
++func (s *stuckListStorage) Get(context.Context, string) ([]byte, error) {
++	select {
++	case s.entered <- struct{}{}:
++	default:
++	}
++	<-s.release
++	return nil, errNotFound
++}
++func (s *stuckListStorage) List(context.Context, string) ([]Entry, error) {
++	select {
++	case s.entered <- struct{}{}:
++	default:
++	}
++	<-s.release
++	return nil, nil
++}
++
++// stuckPutStorage blocks writes, ignoring ctx, like a transport that never
++// honors cancellation.
++type stuckPutStorage struct {
++	*memoryStorage
++	entered chan struct{}
++	release chan struct{}
++}
++
++func (s *stuckPutStorage) Put(context.Context, string, []byte) error {
++	select {
++	case s.entered <- struct{}{}:
++	default:
++	}
++	<-s.release
++	return nil
++}
++
++func TestConnCloseReportsStalledReader(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		store := &stuckListStorage{
++			memoryStorage: newMemoryStorage(),
++			entered:       make(chan struct{}, 1),
++			release:       make(chan struct{}),
++		}
++		conn := newConn(context.Background(), store, "up", "down", testParams(), nil)
++		<-store.entered
++		started := time.Now()
++		if err := conn.Close(); !errors.Is(err, os.ErrDeadlineExceeded) {
++			t.Fatalf("Close: %v", err)
++		}
++		if elapsed := time.Since(started); elapsed != closeAbortGrace {
++			t.Fatalf("Close blocked for %v, want %v", elapsed, closeAbortGrace)
++		}
++		close(store.release)
++		synctest.Wait()
++	})
++}
++
++func TestClientCloseReportsStuckDial(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		store := &stuckPutStorage{
++			memoryStorage: newMemoryStorage(),
++			entered:       make(chan struct{}, 1),
++			release:       make(chan struct{}),
++		}
++		ctx, cancel := context.WithCancel(context.Background())
++		client := &Client{ctx: ctx, cancel: cancel, storage: store, http: &http.Client{}, params: testParams(), conns: map[*Conn]bool{}}
++		dialed := make(chan error, 1)
++		go func() {
++			_, err := client.Dial(context.Background())
++			dialed <- err
++		}()
++		<-store.entered
++		started := time.Now()
++		if err := client.Close(); !errors.Is(err, os.ErrDeadlineExceeded) {
++			t.Fatalf("Close: %v", err)
++		}
++		if elapsed := time.Since(started); elapsed != closeAbortGrace {
++			t.Fatalf("Close blocked for %v, want %v", elapsed, closeAbortGrace)
++		}
++		close(store.release)
++		synctest.Wait()
++		if err := <-dialed; !errors.Is(err, net.ErrClosed) {
++			t.Fatalf("Dial: %v", err)
++		}
++	})
++}
++
++func TestListenerCloseReportsStuckDiscovery(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		store := &stuckListStorage{
++			memoryStorage: newMemoryStorage(),
++			entered:       make(chan struct{}, 1),
++			release:       make(chan struct{}),
++		}
++		ctx, cancel := context.WithCancel(context.Background())
++		listener := &Listener{
++			ctx: ctx, cancel: cancel, storage: store, http: &http.Client{}, params: testParams(),
++			accepted: make(chan net.Conn, 32), runDone: make(chan struct{}),
++			active: map[string]*Conn{}, handled: map[string]time.Time{}, idleSince: map[string]time.Time{},
++		}
++		go listener.run()
++		<-store.entered
++		started := time.Now()
++		if err := listener.Close(); !errors.Is(err, os.ErrDeadlineExceeded) {
++			t.Fatalf("Close: %v", err)
++		}
++		if elapsed := time.Since(started); elapsed != closeAbortGrace {
++			t.Fatalf("Close blocked for %v, want %v", elapsed, closeAbortGrace)
++		}
++		close(store.release)
++		synctest.Wait()
++	})
++}
+diff --git a/transport/xdrive/close_grace_test.go b/transport/xdrive/close_grace_test.go
+new file mode 100644
+index 0000000..fb60332
+--- /dev/null
++++ b/transport/xdrive/close_grace_test.go
+@@ -0,0 +1,41 @@
++package xdrive
++
++import (
++	"context"
++	"errors"
++	"os"
++	"testing"
++	"testing/synctest"
++	"time"
++)
++
++func TestConnCloseCancelsStalledStorageAfterGrace(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		base, err := newLocalStorage(t.TempDir())
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer base.Close()
++		storage := &stalledStorage{Storage: base, started: make(chan struct{}, 1)}
++		conn := newConn(context.Background(), storage, "up", "down", paramsFromConfig(&Config{SegmentBytes: 4, Concurrency: 1}), nil)
++		if n, err := conn.Write([]byte("data")); n != 4 || err != nil {
++			t.Fatalf("Write: %d %v", n, err)
++		}
++		<-storage.started
++		before := time.Now()
++		if err := conn.Close(); !errors.Is(err, os.ErrDeadlineExceeded) {
++			t.Fatalf("Close: %v", err)
++		}
++		if elapsed := time.Since(before); elapsed != 5*time.Second {
++			t.Fatalf("close grace: %v", elapsed)
++		}
++		select {
++		case <-conn.writer.flushDone:
++		default:
++			t.Fatal("flush worker survived Close")
++		}
++		if err := conn.Close(); !errors.Is(err, os.ErrDeadlineExceeded) {
++			t.Fatalf("repeated Close: %v", err)
++		}
++	})
++}
+diff --git a/transport/xdrive/drive_token_test.go b/transport/xdrive/drive_token_test.go
+new file mode 100644
+index 0000000..9d789e9
+--- /dev/null
++++ b/transport/xdrive/drive_token_test.go
+@@ -0,0 +1,68 @@
++package xdrive
++
++import (
++	"context"
++	"errors"
++	"io"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/http"
++)
++
++type tokenRoundTripper func(*http.Request) (*http.Response, error)
++
++func (f tokenRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
++
++func TestDriveTokenWaitHonorsCallerCancellation(t *testing.T) {
++	started := make(chan struct{})
++	var requests atomic.Int32
++	tr := tokenRoundTripper(func(req *http.Request) (*http.Response, error) {
++		if requests.Add(1) == 1 {
++			close(started)
++			<-req.Context().Done()
++			return nil, req.Context().Err()
++		}
++		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"access_token":"current","expires_in":3600}`))}, nil
++	})
++	storage, err := newDriveStorage(&http.Client{Transport: tr}, driveSettings())
++	if err != nil {
++		t.Fatal(err)
++	}
++	firstContext, cancelFirst := context.WithCancel(context.Background())
++	defer cancelFirst()
++	first := make(chan error, 1)
++	go func() { _, err := storage.accessToken(firstContext); first <- err }()
++	<-started
++	secondContext, cancelSecond := context.WithTimeout(context.Background(), 40*time.Millisecond)
++	defer cancelSecond()
++	second := make(chan error, 1)
++	go func() { _, err := storage.accessToken(secondContext); second <- err }()
++	select {
++	case err := <-second:
++		if !errors.Is(err, context.DeadlineExceeded) {
++			t.Fatalf("second caller: %v", err)
++		}
++	case <-time.After(time.Second):
++		cancelFirst()
++		<-first
++		<-second
++		t.Fatal("token refresh wait was not canceled")
++	}
++	cancelFirst()
++	if err := <-first; !errors.Is(err, context.Canceled) {
++		t.Fatalf("first caller: %v", err)
++	}
++	for i := 0; i < 2; i++ {
++		storage.invalidateToken("stale")
++		token, err := storage.accessToken(context.Background())
++		if token != "current" || err != nil {
++			t.Fatalf("token: %q, %v", token, err)
++		}
++	}
++	if n := requests.Load(); n != 2 {
++		t.Fatalf("refresh requests: %d, want 2", n)
++	}
++}
+diff --git a/transport/xdrive/stall_timer_test.go b/transport/xdrive/stall_timer_test.go
+new file mode 100644
+index 0000000..083fb17
+--- /dev/null
++++ b/transport/xdrive/stall_timer_test.go
+@@ -0,0 +1,28 @@
++package xdrive
++
++import (
++	"sync"
++	"testing"
++	"time"
++)
++
++func TestProgressCannotRestartFinishedTimer(t *testing.T) {
++	timer := newProgressTimer(time.Hour, func() {})
++	defer timer.stop()
++	var wg sync.WaitGroup
++	for i := 0; i < 8; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for j := 0; j < 100; j++ {
++				timer.reset()
++			}
++		}()
++	}
++	timer.stop()
++	wg.Wait()
++	timer.reset()
++	if timer.timer.Stop() {
++		t.Fatal("activity restarted a stopped timer")
++	}
++}
+diff --git a/transport/xdrive/template_token_test.go b/transport/xdrive/template_token_test.go
+new file mode 100644
+index 0000000..52f646a
+--- /dev/null
++++ b/transport/xdrive/template_token_test.go
+@@ -0,0 +1,62 @@
++package xdrive
++
++import (
++	"context"
++	"errors"
++	"github.com/metacubex/http"
++	"io"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++func TestTemplateTokenWaitHonorsCallerCancellation(t *testing.T) {
++	started := make(chan struct{})
++	var requests atomic.Int32
++	tr := tokenRoundTripper(func(req *http.Request) (*http.Response, error) {
++		if requests.Add(1) == 1 {
++			close(started)
++			<-req.Context().Done()
++			return nil, req.Context().Err()
++		}
++		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"access_token":"current","expires_in":3600}`))}, nil
++	})
++	storage := &templateStorage{client: &http.Client{Transport: tr}, tmpl: &storageTemplate{}}
++	storage.tmpl.Auth.TokenURL = "https://example.test/token"
++	storage.tmpl.Auth.ExpiryPath = "expires_in"
++	firstContext, cancelFirst := context.WithCancel(context.Background())
++	defer cancelFirst()
++	first := make(chan error, 1)
++	go func() { _, err := storage.accessToken(firstContext); first <- err }()
++	<-started
++	secondContext, cancelSecond := context.WithTimeout(context.Background(), 40*time.Millisecond)
++	defer cancelSecond()
++	second := make(chan error, 1)
++	go func() { _, err := storage.accessToken(secondContext); second <- err }()
++	select {
++	case err := <-second:
++		if !errors.Is(err, context.DeadlineExceeded) {
++			t.Fatalf("second caller: %v", err)
++		}
++	case <-time.After(time.Second):
++		cancelFirst()
++		<-first
++		<-second
++		t.Fatal("token refresh wait was not canceled")
++	}
++	cancelFirst()
++	if err := <-first; !errors.Is(err, context.Canceled) {
++		t.Fatalf("first caller: %v", err)
++	}
++	for i := 0; i < 2; i++ {
++		storage.invalidateToken("stale")
++		token, err := storage.accessToken(context.Background())
++		if token != "current" || err != nil {
++			t.Fatalf("token: %q, %v", token, err)
++		}
++	}
++	if n := requests.Load(); n != 2 {
++		t.Fatalf("refresh requests: %d, want 2", n)
++	}
++}

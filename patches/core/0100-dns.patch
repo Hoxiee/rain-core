@@ -1,0 +1,865 @@
+DNS serve-expired, stale cancellation and request-scoped cache keys
+
+Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
+
+diff --git a/config/config.go b/config/config.go
+index cc8c101..defd31e 100644
+--- a/config/config.go
++++ b/config/config.go
+@@ -173,6 +174,11 @@ type DNS struct {
+ 	ProxyServerPolicy     []dns.Policy
+ 	DirectNameServer      []dns.NameServer
+ 	DirectFollowPolicy    bool
++
++	// ClashFest core patch 0014 (Citrus PR #31)
++	ServeExpired              bool
++	ServeExpiredTTL           time.Duration
++	ServeExpiredClientTimeout time.Duration
+ }
+ 
+ // Profile config
+@@ -241,6 +247,9 @@ type RawDNS struct {
+ 	DefaultNameserver            []string                            `yaml:"default-nameserver" json:"default-nameserver"`
+ 	CacheAlgorithm               string                              `yaml:"cache-algorithm" json:"cache-algorithm"`
+ 	CacheMaxSize                 int                                 `yaml:"cache-max-size" json:"cache-max-size"`
++	ServeExpired                 bool                                `yaml:"serve-expired" json:"serve-expired"`
++	ServeExpiredTTL              uint                                `yaml:"serve-expired-ttl" json:"serve-expired-ttl"`
++	ServeExpiredClientTimeout    uint                                `yaml:"serve-expired-client-timeout" json:"serve-expired-client-timeout"`
+ 	NameServerPolicy             *orderedmap.OrderedMap[string, any] `yaml:"nameserver-policy" json:"nameserver-policy"`
+ 	ProxyServerNameserver        []string                            `yaml:"proxy-server-nameserver" json:"proxy-server-nameserver"`
+ 	ProxyServerNameserverPolicy  *orderedmap.OrderedMap[string, any] `yaml:"proxy-server-nameserver-policy" json:"proxy-server-nameserver-policy"`
+@@ -512,6 +524,7 @@ func DefaultRawConfig() *RawConfig {
+ 			EnhancedMode:   C.DNSMapping,
+ 			FakeIPRange:    "198.18.0.1/16",
+ 			FakeIPTTL:      1,
++			ServeExpired:   true, // mihomo's behaviour: answer an expired entry at once, refresh it in the background
+ 			FallbackFilter: RawFallbackFilter{
+ 				GeoIP:     true,
+ 				GeoIPCode: "CN",
+@@ -1434,6 +1456,17 @@ func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider) (*DNS,
+ 		EnhancedMode:      cfg.EnhancedMode,
+ 		CacheAlgorithm:    cfg.CacheAlgorithm,
+ 		CacheMaxSize:      cfg.CacheMaxSize,
++
++		ServeExpired:              cfg.ServeExpired,
++		ServeExpiredTTL:           time.Duration(cfg.ServeExpiredTTL) * time.Second,
++		ServeExpiredClientTimeout: time.Duration(cfg.ServeExpiredClientTimeout) * time.Millisecond,
++	}
++	// serve-expired-ttl is capped at 30 days (0 = no limit), the client timeout at the DNS query timeout
++	if cfg.ServeExpiredTTL > 30*24*60*60 {
++		return nil, fmt.Errorf("dns.serve-expired-ttl must be at most %d seconds, got %d", 30*24*60*60, cfg.ServeExpiredTTL)
++	}
++	if maxTimeout := uint(resolver.DefaultDNSTimeout.Milliseconds()); cfg.ServeExpiredClientTimeout > maxTimeout {
++		return nil, fmt.Errorf("dns.serve-expired-client-timeout must be at most %d milliseconds (the DNS query timeout), got %d", maxTimeout, cfg.ServeExpiredClientTimeout)
+ 	}
+ 	var err error
+ 	if dnsCfg.NameServer, err = parseNameServer(cfg.NameServer, cfg.RespectRules, cfg.PreferH3); err != nil {
+diff --git a/dns/dnssec_scope_test.go b/dns/dnssec_scope_test.go
+new file mode 100644
+index 0000000..ddc2b7f
+--- /dev/null
++++ b/dns/dnssec_scope_test.go
+@@ -0,0 +1,165 @@
++package dns
++
++import (
++	"context"
++	"net"
++	"net/netip"
++	"sync"
++	"testing"
++	"time"
++
++	D "github.com/miekg/dns"
++	"github.com/stretchr/testify/require"
++)
++
++// policyUpstream names the request's DNSSEC policy in its answer.
++type policyUpstream struct {
++	mu    sync.Mutex
++	calls int
++	gate  <-chan struct{}
++}
++
++func (u *policyUpstream) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) {
++	u.mu.Lock()
++	u.calls++
++	u.mu.Unlock()
++	if u.gate != nil {
++		select {
++		case <-u.gate:
++		case <-ctx.Done():
++			return nil, ctx.Err()
++		}
++	}
++	last := byte(1)
++	if opt := m.IsEdns0(); opt != nil && opt.Do() {
++		last += 2
++	}
++	if m.CheckingDisabled {
++		last += 4
++	}
++	return expiredAnswer(m, netip.AddrFrom4([4]byte{192, 0, 2, last})), nil
++}
++
++func (u *policyUpstream) Address() string  { return "fake://dnssec" }
++func (u *policyUpstream) ResetConnection() {}
++
++func (u *policyUpstream) count() int {
++	u.mu.Lock()
++	defer u.mu.Unlock()
++	return u.calls
++}
++
++func requirePolicyCalls(t *testing.T, upstream *policyUpstream, want int) {
++	t.Helper()
++	require.Eventually(t, func() bool { return upstream.count() >= want }, 2*time.Second, time.Millisecond)
++}
++
++func policyQuery(name string, do, cd bool) *D.Msg {
++	query := new(D.Msg)
++	query.SetQuestion(name, D.TypeA)
++	query.SetEdns0(1232, do)
++	query.CheckingDisabled = cd
++	return query
++}
++
++func TestCacheSeparatesDNSSECFlags(t *testing.T) {
++	upstream := &policyUpstream{}
++	r := NewResolverFromClient(upstream)
++
++	seen := map[netip.Addr]bool{}
++	for _, query := range []*D.Msg{
++		policyQuery("flags.example.", false, false),
++		policyQuery("flags.example.", true, false),
++		policyQuery("flags.example.", false, true),
++		policyQuery("flags.example.", true, true),
++	} {
++		ips := lookupIPs(t, r, query)
++		require.Len(t, ips, 1)
++		seen[ips[0]] = true
++	}
++	require.Len(t, seen, 4, "one DNSSEC policy's answer served another")
++	require.Equal(t, 4, upstream.count())
++
++	lookupIPs(t, r, policyQuery("flags.example.", true, false))
++	require.Equal(t, 4, upstream.count(), "an unchanged policy did not hit its cache entry")
++}
++
++func TestSingleflightSeparatesDNSSECFlags(t *testing.T) {
++	gate := make(chan struct{})
++	upstream := &policyUpstream{gate: gate}
++	r := NewResolverFromClient(upstream)
++
++	replies := make(chan []netip.Addr, 2)
++	for _, query := range []*D.Msg{
++		policyQuery("flight-flags.example.", false, false),
++		policyQuery("flight-flags.example.", true, false),
++	} {
++		go func(query *D.Msg) {
++			msg, err := r.ExchangeContext(context.Background(), query)
++			if err != nil {
++				replies <- nil
++				return
++			}
++			replies <- msgToIP(msg)
++		}(query)
++	}
++	requirePolicyCalls(t, upstream, 2)
++	close(gate)
++
++	seen := map[netip.Addr]bool{}
++	for range 2 {
++		ips := <-replies
++		require.Len(t, ips, 1)
++		seen[ips[0]] = true
++	}
++	require.Len(t, seen, 2, "concurrent DNSSEC policies shared one flight")
++}
++
++func TestStaleRefreshSeparatesDNSSECFlags(t *testing.T) {
++	gate := make(chan struct{})
++	upstream := &policyUpstream{gate: gate}
++	r := NewResolverFromClient(upstream)
++	r.serveExpiredClientTimeout = 5 * time.Millisecond
++
++	for _, query := range []*D.Msg{
++		policyQuery("stale-flags.example.", false, false),
++		policyQuery("stale-flags.example.", true, false),
++	} {
++		r.cache.SetWithExpire(cacheKey(query), expiredAnswer(query, staleIP), time.Now().Add(-time.Second))
++	}
++	t.Cleanup(func() { close(gate) })
++
++	lookupIPs(t, r, policyQuery("stale-flags.example.", false, false))
++	lookupIPs(t, r, policyQuery("stale-flags.example.", true, false))
++	requirePolicyCalls(t, upstream, 2)
++}
++
++// Family 1 arrives as a mapped IPv6 value; a family-2 address is not family 1.
++func TestECSKeyValidatesFamilyAndPrefix(t *testing.T) {
++	subnet := func(family uint16, netmask uint8, address net.IP) *D.Msg {
++		query := new(D.Msg)
++		query.SetQuestion("ecs-key.example.", D.TypeA)
++		query.SetEdns0(1232, false)
++		opt := query.IsEdns0()
++		opt.Option = append(opt.Option, &D.EDNS0_SUBNET{
++			Code: D.EDNS0SUBNET, Family: family, SourceNetmask: netmask, Address: address,
++		})
++		return query
++	}
++
++	a := subnet(1, 24, net.ParseIP("192.0.2.1").To16())
++	b := subnet(1, 24, net.ParseIP("192.0.2.99").To16())
++	c := subnet(1, 24, net.ParseIP("198.51.100.1").To16())
++	require.Equal(t, cacheKey(a), cacheKey(b), "one IPv4 /24 lost its mask")
++	require.NotEqual(t, cacheKey(a), cacheKey(c))
++
++	d := subnet(2, 128, net.ParseIP("::ffff:192.0.2.1"))
++	e := subnet(2, 128, net.ParseIP("::ffff:198.51.100.1"))
++	require.NotEqual(t, cacheKey(d), cacheKey(e), "two family-2 addresses shared a 128-bit prefix key")
++	require.NotEqual(t, cacheKey(d), cacheKey(a), "a family-2 address read as family 1")
++
++	f := subnet(1, 64, net.ParseIP("192.0.2.1").To16())
++	g := subnet(1, 64, net.ParseIP("198.51.100.1").To16())
++	require.NotEqual(t, cacheKey(f), cacheKey(g), "malformed subnets merged under one key")
++	require.NotEqual(t, cacheKey(subnet(1, 24, net.ParseIP("2001:db8::1"))), cacheKey(a))
++}
+diff --git a/dns/request_scope_test.go b/dns/request_scope_test.go
+new file mode 100644
+index 0000000..7789dac
+--- /dev/null
++++ b/dns/request_scope_test.go
+@@ -0,0 +1,192 @@
++package dns
++
++import (
++	"context"
++	"errors"
++	"net/netip"
++	"sync"
++	"testing"
++	"time"
++
++	D "github.com/miekg/dns"
++	"github.com/stretchr/testify/require"
++)
++
++var (
++	subnetA = netip.MustParsePrefix("198.51.100.0/24")
++	subnetB = netip.MustParsePrefix("203.0.113.0/24")
++)
++
++func ecsQuery(name string, subnet netip.Prefix) *D.Msg {
++	query := new(D.Msg)
++	query.SetQuestion(name, D.TypeA)
++	setEdns0Subnet(query, subnet, true)
++	return query
++}
++
++// ecsUpstream answers with the queried client subnet, so a shared cache entry
++// becomes visible as the wrong address.
++type ecsUpstream struct {
++	mu    sync.Mutex
++	calls int
++	gate  <-chan struct{}
++}
++
++func newECSUpstream(gate <-chan struct{}) *ecsUpstream {
++	return &ecsUpstream{gate: gate}
++}
++
++func (u *ecsUpstream) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) {
++	u.mu.Lock()
++	u.calls++
++	u.mu.Unlock()
++	if u.gate != nil {
++		select {
++		case <-u.gate:
++		case <-ctx.Done():
++			return nil, ctx.Err()
++		}
++	}
++	source := netip.MustParseAddr("192.0.2.1")
++	if opt := m.IsEdns0(); opt != nil {
++		for _, option := range opt.Option {
++			if subnet, ok := option.(*D.EDNS0_SUBNET); ok {
++				if addr, ok := netip.AddrFromSlice(subnet.Address); ok {
++					source = addr.Unmap()
++				}
++			}
++		}
++	}
++	return expiredAnswer(m, source), nil
++}
++
++func (u *ecsUpstream) Address() string  { return "fake://ecs" }
++func (u *ecsUpstream) ResetConnection() {}
++
++func (u *ecsUpstream) count() int {
++	u.mu.Lock()
++	defer u.mu.Unlock()
++	return u.calls
++}
++
++func lookupIPs(t *testing.T, r *Resolver, query *D.Msg) []netip.Addr {
++	t.Helper()
++	msg, err := r.ExchangeContext(context.Background(), query)
++	require.NoError(t, err)
++	return msgToIP(msg)
++}
++
++func requireCallback(t *testing.T, upstream *ecsUpstream, want int) {
++	t.Helper()
++	require.Eventually(t, func() bool { return upstream.count() >= want }, 2*time.Second, time.Millisecond)
++}
++
++func TestCacheSeparatesECS(t *testing.T) {
++	upstream := newECSUpstream(nil)
++	r := NewResolverFromClient(upstream)
++
++	first := lookupIPs(t, r, ecsQuery("ecs.example.", subnetA))
++	second := lookupIPs(t, r, ecsQuery("ecs.example.", subnetB))
++	require.NotEqual(t, first, second, "one client subnet's answer served another")
++	require.Equal(t, 2, upstream.count())
++
++	cached := lookupIPs(t, r, ecsQuery("ecs.example.", subnetA))
++	require.Equal(t, first, cached)
++	require.Equal(t, 2, upstream.count(), "an unchanged subnet did not hit its cache entry")
++}
++
++func TestSingleflightSeparatesECS(t *testing.T) {
++	gate := make(chan struct{})
++	upstream := newECSUpstream(gate)
++	r := NewResolverFromClient(upstream)
++
++	type reply struct {
++		ips []netip.Addr
++		err error
++	}
++	replies := make(chan reply, 2)
++	for _, query := range []*D.Msg{
++		ecsQuery("flight.example.", subnetA),
++		ecsQuery("flight.example.", subnetB),
++	} {
++		go func(query *D.Msg) {
++			msg, err := r.ExchangeContext(context.Background(), query)
++			if err != nil {
++				replies <- reply{err: err}
++				return
++			}
++			replies <- reply{ips: msgToIP(msg)}
++		}(query)
++	}
++	requireCallback(t, upstream, 2)
++	close(gate)
++
++	seen := map[netip.Addr]bool{}
++	for i := 0; i < 2; i++ {
++		got := <-replies
++		require.NoError(t, got.err)
++		require.Len(t, got.ips, 1)
++		seen[got.ips[0]] = true
++	}
++	require.Len(t, seen, 2, "concurrent subnets shared one answer")
++}
++
++func TestStaleRefreshSeparatesECS(t *testing.T) {
++	gate := make(chan struct{})
++	upstream := newECSUpstream(gate)
++	r := NewResolverFromClient(upstream)
++	r.serveExpiredClientTimeout = 5 * time.Millisecond
++
++	for _, query := range []*D.Msg{
++		ecsQuery("stale-ecs.example.", subnetA),
++		ecsQuery("stale-ecs.example.", subnetB),
++	} {
++		r.cache.SetWithExpire(cacheKey(query), expiredAnswer(query, staleIP), time.Now().Add(-time.Second))
++	}
++	t.Cleanup(func() { close(gate) })
++
++	lookupIPs(t, r, ecsQuery("stale-ecs.example.", subnetA))
++	lookupIPs(t, r, ecsQuery("stale-ecs.example.", subnetB))
++	requireCallback(t, upstream, 2)
++}
++
++// A refresh that outlives the caller must not read the caller's message after
++// it is free to reuse it; the race detector holds this test.
++func TestBackgroundRefreshOwnsMessage(t *testing.T) {
++	upstream := &blockingUpstream{entered: make(chan struct{}), release: make(chan struct{})}
++	r := NewResolverFromClient(upstream)
++	query := new(D.Msg)
++	query.SetQuestion("owned.example.", D.TypeA)
++
++	ctx, cancel := context.WithCancel(context.Background())
++	go func() {
++		<-upstream.entered
++		cancel()
++	}()
++	_, err := r.ExchangeContext(ctx, query)
++	require.True(t, errors.Is(err, context.Canceled), "exchange error: %v", err)
++
++	key := cacheKey(query)
++	query.Question[0].Name = "reused.example."
++	close(upstream.release)
++
++	require.Eventually(t, func() bool {
++		_, _, hit := getMsgFromCache(r.cache, key)
++		return hit
++	}, 2*time.Second, time.Millisecond)
++}
++
++type blockingUpstream struct {
++	entered chan struct{}
++	release chan struct{}
++	once    sync.Once
++}
++
++func (u *blockingUpstream) ExchangeContext(_ context.Context, m *D.Msg) (*D.Msg, error) {
++	u.once.Do(func() { close(u.entered) })
++	<-u.release
++	return expiredAnswer(m, staleIP), nil
++}
++
++func (u *blockingUpstream) Address() string  { return "fake://blocking" }
++func (u *blockingUpstream) ResetConnection() {}
+diff --git a/dns/resolver.go b/dns/resolver.go
+index b8742f2..1946197 100644
+--- a/dns/resolver.go
++++ b/dns/resolver.go
+@@ -45,9 +45,15 @@ type Resolver struct {
+ 	fallbackIPFilters     []C.IpMatcher
+ 	fallbackLazyQuery     bool
+ 	group                 singleflight.Group[*D.Msg]
++	refreshGroup          singleflight.Group[*D.Msg]
+ 	cache                 dnsCache
+ 	policy                []dnsPolicy
+ 	defaultResolver       *Resolver
++
++	// dns.serve-expired, ClashFest core patch 0014; the zero values are mihomo's behaviour
++	noServeExpired            bool
++	serveExpiredTTL           time.Duration
++	serveExpiredClientTimeout time.Duration
+ }
+ 
+ func (r *Resolver) LookupIPPrimaryIPv4(ctx context.Context, host string) (ips []netip.Addr, err error) {
+@@ -153,24 +159,38 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
+ 	if len(m.Question) == 0 {
+ 		return nil, errors.New("should have one question at least")
+ 	}
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
+ 	continueFetch := false
++	refreshing := false
+ 	defer func() {
+-		if continueFetch || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
++		if !refreshing && (continueFetch || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
++			// The refresh outlives this call; its own copy keeps the caller free
++			// to reuse or mutate its message.
++			background := m.Copy()
+ 			go func() {
+ 				ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
+ 				defer cancel()
+-				_, _ = r.exchangeWithoutCache(ctx, m) // ignore result, just for putMsgToCache
++				_, _ = r.exchangeWithoutCache(ctx, background) // ignore result, just for putMsgToCache
+ 			}()
+ 		}
+ 	}()
+ 
+-	q := m.Question[0]
+ 	domain := msgToDomain(m)
+-	msg, expireTime, hit := getMsgFromCache(r.cache, q)
++	key := cacheKey(m)
++	msg, expireTime, hit := getMsgFromCache(r.cache, key)
+ 	if hit {
+ 		log.Debugln("[DNS] cache hit %s --> %s, expire at %s", domain, msgToLogString(msg), expireTime.Format("2006-01-02 15:04:05"))
+ 		now := time.Now()
+ 		if expireTime.Before(now) {
++			if r.noServeExpired || (r.serveExpiredTTL > 0 && now.Sub(expireTime) > r.serveExpiredTTL) {
++				return r.exchangeWithoutCache(ctx, m)
++			}
++			if r.serveExpiredClientTimeout > 0 {
++				refreshing = true
++				return r.exchangeWithExpired(ctx, m, msg)
++			}
+ 			setMsgTTL(msg, uint32(1)) // Continue fetch
+ 			continueFetch = true
+ 		} else {
+@@ -182,9 +202,48 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
+ 	return r.exchangeWithoutCache(ctx, m)
+ }
+ 
++// exchangeWithExpired waits up to serveExpiredClientTimeout for a fresh answer
++// and answers the expired entry (TTL 1) when none comes in time, like unbound's
++// serve-expired-client-timeout (RFC 8767). The refresh goes on in the background.
++func (r *Resolver) exchangeWithExpired(ctx context.Context, query, expired *D.Msg) (*D.Msg, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	query = query.Copy()
++	refreshCh := r.refreshGroup.DoChan(cacheKey(query), func() (*D.Msg, error) {
++		refreshCtx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
++		defer cancel()
++		return r.exchangeWithoutCache(refreshCtx, query)
++	})
++
++	timer := time.NewTimer(r.serveExpiredClientTimeout)
++	defer timer.Stop()
++	select {
++	case refresh := <-refreshCh:
++		if err := ctx.Err(); err != nil {
++			return nil, err
++		}
++		if refresh.Err == nil {
++			return refresh.Val.Copy(), nil
++		}
++	case <-timer.C:
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	}
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	setMsgTTL(expired, uint32(1))
++	return expired, nil
++}
++
+ // ExchangeWithoutCache a batch of dns request, and it do NOT GET from cache
+ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
++	// The singleflight function may outlive the caller, which may then reuse or
++	// mutate its message; the flight owns this copy instead.
++	m = m.Copy()
+ 	q := m.Question[0]
++	key := cacheKey(m)
+ 
+ 	retryNum := 0
+ 	retryMax := 3
+@@ -202,7 +261,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
+ 			}
+ 
+ 			if cache {
+-				putMsgToCache(r.cache, q, result)
++				putMsgToCache(r.cache, q, key, result)
+ 			}
+ 		}()
+ 
+@@ -220,7 +279,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
+ 		return
+ 	}
+ 
+-	ch := r.group.DoChan(q.String(), fn)
++	ch := r.group.DoChan(key, fn)
+ 
+ 	var result singleflight.Result[*D.Msg]
+ 
+@@ -236,7 +295,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
+ 				result := <-ch
+ 				ret, err, shared := result.Val, result.Err, result.Shared
+ 				if err != nil && !shared && ret.Opcode < retryMax { // retry
+-					r.group.DoChan(q.String(), fn)
++					r.group.DoChan(key, fn)
+ 				}
+ 			}()
+ 			return nil, ctx.Err()
+@@ -245,7 +304,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
+ 
+ 	ret, err, shared := result.Val, result.Err, result.Shared
+ 	if err != nil && !shared && ret.Opcode < retryMax { // retry
+-		r.group.DoChan(q.String(), fn)
++		r.group.DoChan(key, fn)
+ 	}
+ 
+ 	if err == nil {
+@@ -483,6 +542,11 @@ type Config struct {
+ 	ProxyServerPolicy    []Policy
+ 	CacheAlgorithm       string
+ 	CacheMaxSize         int
++
++	// dns.serve-expired, ClashFest core patch 0014; the zero values are mihomo's behaviour
++	DisableServeExpired       bool
++	ServeExpiredTTL           time.Duration
++	ServeExpiredClientTimeout time.Duration
+ }
+ 
+ func (config Config) newCache() dnsCache {
+@@ -633,6 +697,14 @@ func NewResolver(config Config) (rs Resolvers) {
+ 		r.fallbackLazyQuery = config.FallbackLazyQuery
+ 	}
+ 
++	for _, res := range []*Resolver{defaultResolver, r, rs.ProxyResolver, rs.DirectResolver} {
++		if res != nil {
++			res.noServeExpired = config.DisableServeExpired
++			res.serveExpiredTTL = config.ServeExpiredTTL
++			res.serveExpiredClientTimeout = config.ServeExpiredClientTimeout
++		}
++	}
++
+ 	return
+ }
+ 
+diff --git a/dns/serve_expired_test.go b/dns/serve_expired_test.go
+new file mode 100644
+index 0000000..e770923
+--- /dev/null
++++ b/dns/serve_expired_test.go
+@@ -0,0 +1,153 @@
++package dns
++
++import (
++	"context"
++	"errors"
++	"github.com/stretchr/testify/require"
++	"net/netip"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	D "github.com/miekg/dns"
++)
++
++// ClashFest core patch 0014: dns.serve-expired.
++
++var (
++	staleIP = netip.MustParseAddr("192.0.2.1")
++	freshIP = netip.MustParseAddr("192.0.2.2")
++)
++
++type expiredUpstream struct {
++	delay time.Duration
++	fail  bool
++	calls atomic.Int32
++}
++
++func (f *expiredUpstream) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) {
++	f.calls.Add(1)
++	select {
++	case <-time.After(f.delay):
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	}
++	if f.fail {
++		return nil, errors.New("upstream down")
++	}
++	return expiredAnswer(m, freshIP), nil
++}
++
++func (f *expiredUpstream) Address() string  { return "fake" }
++func (f *expiredUpstream) ResetConnection() {}
++
++func expiredAnswer(query *D.Msg, ip netip.Addr) *D.Msg {
++	msg := new(D.Msg)
++	msg.SetReply(query)
++	msg.Answer = []D.RR{&D.A{
++		Hdr: D.RR_Header{Name: query.Question[0].Name, Rrtype: D.TypeA, Class: D.ClassINET, Ttl: 60},
++		A:   ip.AsSlice(),
++	}}
++	return msg
++}
++
++func TestServeExpired(t *testing.T) {
++	query := new(D.Msg)
++	query.SetQuestion("stale.example.", D.TypeA)
++
++	for _, tt := range []struct {
++		name          string
++		config        Config
++		delay         time.Duration // of the upstream answer
++		fail          bool          // the upstream fails
++		expiredFor    time.Duration
++		want          netip.Addr
++		wantUpstream  bool // queried before the answer
++		wantStaleTTL1 bool
++	}{
++		{name: "default answers stale at once", want: staleIP, wantStaleTTL1: true},
++		{name: "disabled resolves again", config: Config{DisableServeExpired: true}, want: freshIP, wantUpstream: true},
++		{name: "past serve-expired-ttl resolves again", config: Config{ServeExpiredTTL: time.Minute}, expiredFor: 2 * time.Minute, want: freshIP, wantUpstream: true},
++		{name: "within serve-expired-ttl answers stale", config: Config{ServeExpiredTTL: time.Hour}, expiredFor: 2 * time.Minute, want: staleIP, wantStaleTTL1: true},
++		{name: "client timeout gets the fresh answer", config: Config{ServeExpiredClientTimeout: time.Second}, want: freshIP, wantUpstream: true},
++		{name: "client timeout answers stale when upstream is slow", config: Config{ServeExpiredClientTimeout: 50 * time.Millisecond},
++			delay: time.Second, want: staleIP, wantStaleTTL1: true},
++		{name: "client timeout answers stale when upstream fails", config: Config{ServeExpiredClientTimeout: time.Second},
++			fail: true, want: staleIP, wantStaleTTL1: true},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			up := &expiredUpstream{delay: tt.delay, fail: tt.fail}
++			r := NewResolverFromClient(up)
++			r.cache = tt.config.newCache()
++			r.noServeExpired = tt.config.DisableServeExpired
++			r.serveExpiredTTL = tt.config.ServeExpiredTTL
++			r.serveExpiredClientTimeout = tt.config.ServeExpiredClientTimeout
++			expiredFor := tt.expiredFor
++			if expiredFor == 0 {
++				expiredFor = time.Second
++			}
++			t.Cleanup(func() {
++				require.Eventually(t, func() bool { return up.calls.Load() > 0 }, 2*time.Second, time.Millisecond)
++				_, _, _ = r.refreshGroup.Do(cacheKey(query), func() (*D.Msg, error) { return nil, nil })
++				_, _, _ = r.group.Do(cacheKey(query), func() (*D.Msg, error) { return nil, nil })
++			})
++			r.cache.SetWithExpire(cacheKey(query), expiredAnswer(query, staleIP), time.Now().Add(-expiredFor))
++
++			msg, err := r.ExchangeContext(context.Background(), query)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if ips := msgToIP(msg); len(ips) != 1 || ips[0] != tt.want {
++				t.Fatalf("answer %v, want %s", ips, tt.want)
++			}
++			if tt.wantStaleTTL1 && msg.Answer[0].Header().Ttl != 1 {
++				t.Fatalf("stale answer with TTL %d, want 1", msg.Answer[0].Header().Ttl)
++			}
++			if tt.wantUpstream && up.calls.Load() == 0 {
++				t.Fatal("upstream was not queried before the answer")
++			}
++		})
++	}
++}
++
++func TestNewResolverServeExpired(t *testing.T) {
++	rs := NewResolver(Config{DisableServeExpired: true, ServeExpiredTTL: time.Minute, ServeExpiredClientTimeout: time.Second})
++	for _, r := range []*Resolver{rs.Resolver, rs.Resolver.defaultResolver} {
++		if !r.noServeExpired || r.serveExpiredTTL != time.Minute || r.serveExpiredClientTimeout != time.Second {
++			t.Fatalf("serve-expired settings not applied: %v %v %v", r.noServeExpired, r.serveExpiredTTL, r.serveExpiredClientTimeout)
++		}
++	}
++	if r := NewResolver(Config{}).Resolver; r.noServeExpired || r.serveExpiredTTL != 0 || r.serveExpiredClientTimeout != 0 {
++		t.Fatal("a zero Config must keep mihomo's serve-stale behaviour")
++	}
++}
++
++func TestServeExpiredHonorsCancellation(t *testing.T) {
++	query := new(D.Msg)
++	query.SetQuestion("cancel-stale.example.", D.TypeA)
++	for _, timeout := range []time.Duration{0, time.Second} {
++		up := &expiredUpstream{delay: time.Second}
++		r := NewResolverFromClient(up)
++		r.cache = Config{}.newCache()
++		r.serveExpiredClientTimeout = timeout
++		r.cache.SetWithExpire(cacheKey(query), expiredAnswer(query, staleIP), time.Now().Add(-time.Second))
++		ctx, cancel := context.WithCancel(context.Background())
++		cancel()
++		msg, err := r.ExchangeContext(ctx, query)
++		if !errors.Is(err, context.Canceled) || msg != nil {
++			t.Fatalf("canceled query returned %v, %v", msg, err)
++		}
++		if up.calls.Load() != 0 {
++			t.Fatal("already canceled request started refresh")
++		}
++		if timeout > 0 {
++			ctx, cancel = context.WithTimeout(context.Background(), 10*time.Millisecond)
++			msg, err = r.ExchangeContext(ctx, query)
++			cancel()
++			if !errors.Is(err, context.DeadlineExceeded) || msg != nil {
++				t.Fatalf("expired caller received %v, %v", msg, err)
++			}
++			_, _, _ = r.refreshGroup.Do(cacheKey(query), func() (*D.Msg, error) { return nil, nil })
++		}
++	}
++}
+diff --git a/dns/util.go b/dns/util.go
+index 0a0c6e4..4bb736e 100644
+--- a/dns/util.go
++++ b/dns/util.go
+@@ -45,10 +45,66 @@ func updateTTL(records []D.RR, ttl uint32) {
+ 	}
+ }
+ 
++// cacheKey keys answers and flights by the question, the DNSSEC flags and the
++// client subnet: an upstream may answer each policy or subnet differently.
++func cacheKey(m *D.Msg) string {
++	key := m.Question[0].String()
++	if m.CheckingDisabled {
++		key += "\x00cd=1"
++	}
++	if opt := m.IsEdns0(); opt != nil {
++		if opt.Do() {
++			key += "\x00do=1"
++		}
++		for _, option := range opt.Option {
++			if subnet, ok := option.(*D.EDNS0_SUBNET); ok {
++				return key + ecsKey(subnet)
++			}
++		}
++	}
++	return key
++}
++
++// ecsKey keys a subnet by its RFC 7871 family and validated mask; a malformed
++// option keeps its own key instead of merging with every other one.
++func ecsKey(subnet *D.EDNS0_SUBNET) string {
++	if subnet.Family == 0 && subnet.SourceNetmask == 0 {
++		return "" // no client subnet claimed
++	}
++	invalid := fmt.Sprintf("\x00ecs=invalid:%d/%d/%x", subnet.Family, subnet.SourceNetmask, subnet.Address)
++	addr, ok := netip.AddrFromSlice(subnet.Address)
++	if !ok {
++		return invalid
++	}
++	switch subnet.Family {
++	case 1:
++		// The wire form of family 1 is a mapped IPv6 value.
++		addr = addr.Unmap()
++		if !addr.Is4() {
++			return invalid
++		}
++	case 2:
++		if addr.Is4() {
++			return invalid
++		}
++	default:
++		return invalid
++	}
++	netmask := int(subnet.SourceNetmask)
++	if netmask > addr.BitLen() {
++		return invalid
++	}
++	prefix, err := addr.Prefix(netmask)
++	if err != nil {
++		return invalid
++	}
++	return fmt.Sprintf("\x00ecs=%d/%s", subnet.Family, prefix)
++}
++
+ // getMsgFromCache returns a cached dns message if it exists, otherwise returns nil.
+ // the returned msg is a copy of the original msg, so it can be modified without affecting the original msg.
+-func getMsgFromCache(c dnsCache, q D.Question) (*D.Msg, time.Time, bool) {
+-	msg, expireTime, hit := c.GetWithExpire(q.String())
++func getMsgFromCache(c dnsCache, key string) (*D.Msg, time.Time, bool) {
++	msg, expireTime, hit := c.GetWithExpire(key)
+ 	if msg != nil {
+ 		msg = msg.Copy() // never modify the original msg
+ 	}
+@@ -57,7 +113,7 @@ func getMsgFromCache(c dnsCache, q D.Question) (*D.Msg, time.Time, bool) {
+ 
+ // putMsgToCache puts a dns message into the cache.
+ // the msg is copied before being stored in the cache, so it can be modified without affecting the original msg.
+-func putMsgToCache(c dnsCache, q D.Question, msg *D.Msg) {
++func putMsgToCache(c dnsCache, q D.Question, key string, msg *D.Msg) {
+ 	// skip dns cache for acme challenge
+ 	if q.Qtype == D.TypeTXT && strings.HasPrefix(q.Name, "_acme-challenge.") {
+ 		log.Debugln("[DNS] dns cache ignored because of acme challenge for: %s", q.Name)
+@@ -83,7 +139,7 @@ func putMsgToCache(c dnsCache, q D.Question, msg *D.Msg) {
+ 		return
+ 	}
+ 
+-	c.SetWithExpire(q.String(), msg, time.Now().Add(time.Duration(ttl)*time.Second))
++	c.SetWithExpire(key, msg, time.Now().Add(time.Duration(ttl)*time.Second))
+ }
+ 
+ func setMsgTTL(msg *D.Msg, ttl uint32) {
+diff --git a/hub/executor/executor.go b/hub/executor/executor.go
+index 796face..a3dbe3c 100644
+--- a/hub/executor/executor.go
++++ b/hub/executor/executor.go
+@@ -263,6 +264,10 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
+ 		DirectFollowPolicy:   c.DirectFollowPolicy,
+ 		CacheAlgorithm:       c.CacheAlgorithm,
+ 		CacheMaxSize:         c.CacheMaxSize,
++
++		DisableServeExpired:       !c.ServeExpired,
++		ServeExpiredTTL:           c.ServeExpiredTTL,
++		ServeExpiredClientTimeout: c.ServeExpiredClientTimeout,
+ 	})
+ 	m := dns.NewEnhancer(dns.EnhancerConfig{
+ 		IPv6:          ipv6,

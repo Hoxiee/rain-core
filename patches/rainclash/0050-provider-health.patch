@@ -1,0 +1,572 @@
+Health-check scheduling, ping loop and admission
+
+Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
+
+diff --git a/adapter/provider/healthcheck.go b/adapter/provider/healthcheck.go
+index 822a00d..f235a0f 100644
+--- a/adapter/provider/healthcheck.go
++++ b/adapter/provider/healthcheck.go
+@@ -37,22 +39,91 @@ type HealthCheck struct {
+ 	lazy           bool
+ 	expectedStatus utils.IntRanges[uint16]
+ 	lastTouch      atomic.TypedValue[time.Time]
++	lastCheck      atomic.TypedValue[time.Time]
+ 	singleDo       *singledo.Single[struct{}]
++	scheduledDo    *singledo.Single[struct{}]
++	lifecycleMu    sync.Mutex
++	closing        bool
++	tasks          sync.WaitGroup
+ 	timeout        time.Duration
++	owner          string
+ }
+ 
++type hcTickAction int
++
++const (
++	hcRun hcTickAction = iota
++	hcDefer
++	hcSkip
++)
++
++// The routing engine, when it drives selection, is the single prover, so its
++// auto check is suppressed to avoid probing every node twice. Screen state wins
++// over recency next: a pocketed phone keeps touching groups from background
++// traffic, so `since < interval` alone fans out URLTests to every node while the
++// screen is off - the tunnel's main idle radio wake-up.
++func hcTickDecision(suppressed, screenOff bool, sinceTouch, interval time.Duration, lazy bool) hcTickAction {
++	switch {
++	case suppressed:
++		return hcDefer
++	case screenOff:
++		return hcDefer
++	case sinceTouch < interval:
++		return hcRun
++	case lazy:
++		return hcSkip
++	default:
++		return hcRun
++	}
++}
++
++// backgroundInterval is how often, at most, the scheduled checks run while the
++// device is in powersave.Background (screen off): sing-box stops its url-test
++// checks after the same 30 minutes without use. Checks after failed dials
++// (outboundgroup's onDialFailed) are not scheduled ones and run whatever the
++// mode, so a dead node is still left as before.
++const backgroundInterval = 30 * time.Minute
++
+ func (hc *HealthCheck) process() {
+-	ticker := time.NewTicker(hc.interval)
+-	go hc.check()
++	if !hc.beginTask() {
++		return
++	}
++	defer hc.tasks.Done()
++	hc.mu.Lock()
++	interval := hc.interval
++	hc.mu.Unlock()
++	if interval <= 0 {
++		return
++	}
++	ticker := time.NewTicker(interval)
++	defer ticker.Stop()
++	hc.launch(hc.check)
++	for url, profile := range hc.profiledURLs() {
++		url, profile := url, profile
++		hc.launch(func() { hc.pingLoop(url, profile) })
++	}
++	var deferred bool
+ 	for {
++		wake := screenWake()
+ 		select {
+ 		case <-ticker.C:
+-			lastTouch := hc.lastTouch.Load()
+-			since := time.Since(lastTouch)
+-			if !hc.lazy || since < hc.interval {
+-				hc.check()
+-			} else {
++			switch hcTickDecision(autoHealthCheckSuppressed(hc.owner), screenOff(), time.Since(hc.lastTouch.Load()), interval, hc.lazy) {
++			case hcDefer:
++				deferred = true
++				log.Debugln("Defer health check until the screen comes back")
++			case hcSkip:
+ 				log.Debugln("Skip once health check because we are lazy")
++			default:
++				deferred = false
++				hc.scheduledCheck()
++			}
++		case <-wake:
++			if !deferred {
++				continue
++			}
++			if hcTickDecision(autoHealthCheckSuppressed(hc.owner), screenOff(), time.Since(hc.lastTouch.Load()), interval, hc.lazy) == hcRun {
++				deferred = false
++				hc.scheduledCheck()
+ 			}
+ 		case <-hc.ctx.Done():
+ 			ticker.Stop()
+@@ -61,8 +132,24 @@ func (hc *HealthCheck) process() {
+ 	}
+ }
+ 
++func (hc *HealthCheck) scheduledCheck() {
++	if len(hc.profiledURLs()) == 0 {
++		hc.check()
++		return
++	}
++	hc.run(hc.scheduledDo, false)
++}
++
+ func (hc *HealthCheck) setProxies(proxies []C.Proxy) {
+-	hc.proxies = proxies
++	hc.mu.Lock()
++	hc.proxies = append([]C.Proxy(nil), proxies...)
++	hc.mu.Unlock()
++}
++
++func (hc *HealthCheck) proxySnapshot() []C.Proxy {
++	hc.mu.Lock()
++	defer hc.mu.Unlock()
++	return hc.proxies
+ }
+ 
+ func (hc *HealthCheck) registerHealthCheckTask(url string, expectedStatus utils.IntRanges[uint16], filter string, interval uint) {
+@@ -113,6 +200,8 @@ func splitAndAddFiltersToExtra(filter string, option *extraOption) {
+ }
+ 
+ func (hc *HealthCheck) auto() bool {
++	hc.mu.Lock()
++	defer hc.mu.Unlock()
+ 	return hc.interval != 0
+ }
+ 
+@@ -205,7 +500,7 @@ func NewHealthCheck(proxies []C.Proxy, url string, timeout uint, interval uint,
+ 	return &HealthCheck{
+ 		ctx:            ctx,
+ 		ctxCancel:      cancel,
+-		proxies:        proxies,
++		proxies:        append([]C.Proxy(nil), proxies...),
+ 		url:            url,
+ 		timeout:        time.Duration(timeout) * time.Millisecond,
+ 		extra:          map[string]*extraOption{},
+@@ -213,5 +508,24 @@ func NewHealthCheck(proxies []C.Proxy, url string, timeout uint, interval uint,
+ 		lazy:           lazy,
+ 		expectedStatus: expectedStatus,
+ 		singleDo:       singledo.NewSingle[struct{}](time.Second),
++		scheduledDo:    singledo.NewSingle[struct{}](time.Second),
++	}
++}
++
++func (option *extraOption) snapshot() *extraOption {
++	copy := &extraOption{expectedStatus: append(utils.IntRanges[uint16](nil), option.expectedStatus...), filters: make(map[string]struct{}, len(option.filters))}
++	for filter := range option.filters {
++		copy.filters[filter] = struct{}{}
++	}
++	return copy
++}
++
++func (hc *HealthCheck) extraSnapshot() map[string]*extraOption {
++	hc.mu.Lock()
++	defer hc.mu.Unlock()
++	extra := make(map[string]*extraOption, len(hc.extra))
++	for url, option := range hc.extra {
++		extra[url] = option.snapshot()
+ 	}
++	return extra
+ }
+diff --git a/adapter/provider/healthcheck_admission_test.go b/adapter/provider/healthcheck_admission_test.go
+new file mode 100644
+index 0000000..a153347
+--- /dev/null
++++ b/adapter/provider/healthcheck_admission_test.go
+@@ -0,0 +1,66 @@
++package provider
++
++import (
++	"testing"
++	"time"
++)
++
++func resetProbePolicy(t *testing.T) {
++	t.Helper()
++	SetScreenOff(false)
++	SetAutoHealthCheckSuppressed(nil)
++	t.Cleanup(func() {
++		SetScreenOff(false)
++		SetAutoHealthCheckSuppressed(nil)
++	})
++}
++
++// A policy change cannot interleave with a slot being admitted.
++func TestAdmissionIsSerializedWithPolicyChanges(t *testing.T) {
++	resetProbePolicy(t)
++	hc := NewHealthCheck(nil, "https://admission.example", 1000, 300, false, nil)
++	hc.owner = "admission-provider"
++	defer hc.close()
++
++	screenMu.Lock()
++	hcSuppressed = map[string]struct{}{hc.owner: {}}
++	admitted := make(chan bool, 1)
++	go func() { admitted <- hc.admitTask() }()
++	select {
++	case ok := <-admitted:
++		screenMu.Unlock()
++		if ok {
++			hc.tasks.Done()
++		}
++		t.Fatal("a check was admitted while a policy change held the lock")
++	case <-time.After(50 * time.Millisecond):
++	}
++	screenMu.Unlock()
++	if ok := <-admitted; ok {
++		hc.tasks.Done()
++		t.Fatal("a check was admitted under a suppression set before it")
++	}
++}
++
++func TestAdmissionRegistersOnlyAnAdmittedTask(t *testing.T) {
++	resetProbePolicy(t)
++	hc := NewHealthCheck(nil, "https://admission.example", 1000, 300, false, nil)
++	hc.owner = "admission-provider"
++	defer hc.close()
++
++	SetAutoHealthCheckSuppressed([]string{hc.owner})
++	if hc.admitTask() {
++		t.Fatal("a suppressed provider admitted a check")
++	}
++
++	SetAutoHealthCheckSuppressed(nil)
++	if !hc.admitTask() {
++		t.Fatal("an unsuppressed provider refused a check")
++	}
++	hc.tasks.Done()
++
++	SetScreenOff(true)
++	if hc.admitTask() {
++		t.Fatal("a check was admitted with the screen off")
++	}
++}
+diff --git a/adapter/provider/healthcheck_lifecycle_test.go b/adapter/provider/healthcheck_lifecycle_test.go
+new file mode 100644
+index 0000000..1e5e00f
+--- /dev/null
++++ b/adapter/provider/healthcheck_lifecycle_test.go
+@@ -0,0 +1,132 @@
++package provider
++
++import (
++	"context"
++	"math/rand"
++	"sync"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"github.com/metacubex/mihomo/common/utils"
++	"github.com/metacubex/mihomo/component/pingconfig"
++	C "github.com/metacubex/mihomo/constant"
++	"github.com/stretchr/testify/require"
++)
++
++type joinedPingProxy struct {
++	*pingProxy
++	started  chan struct{}
++	canceled chan struct{}
++	release  chan struct{}
++}
++
++func (p *joinedPingProxy) URLTest(ctx context.Context, _ string, _ utils.IntRanges[uint16]) (uint16, error) {
++	close(p.started)
++	<-ctx.Done()
++	close(p.canceled)
++	<-p.release
++	return 0, ctx.Err()
++}
++
++func TestHealthCheckCloseJoinsNestedWorkers(t *testing.T) {
++	p := &joinedPingProxy{pingProxy: newPingProxy("blocked"), started: make(chan struct{}), canceled: make(chan struct{}), release: make(chan struct{})}
++	hc := NewHealthCheck([]C.Proxy{p}, pingURL, 5000, 1, false, nil)
++	profile := pingProfile(pingURL, time.Millisecond, 1)
++	go hc.pingCycle(pingURL, profile, rand.New(rand.NewSource(1)), make(chan struct{}, maxPingChecks), map[C.Proxy]time.Time{}, time.Now())
++	select {
++	case <-p.started:
++	case <-time.After(time.Second):
++		t.Fatal("worker not started")
++	}
++	closed := make(chan struct{})
++	go func() { hc.close(); close(closed) }()
++	<-p.canceled
++	select {
++	case <-closed:
++		t.Fatal("close returned while URLTest still owned work")
++	default:
++	}
++	close(p.release)
++	select {
++	case <-closed:
++	case <-time.After(time.Second):
++		t.Fatal("close failed to join worker")
++	}
++	hc.check()
++	hc.process()
++}
++
++func TestHealthCheckUpdateSnapshotRace(t *testing.T) {
++	proxies, _ := pingProxies(4)
++	hc := NewHealthCheck(proxies, pingURL, 100, 1, false, nil)
++	var wg sync.WaitGroup
++	wg.Add(3)
++	go func() {
++		defer wg.Done()
++		for i := 0; i < 100; i++ {
++			hc.setProxies(proxies[:i%5])
++		}
++	}()
++	go func() {
++		defer wg.Done()
++		for i := 0; i < 100; i++ {
++			hc.check()
++		}
++	}()
++	go func() {
++		defer wg.Done()
++		for i := 0; i < 100; i++ {
++			hc.pingCycle(pingURL, pingProfile(pingURL, time.Microsecond, 1), rand.New(rand.NewSource(1)), make(chan struct{}, maxPingChecks), map[C.Proxy]time.Time{}, time.Now())
++		}
++	}()
++	wg.Wait()
++	hc.close()
++	for i := 0; i < 50; i++ {
++		wg.Add(1)
++		go func() { defer wg.Done(); hc.process(); hc.check(); hc.close() }()
++	}
++	wg.Wait()
++}
++
++func TestHealthWakeRechecksOwnSuppressionAndScreen(t *testing.T) {
++	for _, off := range []bool{false, true} {
++		p := newPingProxy("a")
++		hc := NewHealthCheck([]C.Proxy{p}, plainURL, 100, 1, false, nil)
++		hc.interval = 5 * time.Millisecond
++		hc.owner = "a"
++		SetScreenOff(off)
++		SetAutoHealthCheckSuppressed([]string{"a", "b"})
++		go hc.process()
++		require.Eventually(t, func() bool { return p.count(plainURL) == 1 }, time.Second, time.Millisecond)
++		time.Sleep(15 * time.Millisecond)
++		SetAutoHealthCheckSuppressed([]string{"a"})
++		require.Never(t, func() bool { return p.count(plainURL) > 1 }, 30*time.Millisecond, time.Millisecond)
++		SetAutoHealthCheckSuppressed(nil)
++		if off {
++			require.Never(t, func() bool { return p.count(plainURL) > 1 }, 30*time.Millisecond, time.Millisecond)
++		}
++		hc.close()
++		SetScreenOff(false)
++	}
++}
++
++func TestIdleHealthCheckReleasesSharedPingClaim(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		p := newPingProxy("shared")
++		idle := NewHealthCheck([]C.Proxy{p}, pingURL, 100, 1, true, nil)
++		active := NewHealthCheck([]C.Proxy{p}, pingURL, 100, 1, false, nil)
++		defer active.close()
++		defer idle.close()
++		profile := pingProfile(pingURL, time.Second, 1)
++		require.True(t, pingconfig.Claim(idle, p, pingURL))
++		idle.launch(func() { idle.pingLoop(pingURL, profile) })
++		synctest.Wait()
++		require.False(t, pingconfig.Claim(active, p, pingURL))
++		time.Sleep(profile.Cycle())
++		synctest.Wait()
++		require.True(t, pingconfig.Claim(active, p, pingURL))
++		runCycle(active, profile, map[C.Proxy]time.Time{})
++		require.Equal(t, 1, p.count(pingURL))
++	})
++}
+diff --git a/adapter/provider/healthcheck_screen_test.go b/adapter/provider/healthcheck_screen_test.go
+new file mode 100644
+index 0000000..23e8483
+--- /dev/null
++++ b/adapter/provider/healthcheck_screen_test.go
+@@ -0,0 +1,55 @@
++package provider
++
++import (
++	"testing"
++	"time"
++)
++
++func TestHCTickDecision(t *testing.T) {
++	const interval = 5 * time.Minute
++	cases := []struct {
++		name       string
++		suppressed bool
++		screenOff  bool
++		sinceTouch time.Duration
++		lazy       bool
++		want       hcTickAction
++	}{
++		{"routing engine as sole prover defers the auto check", true, false, time.Second, false, hcDefer},
++		{"suppressed wins even with the screen on", true, false, time.Second, true, hcDefer},
++		{"screen off defers even when recently touched", false, true, time.Second, false, hcDefer},
++		{"screen off defers a lazy idle group", false, true, 10 * time.Minute, true, hcDefer},
++		{"screen on, recently touched, runs", false, false, time.Second, false, hcRun},
++		{"screen on, recently touched, runs even if lazy", false, false, time.Second, true, hcRun},
++		{"screen on, idle and lazy, skips", false, false, 10 * time.Minute, true, hcSkip},
++		{"screen on, idle and eager, runs", false, false, 10 * time.Minute, false, hcRun},
++	}
++	for _, c := range cases {
++		t.Run(c.name, func(t *testing.T) {
++			if got := hcTickDecision(c.suppressed, c.screenOff, c.sinceTouch, interval, c.lazy); got != c.want {
++				t.Fatalf("got %d, want %d", got, c.want)
++			}
++		})
++	}
++}
++
++func TestAutoHealthCheckSuppressionIsPerProvider(t *testing.T) {
++	t.Cleanup(func() { SetAutoHealthCheckSuppressed(nil) })
++	SetAutoHealthCheckSuppressed([]string{"smart"})
++	if !autoHealthCheckSuppressed("smart") || autoHealthCheckSuppressed("other") {
++		t.Fatal("suppression leaked across providers")
++	}
++	wake := screenWake()
++	SetAutoHealthCheckSuppressed([]string{"smart", "more"})
++	select {
++	case <-wake:
++		t.Fatal("adding a provider flushed deferred checks")
++	default:
++	}
++	SetAutoHealthCheckSuppressed([]string{"more"})
++	select {
++	case <-wake:
++	default:
++		t.Fatal("a released provider kept its deferred check waiting")
++	}
++}
+diff --git a/adapter/provider/patch.go b/adapter/provider/patch.go
+index 1f3306a..48414d8 100644
+--- a/adapter/provider/patch.go
++++ b/adapter/provider/patch.go
+@@ -1,5 +1,92 @@
+ package provider
+ 
++import "sync"
++
+ func (pp *proxySetProvider) GetSubscriptionInfo() *SubscriptionInfo {
+ 	return pp.subscriptionInfo
+ }
++
++var (
++	// screenMu guards the probe policy and the admission of a check.
++	screenMu     sync.RWMutex
++	screenIsOff  bool
++	hcSuppressed map[string]struct{}
++	screenWakeCh = make(chan struct{})
++)
++
++// Periodic probes are the tunnel's main idle-time radio wake-up, and a group
++// nothing routed through while the screen was off has no reason to be probed.
++// The tick is deferred rather than dropped: it runs when the screen comes back,
++// so the delays a user sees are never the ones measured in their pocket.
++func SetScreenOff(off bool) {
++	screenMu.Lock()
++	defer screenMu.Unlock()
++	if screenIsOff == off {
++		return
++	}
++	screenIsOff = off
++	if off {
++		return
++	}
++	close(screenWakeCh)
++	screenWakeCh = make(chan struct{})
++}
++
++func screenOff() bool {
++	screenMu.RLock()
++	defer screenMu.RUnlock()
++	return screenIsOff
++}
++
++// SetAutoHealthCheckSuppressed pauses the auto health check of the named
++// providers while the routing engine is their single prover, so their nodes are
++// not probed twice; other providers keep checking and the engine harvests their
++// results. A provider leaving the set flushes its deferred tick at once.
++func SetAutoHealthCheckSuppressed(providers []string) {
++	next := make(map[string]struct{}, len(providers))
++	for _, name := range providers {
++		next[name] = struct{}{}
++	}
++	screenMu.Lock()
++	defer screenMu.Unlock()
++	released := false
++	for name := range hcSuppressed {
++		if _, kept := next[name]; !kept {
++			released = true
++		}
++	}
++	hcSuppressed = next
++	if !released {
++		return
++	}
++	close(screenWakeCh)
++	screenWakeCh = make(chan struct{})
++}
++
++func autoHealthCheckSuppressed(provider string) bool {
++	screenMu.RLock()
++	defer screenMu.RUnlock()
++	_, suppressed := hcSuppressed[provider]
++	return suppressed
++}
++
++// admit is the admission point of a check: the policy is read and the task is
++// registered under the same lock the setters write, so a change that has
++// returned cannot be followed by a newly admitted check.
++func admit(provider string, register func() bool) bool {
++	screenMu.RLock()
++	defer screenMu.RUnlock()
++	if screenIsOff {
++		return false
++	}
++	if _, suppressed := hcSuppressed[provider]; suppressed {
++		return false
++	}
++	return register()
++}
++
++func screenWake() <-chan struct{} {
++	screenMu.RLock()
++	defer screenMu.RUnlock()
++	return screenWakeCh
++}
+diff --git a/adapter/provider/provider.go b/adapter/provider/provider.go
+index fa7d56b..c9dc0c4 100644
+--- a/adapter/provider/provider.go
++++ b/adapter/provider/provider.go
+@@ -182,6 +184,7 @@ func (pp *proxySetProvider) Close() error {
+ }
+ 
+ func NewProxySetProvider(name string, interval time.Duration, payload []map[string]any, parser resource.Parser[[]C.Proxy], vehicle P.Vehicle, hc *HealthCheck) (*ProxySetProvider, error) {
++	hc.owner = name
+ 	pd := &proxySetProvider{
+ 		baseProvider: baseProvider{
+ 			name:        name,
+@@ -259,6 +262,7 @@ func (ip *inlineProvider) Update() error {
+ }
+ 
+ func NewInlineProvider(name string, payload []map[string]any, parser resource.Parser[[]C.Proxy], hc *HealthCheck) (*InlineProvider, error) {
++	hc.owner = name
+ 	ps := ProxySchema{Proxies: payload}
+ 	buf, err := yaml.Marshal(ps)
+ 	if err != nil {
+@@ -318,6 +322,7 @@ func (cp *compatibleProvider) VehicleType() P.VehicleType {
+ }
+ 
+ func NewCompatibleProvider(name string, proxies []C.Proxy, hc *HealthCheck) (*CompatibleProvider, error) {
++	hc.owner = name
+ 	if len(proxies) == 0 {
+ 		return nil, errors.New("provider need one proxy at least")
+ 	}

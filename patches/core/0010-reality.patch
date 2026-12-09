@@ -1,0 +1,1128 @@
+REALITY client-version selection, ML-DSA-65 verification and browser-hello defaults
+
+Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
+
+diff --git a/adapter/outbound/reality.go b/adapter/outbound/reality.go
+index 70c7bc7..d028614 100644
+--- a/adapter/outbound/reality.go
++++ b/adapter/outbound/reality.go
+@@ -6,13 +6,24 @@ import (
+ 	"encoding/hex"
+ 	"errors"
+ 	"fmt"
++	"strings"
+ 
+ 	tlsC "github.com/metacubex/mihomo/component/tls"
++	"github.com/metacubex/mihomo/log"
+ )
+ 
+ type RealityOptions struct {
+ 	PublicKey string `proxy:"public-key"`
+ 	ShortID   string `proxy:"short-id,omitempty"`
++	// ClientVersion overrides the global REALITY client version for this proxy
++	// (ClashFest core patch 0004); empty keeps the global one.
++	ClientVersion string `proxy:"client-version,omitempty"`
++	// Mldsa65Verify is Xray's mldsa65Verify (share link `pqv`), ClashFest core patch 0006.
++	Mldsa65Verify string `proxy:"mldsa65-verify,omitempty"`
++	// MLKEMClientFingerprint replaces client-fingerprint for the handshakes
++	// that offer X25519MLKEM768 (ClashFest core patch 0031, from
++	// Rerowros/veles P7); it must be a fingerprint with that key share.
++	MLKEMClientFingerprint string `proxy:"mlkem-client-fingerprint,omitempty"`
+ 
+ 	SupportX25519MLKEM768 bool `proxy:"support-x25519mlkem768,omitempty"`
+ }
+@@ -41,7 +52,54 @@ func (o RealityOptions) Parse() (*tlsC.RealityConfig, error) {
+ 			return nil, errors.New("invalid REALITY short ID")
+ 		}
+ 
++		// Patch 0040 (from Rerowros/veles): an unusable client-version or
++		// mlkem-client-fingerprint is ignored with a warning and the defaults
++		// apply, instead of failing the whole profile. mldsa65-verify stays a
++		// config error: it pins the server, dropping it would weaken the check.
++		if o.ClientVersion != "" {
++			if clientVersion, cvErr := tlsC.ParseRealityClientVersion(o.ClientVersion); cvErr != nil {
++				log.Warnln("REALITY: ignore invalid client-version %q: %s", o.ClientVersion, cvErr.Error())
++			} else {
++				config.ClientVersion = &clientVersion
++			}
++		}
++
++		if o.Mldsa65Verify != "" {
++			config.Mldsa65Verify, err = tlsC.ParseRealityMldsa65Verify(o.Mldsa65Verify)
++			if err != nil {
++				return nil, err
++			}
++		}
++
++		if o.MLKEMClientFingerprint != "" {
++			fingerprint, ok := tlsC.GetFingerprint(o.MLKEMClientFingerprint)
++			if !ok {
++				log.Warnln("REALITY: ignore unsupported mlkem-client-fingerprint %q", o.MLKEMClientFingerprint)
++			} else if fingerprint, err = realityMLKEMFingerprint(o.MLKEMClientFingerprint, fingerprint); err != nil {
++				log.Warnln("REALITY: ignore mlkem-client-fingerprint: %s", err.Error())
++			} else {
++				config.MLKEMFingerprint = &fingerprint
++			}
++		}
++
+ 		return config, nil
+ 	}
+ 	return nil, nil
+ }
++
++// realityMLKEMFingerprint checks the fingerprint picked for
++// mlkem-client-fingerprint. "random" is one pick per process and may land on a
++// fingerprint without the X25519MLKEM768 key share (ios): chrome is used then,
++// rather than failing the config on some starts. A named fingerprint without
++// the key share is a config error.
++func realityMLKEMFingerprint(name string, picked tlsC.UClientHelloID) (tlsC.UClientHelloID, error) {
++	if tlsC.FingerprintSupportsX25519MLKEM768(picked) {
++		return picked, nil
++	}
++	if strings.EqualFold(name, "random") {
++		if chrome, ok := tlsC.GetFingerprint("chrome"); ok && tlsC.FingerprintSupportsX25519MLKEM768(chrome) {
++			return chrome, nil
++		}
++	}
++	return tlsC.UClientHelloID{}, fmt.Errorf("REALITY mlkem-client-fingerprint %q has no X25519MLKEM768 key share", name)
++}
+diff --git a/adapter/outbound/reality_client_version_test.go b/adapter/outbound/reality_client_version_test.go
+new file mode 100644
+index 0000000..c1e3747
+--- /dev/null
++++ b/adapter/outbound/reality_client_version_test.go
+@@ -0,0 +1,38 @@
++package outbound
++
++import "testing"
++
++// ClashFest core patch 0004: reality-opts.client-version.
++func TestRealityOptionsClientVersion(t *testing.T) {
++	base := RealityOptions{PublicKey: "SuEmqx2lN3HPJCv0YBhmTc-B4MIlGiEfxv-gYTdkbAQ", ShortID: "a1"}
++
++	cfg, err := base.Parse()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if cfg.ClientVersion != nil {
++		t.Fatalf("empty client-version must keep the global version, got %v", *cfg.ClientVersion)
++	}
++
++	withVersion := base
++	withVersion.ClientVersion = "26.9.9"
++	cfg, err = withVersion.Parse()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if cfg.ClientVersion == nil || *cfg.ClientVersion != [3]byte{26, 9, 9} {
++		t.Fatalf("client-version not parsed: %v", cfg.ClientVersion)
++	}
++
++	for _, bad := range []string{"26.9", "26.9.x", "300.1.1", "26.9.9.9"} {
++		o := base
++		o.ClientVersion = bad
++		// Patch 0040: ignored with a warning, the global version applies.
++		cfg, err := o.Parse()
++		if err != nil {
++			t.Errorf("client-version %q: %v", bad, err)
++		} else if cfg.ClientVersion != nil {
++			t.Errorf("client-version %q set %v", bad, *cfg.ClientVersion)
++		}
++	}
++}
+diff --git a/adapter/outbound/reality_mlkem_fingerprint_test.go b/adapter/outbound/reality_mlkem_fingerprint_test.go
+new file mode 100644
+index 0000000..96d9d8b
+--- /dev/null
++++ b/adapter/outbound/reality_mlkem_fingerprint_test.go
+@@ -0,0 +1,83 @@
++package outbound
++
++// ClashFest core patch 0031 tests, adapted from Rerowros/veles
++// adapter/outbound/reality_veles_test.go (GPL-3.0).
++
++import (
++	"crypto/ecdh"
++	"crypto/rand"
++	"encoding/base64"
++	"testing"
++
++	tlsC "github.com/metacubex/mihomo/component/tls"
++)
++
++func realityTestPublicKey(t *testing.T) string {
++	t.Helper()
++	privateKey, err := ecdh.X25519().GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return base64.RawURLEncoding.EncodeToString(privateKey.PublicKey().Bytes())
++}
++
++func TestRealityOptionsMLKEMClientFingerprint(t *testing.T) {
++	publicKey := realityTestPublicKey(t)
++
++	config, err := RealityOptions{PublicKey: publicKey}.Parse()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if config.MLKEMFingerprint != nil {
++		t.Fatal("unset mlkem-client-fingerprint set a fingerprint")
++	}
++
++	for _, name := range []string{"firefox", "Firefox", "safari", "chrome", "chrome155", "hellofirefox_148"} {
++		config, err = RealityOptions{PublicKey: publicKey, MLKEMClientFingerprint: name}.Parse()
++		if err != nil {
++			t.Fatalf("%s: %v", name, err)
++		}
++		want, _ := tlsC.GetFingerprint(name)
++		if config.MLKEMFingerprint == nil || *config.MLKEMFingerprint != want {
++			t.Fatalf("%s: mlkem-client-fingerprint = %v, want %v", name, config.MLKEMFingerprint, want)
++		}
++	}
++
++	for _, name := range []string{"no-such-browser", "none", "edge", "chrome120", "firefox120"} {
++		// Patch 0040: ignored with a warning, the default handshake applies.
++		config, err = RealityOptions{PublicKey: publicKey, MLKEMClientFingerprint: name}.Parse()
++		if err != nil {
++			t.Fatalf("mlkem-client-fingerprint %q: %v", name, err)
++		}
++		if config.MLKEMFingerprint != nil {
++			t.Fatalf("mlkem-client-fingerprint %q set %v", name, *config.MLKEMFingerprint)
++		}
++	}
++
++	config, err = RealityOptions{PublicKey: publicKey, MLKEMClientFingerprint: "random"}.Parse()
++	if err != nil {
++		t.Fatalf("random: %v", err)
++	}
++	if config.MLKEMFingerprint == nil || !tlsC.FingerprintSupportsX25519MLKEM768(*config.MLKEMFingerprint) {
++		t.Fatalf("random gave %v without X25519MLKEM768", config.MLKEMFingerprint)
++	}
++}
++
++func TestRealityMLKEMFingerprintRandom(t *testing.T) {
++	edge, _ := tlsC.GetFingerprint("edge")
++	chrome, _ := tlsC.GetFingerprint("chrome")
++	firefox, _ := tlsC.GetFingerprint("firefox")
++
++	// "random" landed on a fingerprint without the share: chrome instead.
++	if got, err := realityMLKEMFingerprint("random", edge); err != nil || got != chrome {
++		t.Fatalf("random -> edge gave %v, %v; want chrome", got, err)
++	}
++	// "random" landed on one with the share: kept.
++	if got, err := realityMLKEMFingerprint("random", firefox); err != nil || got != firefox {
++		t.Fatalf("random -> firefox gave %v, %v", got, err)
++	}
++	// A named fingerprint without the share stays an error.
++	if _, err := realityMLKEMFingerprint("edge", edge); err == nil {
++		t.Fatal("named edge without X25519MLKEM768 accepted")
++	}
++}
+diff --git a/component/tls/reality.go b/component/tls/reality.go
+index ff6a0a3..08f9f9e 100644
+--- a/component/tls/reality.go
++++ b/component/tls/reality.go
+@@ -48,14 +297,42 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
+ 			VerifyConnection:       verifier.VerifyConnection,
+ 		}
+ 
+-		uConn := utls.UClient(conn, uConfig, fingerprint)
+-		verifier.UConn = uConn
+-		err := uConn.BuildHandshakeState()
++		var uConn *utls.UConn
++		var err error
++		if pqHello != nil {
++			uConn, err = realityPQConn(conn, uConfig, *pqHello)
++		} else {
++			uConn = UClient(conn, uConfig, fingerprint) // knows chrome155 (0026)
++			err = uConn.BuildHandshakeState()
++		}
+ 		if err != nil {
+ 			return nil, err
+ 		}
++		verifier.UConn = uConn
++
++		// When the hybrid handshake is wanted (forced, or learned because the
++		// server rejected the classic one) and this fingerprint's utls parrot
++		// cannot offer the share: firefox and safari switch to their current
++		// browser hello (reality_pq_specs.go), which has it; any other family
++		// (ios, edge, random, ...) has no such hello and borrows chrome's.
++		if useMLKEM && !realityHasMLKEMShare(uConn) {
++			if hello, ok := realityPQHelloFor(fingerprint); ok && pqHello == nil {
++				log.Debugln("REALITY %v: %s fingerprint has no X25519MLKEM768 share, using %s", conn.RemoteAddr(), fingerprint.Client, hello.name)
++				pqHello = &hello
++				continue
++			}
++			// The whole ID is compared (core patch 0027): chrome120 and the
++			// other old chrome parrots share the Client name with chrome but
++			// have no hybrid share.
++			if fingerprint != HelloChrome155 {
++				log.Debugln("REALITY %v: %s fingerprint has no X25519MLKEM768 share, using chrome", conn.RemoteAddr(), fingerprint.Client)
++				fingerprint = HelloChrome155
++				pqHello = nil
++				continue
++			}
++		}
+ 
+-		if !realityConfig.SupportX25519MLKEM768 { // for X25519MLKEM768 does not work properly with the old reality server
++		if !useMLKEM { // for X25519MLKEM768 does not work properly with the old reality server
+ 			err = BuildRemovedX25519MLKEM768HandshakeState(uConn)
+ 			if err != nil {
+ 				return nil, err
+@@ -71,9 +348,10 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
+ 		binary.BigEndian.PutUint64(hello.SessionId, uint64(ntp.Now().Unix()))
+ 
+ 		copy(hello.SessionId[8:], realityConfig.ShortID[:])
+-		hello.SessionId[0] = 1
+-		hello.SessionId[1] = 8
+-		hello.SessionId[2] = 2
++		clientVersion := realityConfig.EffectiveClientVersion()
++		hello.SessionId[0] = clientVersion[0]
++		hello.SessionId[1] = clientVersion[1]
++		hello.SessionId[2] = clientVersion[2]
+ 
+ 		//log.Debugln("REALITY hello.sessionId[:16]: %v", hello.SessionId[:16])
+ 
+@@ -166,21 +445,18 @@ func realityClientFallback(uConn net.Conn, serverName string, fingerprint utls.C
+ 
+ type realityVerifier struct {
+ 	*utls.UConn
+-	serverName string
+-	authKey    []byte
+-	verified   bool
++	serverName    string
++	authKey       []byte
++	mldsa65Verify *mldsa.PublicKey
++	verified      bool
+ }
+ 
+ func (c *realityVerifier) VerifyConnection(state utls.ConnectionState) error {
+ 	log.Debugln("REALITY localAddr: %v is using X25519MLKEM768 for TLS' communication: %v", c.RemoteAddr(), c.HandshakeState.ServerHello.ServerShare.Group == utls.X25519MLKEM768)
+ 	certs := state.PeerCertificates
+-	if pub, ok := certs[0].PublicKey.(ed25519.PublicKey); ok {
+-		h := hmac.New(sha512.New, c.authKey)
+-		h.Write(pub)
+-		if bytes.Equal(h.Sum(nil), certs[0].Signature) {
+-			c.verified = true
+-			return nil
+-		}
++	if realityVerifyCertificate(certs[0], c.authKey, c.mldsa65Verify, c.HandshakeState.Hello.Raw, c.HandshakeState.ServerHello.Raw) {
++		c.verified = true
++		return nil
+ 	}
+ 	opts := x509.VerifyOptions{
+ 		DNSName:       c.serverName,
+diff --git a/component/tls/reality_client_version.go b/component/tls/reality_client_version.go
+new file mode 100644
+index 0000000..0971c09
+--- /dev/null
++++ b/component/tls/reality_client_version.go
+@@ -0,0 +1,45 @@
++package tls
++
++// ClashFest core patch 0004: per-proxy REALITY client version.
++//
++// Patch 0001 made the client version in the REALITY session id a process-wide
++// setting (RealityClientVersion, pushed from the app settings). A single
++// subscription can mix Xray servers with different minClientVer / maxClientVer
++// bounds, so reality-opts.client-version lets one proxy report its own
++// version. Empty keeps the global value, which is read at handshake time, so a
++// later SetRealityPolicy from the app still applies to every other proxy.
++
++import (
++	"fmt"
++	"strconv"
++	"strings"
++)
++
++// ParseRealityClientVersion parses an Xray-style "x.y.z" version into the
++// three session id bytes. Exactly three parts, each 0..255; anything else is
++// an error so a typo in a subscription fails config validation instead of
++// silently reporting 0.0.0.
++func ParseRealityClientVersion(version string) ([3]byte, error) {
++	var out [3]byte
++	parts := strings.Split(strings.TrimSpace(version), ".")
++	if len(parts) != len(out) {
++		return out, fmt.Errorf("invalid REALITY client version %q: want x.y.z", version)
++	}
++	for i, part := range parts {
++		n, err := strconv.ParseUint(part, 10, 8)
++		if err != nil {
++			return [3]byte{}, fmt.Errorf("invalid REALITY client version %q: want x.y.z with parts 0..255", version)
++		}
++		out[i] = byte(n)
++	}
++	return out, nil
++}
++
++// EffectiveClientVersion is the version this proxy reports: its own
++// client-version when set, otherwise the global RealityClientVersion.
++func (c *RealityConfig) EffectiveClientVersion() [3]byte {
++	if c != nil && c.ClientVersion != nil {
++		return *c.ClientVersion
++	}
++	return RealityClientVersion
++}
+diff --git a/component/tls/reality_client_version_test.go b/component/tls/reality_client_version_test.go
+new file mode 100644
+index 0000000..a10d3bb
+--- /dev/null
++++ b/component/tls/reality_client_version_test.go
+@@ -0,0 +1,56 @@
++package tls
++
++import "testing"
++
++func TestParseRealityClientVersion(t *testing.T) {
++	for _, tc := range []struct {
++		in   string
++		want [3]byte
++		ok   bool
++	}{
++		{"26.9.9", [3]byte{26, 9, 9}, true},
++		{" 1.8.2 ", [3]byte{1, 8, 2}, true},
++		{"255.0.255", [3]byte{255, 0, 255}, true},
++		{"", [3]byte{}, false},
++		{"26.9", [3]byte{}, false},
++		{"26.9.9.1", [3]byte{}, false},
++		{"26.x.9", [3]byte{}, false},
++		{"256.0.0", [3]byte{}, false},
++		{"-1.0.0", [3]byte{}, false},
++		{"v26.9.9", [3]byte{}, false},
++	} {
++		got, err := ParseRealityClientVersion(tc.in)
++		if (err == nil) != tc.ok || got != tc.want {
++			t.Errorf("ParseRealityClientVersion(%q) = %v, %v; want %v, ok=%v", tc.in, got, err, tc.want, tc.ok)
++		}
++	}
++}
++
++func TestRealityEffectiveClientVersion(t *testing.T) {
++	saved := RealityClientVersion
++	t.Cleanup(func() { RealityClientVersion = saved })
++
++	RealityClientVersion = [3]byte{25, 1, 1}
++	global := &RealityConfig{}
++	override := &RealityConfig{ClientVersion: &[3]byte{26, 9, 9}}
++
++	if got := global.EffectiveClientVersion(); got != [3]byte{25, 1, 1} {
++		t.Fatalf("no override: got %v, want the global version", got)
++	}
++	if got := override.EffectiveClientVersion(); got != [3]byte{26, 9, 9} {
++		t.Fatalf("override: got %v, want 26.9.9", got)
++	}
++
++	// The global value is read at handshake time: a later policy push from the
++	// app reaches proxies without an override and leaves overrides alone.
++	RealityClientVersion = [3]byte{24, 12, 31}
++	if got := global.EffectiveClientVersion(); got != [3]byte{24, 12, 31} {
++		t.Fatalf("global change not seen: got %v", got)
++	}
++	if got := override.EffectiveClientVersion(); got != [3]byte{26, 9, 9} {
++		t.Fatalf("global change leaked into the override: got %v", got)
++	}
++	if got := (*RealityConfig)(nil).EffectiveClientVersion(); got != [3]byte{24, 12, 31} {
++		t.Fatalf("nil config: got %v", got)
++	}
++}
+diff --git a/component/tls/reality_mldsa65.go b/component/tls/reality_mldsa65.go
+new file mode 100644
+index 0000000..d77f993
+--- /dev/null
++++ b/component/tls/reality_mldsa65.go
+@@ -0,0 +1,57 @@
++package tls
++
++// ClashFest core patch 0006: reality-opts.mldsa65-verify, the client side of
++// Xray's mldsa65Verify (share link `pqv`). Xray REALITY servers configured with
++// mldsa65Seed sign HMAC-SHA512(authKey, public key || ClientHello || ServerHello)
++// with ML-DSA-65 and put the signature in the first extension of their
++// temporary certificate; a client holding the public key can then tell the real
++// server from an active prober replaying its traffic. Ported from Citrus
++// commit 9c9b0856, without its X25519MLKEM768-by-default part.
++
++import (
++	"bytes"
++	"crypto/ed25519"
++	"crypto/hmac"
++	"crypto/sha512"
++	"crypto/x509"
++	"encoding/base64"
++	"errors"
++
++	"github.com/metacubex/mldsa"
++)
++
++// ParseRealityMldsa65Verify parses the base64url (unpadded) encoded ML-DSA-65
++// public key, the format of Xray's mldsa65Verify.
++func ParseRealityMldsa65Verify(publicKey string) (*mldsa.PublicKey, error) {
++	key, err := base64.RawURLEncoding.DecodeString(publicKey)
++	if err != nil || len(key) != mldsa.MLDSA65PublicKeySize {
++		return nil, errors.New("invalid REALITY ML-DSA-65 public key")
++	}
++	return mldsa.NewPublicKey(mldsa.MLDSA65(), key)
++}
++
++// realityVerifyCertificate reports whether cert is the temporary certificate of
++// the REALITY server holding authKey: its ed25519 "signature" is
++// HMAC-SHA512(authKey, public key). With mldsa65Verify the first extension must
++// also hold the ML-DSA-65 signature of
++// HMAC-SHA512(authKey, public key || client hello || server hello).
++func realityVerifyCertificate(cert *x509.Certificate, authKey []byte, mldsa65Verify *mldsa.PublicKey, clientHello, serverHello []byte) bool {
++	pub, ok := cert.PublicKey.(ed25519.PublicKey)
++	if !ok {
++		return false
++	}
++	h := hmac.New(sha512.New, authKey)
++	h.Write(pub)
++	if !bytes.Equal(h.Sum(nil), cert.Signature) {
++		return false
++	}
++	if mldsa65Verify == nil {
++		return true
++	}
++	if len(cert.Extensions) == 0 {
++		return false
++	}
++	h.Write(clientHello)
++	h.Write(serverHello)
++	return mldsa.Verify(mldsa65Verify, h.Sum(nil), cert.Extensions[0].Value, nil) == nil
++}
+diff --git a/component/tls/reality_mldsa65_test.go b/component/tls/reality_mldsa65_test.go
+new file mode 100644
+index 0000000..497c8db
+--- /dev/null
++++ b/component/tls/reality_mldsa65_test.go
+@@ -0,0 +1,141 @@
++package tls
++
++import (
++	"bytes"
++	"crypto/ed25519"
++	"crypto/hmac"
++	"crypto/rand"
++	"crypto/sha256"
++	"crypto/sha512"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/base64"
++	"encoding/hex"
++	"math/big"
++	"testing"
++
++	"github.com/metacubex/mldsa"
++)
++
++// TestRealityMldsa65Interop checks that github.com/metacubex/mldsa derives the
++// same ML-DSA-65 key from a seed and makes the same deterministic signature as
++// github.com/cloudflare/circl, which Xray uses. The hashes come from circl
++// v1.6.5 (Citrus component/tls/reality_test.go).
++func TestRealityMldsa65Interop(t *testing.T) {
++	seed := make([]byte, 32)
++	for i := range seed {
++		seed[i] = byte(i)
++	}
++	key, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), seed)
++	if err != nil {
++		t.Fatal(err)
++	}
++	publicKey := key.PublicKey().Bytes()
++	if hash := sha256.Sum256(publicKey); hex.EncodeToString(hash[:]) != "d666806e11cee19a7c989f7445f90dd419cf4d2d51db8c0fdb4c0f0a542238c9" {
++		t.Fatalf("public key differs from circl's: %x", hash)
++	}
++	signature, err := key.SignDeterministic([]byte("REALITY ML-DSA-65 interop vector"), &mldsa.Options{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if hash := sha256.Sum256(signature); hex.EncodeToString(hash[:]) != "7fe42e182bc582e0937d8a91773657bc1ca6b5342cb028c4e3cf461f42950599" {
++		t.Fatalf("signature differs from circl's: %x", hash)
++	}
++	verify, err := ParseRealityMldsa65Verify(base64.RawURLEncoding.EncodeToString(publicKey))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !verify.Equal(key.PublicKey()) {
++		t.Fatal("parsed public key differs")
++	}
++	if _, err = ParseRealityMldsa65Verify(base64.RawURLEncoding.EncodeToString(publicKey[1:])); err == nil {
++		t.Fatal("short public key accepted")
++	}
++	if _, err = ParseRealityMldsa65Verify(base64.StdEncoding.EncodeToString(publicKey)); err == nil {
++		t.Fatal("padded base64 accepted")
++	}
++}
++
++// realityTestCertificate makes the temporary certificate the way the Xray
++// REALITY server does: an ed25519 certificate whose signature is replaced with
++// HMAC-SHA512(authKey, public key) and, with a key, an extension at a fixed
++// location holding the ML-DSA-65 signature.
++func realityTestCertificate(t *testing.T, authKey []byte, mldsa65Key *mldsa.PrivateKey, clientHello, serverHello []byte) *x509.Certificate {
++	t.Helper()
++	template := x509.Certificate{SerialNumber: &big.Int{}}
++	if mldsa65Key != nil {
++		template.ExtraExtensions = []pkix.Extension{{Id: []int{0, 0}, Value: make([]byte, mldsa.MLDSA65SignatureSize)}}
++	}
++	_, ed25519Priv, err := ed25519.GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	cert, err := x509.CreateCertificate(rand.Reader, &template, &template, ed25519Priv.Public(), ed25519Priv)
++	if err != nil {
++		t.Fatal(err)
++	}
++	h := hmac.New(sha512.New, authKey)
++	h.Write(ed25519Priv[32:])
++	h.Sum(cert[:len(cert)-64])
++	if mldsa65Key != nil {
++		h.Write(clientHello)
++		h.Write(serverHello)
++		signature, err := mldsa65Key.SignDeterministic(h.Sum(nil), &mldsa.Options{})
++		if err != nil {
++			t.Fatal(err)
++		}
++		copy(cert[126:], signature)
++	}
++	parsed, err := x509.ParseCertificate(cert)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return parsed
++}
++
++func TestRealityVerifyCertificate(t *testing.T) {
++	authKey := make([]byte, 32)
++	_, _ = rand.Read(authKey)
++	clientHello, serverHello := []byte("client hello"), []byte("server hello")
++	seed := make([]byte, 32)
++	_, _ = rand.Read(seed)
++	key, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), seed)
++	if err != nil {
++		t.Fatal(err)
++	}
++	other, err := mldsa.GenerateKey(mldsa.MLDSA65())
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	cert := realityTestCertificate(t, authKey, nil, nil, nil)
++	if !realityVerifyCertificate(cert, authKey, nil, clientHello, serverHello) {
++		t.Fatal("REALITY certificate is not verified")
++	}
++	if realityVerifyCertificate(cert, make([]byte, 32), nil, clientHello, serverHello) {
++		t.Fatal("verified with a wrong auth key")
++	}
++	if realityVerifyCertificate(cert, authKey, key.PublicKey(), clientHello, serverHello) {
++		t.Fatal("certificate without ML-DSA-65 signature verified with mldsa65-verify")
++	}
++
++	cert = realityTestCertificate(t, authKey, key, clientHello, serverHello)
++	if !bytes.Equal(cert.Extensions[0].Value[:16], cert.Raw[126:126+16]) {
++		t.Fatal("unexpected ML-DSA-65 signature location")
++	}
++	if !realityVerifyCertificate(cert, authKey, key.PublicKey(), clientHello, serverHello) {
++		t.Fatal("ML-DSA-65 signature not verified")
++	}
++	if !realityVerifyCertificate(cert, authKey, nil, clientHello, serverHello) {
++		t.Fatal("signed certificate not verified without mldsa65-verify")
++	}
++	if realityVerifyCertificate(cert, authKey, other.PublicKey(), clientHello, serverHello) {
++		t.Fatal("verified with a wrong public key")
++	}
++	if realityVerifyCertificate(cert, authKey, key.PublicKey(), []byte("other client hello"), serverHello) {
++		t.Fatal("verified for another client hello")
++	}
++	if realityVerifyCertificate(cert, authKey, key.PublicKey(), clientHello, []byte("other server hello")) {
++		t.Fatal("verified for another server hello")
++	}
++}
+diff --git a/component/tls/reality_mlkem_fingerprint.go b/component/tls/reality_mlkem_fingerprint.go
+new file mode 100644
+index 0000000..36382f1
+--- /dev/null
++++ b/component/tls/reality_mlkem_fingerprint.go
+@@ -0,0 +1,30 @@
++package tls
++
++import (
++	utls "github.com/metacubex/utls"
++)
++
++// ClashFest core patch 0031: reality-opts.mlkem-client-fingerprint.
++// Adapted from Rerowros/veles (GPL-3.0), patch P7.
++
++// FingerprintSupportsX25519MLKEM768 reports whether the ClientHello of the
++// fingerprint carries the hybrid X25519MLKEM768 key share, which Xray 26.9.8+
++// requires in a REALITY handshake.
++func FingerprintSupportsX25519MLKEM768(id UClientHelloID) bool {
++	spec, err := fingerprintSpec(id)
++	if err != nil {
++		return false
++	}
++	for _, extension := range spec.Extensions {
++		keyShare, ok := extension.(*utls.KeyShareExtension)
++		if !ok {
++			continue
++		}
++		for _, share := range keyShare.KeyShares {
++			if share.Group == utls.X25519MLKEM768 {
++				return true
++			}
++		}
++	}
++	return false
++}
+diff --git a/component/tls/reality_mlkem_fingerprint_test.go b/component/tls/reality_mlkem_fingerprint_test.go
+new file mode 100644
+index 0000000..c6f0876
+--- /dev/null
++++ b/component/tls/reality_mlkem_fingerprint_test.go
+@@ -0,0 +1,108 @@
++package tls
++
++// ClashFest core patch 0031 tests, adapted from Rerowros/veles
++// component/tls/reality_veles_test.go (GPL-3.0).
++
++import (
++	"crypto/ecdh"
++	"crypto/rand"
++	"testing"
++)
++
++func TestFingerprintSupportsX25519MLKEM768(t *testing.T) {
++	for name, want := range map[string]bool{
++		"chrome":     true,
++		"chrome133":  true,
++		"chrome155":  true,
++		"firefox":    true,
++		"safari":     true,
++		"chrome120":  false,
++		"firefox120": false,
++		"safari16":   false,
++		"edge":       false,
++	} {
++		id, ok := GetFingerprint(name)
++		if !ok {
++			t.Fatalf("fingerprint %q not found", name)
++		}
++		if got := FingerprintSupportsX25519MLKEM768(id); got != want {
++			t.Errorf("%s: X25519MLKEM768 key share = %v, want %v", name, got, want)
++		}
++	}
++}
++
++// sameHelloShape reports whether two ClientHellos come from the same parrot:
++// the same cipher suites in the same order and the same extension set, GREASE
++// values aside (chrome shuffles its extensions).
++func sameHelloShape(t *testing.T, a, b []byte) bool {
++	t.Helper()
++	pa, pb := parseClientHello(t, a), parseClientHello(t, b)
++	return equalUint16s(ungreaseSuites(pa.cipherSuites), ungreaseSuites(pb.cipherSuites)) &&
++		equalUint16s(sortedIDs(pa.extensionIDs), sortedIDs(pb.extensionIDs))
++}
++
++// The mlkem-client-fingerprint goes on the wire for a hybrid handshake (forced
++// by the proxy or by policy On), and the configured fingerprint for a classic
++// one (policy Off).
++func TestRealityMLKEMFingerprintReachesClientHello(t *testing.T) {
++	key, err := ecdh.X25519().GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	chrome, _ := GetFingerprint("chrome")
++	firefox, _ := GetFingerprint("firefox")
++	firefoxRaw := buildRawClientHello(t, "firefox", "www.example.com")
++	chromeRaw := buildRawClientHello(t, "chrome", "www.example.com")
++	if sameHelloShape(t, firefoxRaw, chromeRaw) {
++		t.Fatal("test cannot tell firefox from chrome")
++	}
++	defer SetRealityMLKEMPolicy(RealityMLKEMAuto)
++
++	cases := []struct {
++		name   string
++		policy RealityMLKEMPolicy
++		force  bool
++		want   []byte
++		hybrid bool
++	}{
++		{"forced", RealityMLKEMAuto, true, firefoxRaw, true},
++		{"policy on", RealityMLKEMOn, false, firefoxRaw, true},
++		{"policy off", RealityMLKEMOff, false, chromeRaw, false},
++	}
++	for _, c := range cases {
++		SetRealityMLKEMPolicy(c.policy)
++		hello := captureRealityHello(t, chrome, &RealityConfig{
++			PublicKey:             key.PublicKey(),
++			SupportX25519MLKEM768: c.force,
++			MLKEMFingerprint:      &firefox,
++		})
++		if !sameHelloShape(t, hello.Raw, c.want) {
++			t.Errorf("%s: REALITY hello is not the expected parrot", c.name)
++		}
++		if _, ok := xrayAcceptsKeyShares(hello.KeyShares); ok != c.hybrid {
++			t.Errorf("%s: Xray 26.9.8+ key-share gate = %v, want %v", c.name, ok, c.hybrid)
++		}
++	}
++}
++
++// Without mlkem-client-fingerprint nothing changes: a hybrid handshake with
++// chrome stays chrome, and one with firefox120 still takes 0023's Firefox hello.
++func TestRealityMLKEMFingerprintUnsetKeepsSeries(t *testing.T) {
++	key, err := ecdh.X25519().GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	chrome, _ := GetFingerprint("chrome")
++	hello := captureRealityHello(t, chrome, &RealityConfig{PublicKey: key.PublicKey(), SupportX25519MLKEM768: true})
++	if !sameHelloShape(t, hello.Raw, buildRawClientHello(t, "chrome", "www.example.com")) {
++		t.Error("chrome without mlkem-client-fingerprint changed its hello")
++	}
++	firefox120, _ := GetFingerprint("firefox120")
++	hello = captureRealityHello(t, firefox120, &RealityConfig{PublicKey: key.PublicKey(), SupportX25519MLKEM768: true})
++	if !sameHelloShape(t, hello.Raw, buildRawClientHello(t, "firefox", "www.example.com")) {
++		t.Error("firefox120 hybrid handshake is not the current Firefox hello")
++	}
++	if _, ok := xrayAcceptsKeyShares(hello.KeyShares); !ok {
++		t.Error("firefox120 hybrid handshake fails the Xray key-share gate")
++	}
++}
+diff --git a/component/tls/reality_pq_specs.go b/component/tls/reality_pq_specs.go
+new file mode 100644
+index 0000000..f6a5140
+--- /dev/null
++++ b/component/tls/reality_pq_specs.go
+@@ -0,0 +1,46 @@
++package tls
++
++import (
++	"net"
++
++	utls "github.com/metacubex/utls"
++)
++
++// Current-browser ClientHellos for the REALITY handshakes that need the
++// X25519MLKEM768 key share (Xray 26.9.8+ forwards a hello without it to the
++// cover site). Since metacubex/utls v1.9.0-alpha.1 (mihomo v1.19.34) "firefox"
++// is Firefox 148 and "safari" is Safari 26.3, and both carry that share
++// themselves. A proxy pinned to an older parrot of those families (firefox120,
++// hellofirefox_105, safari16, ...) has none; for such a handshake it switches
++// to its family's current hello instead of borrowing chrome's, so the browser
++// family the user chose is kept.
++//
++// Until v1.19.34 this file carried the two parrots as ClientHelloSpec data
++// (from metacubex/utls branch v1.9.0-mod-meta a6a364a, identical to the
++// released ones, Firefox's X25519 share reusing the hybrid key included).
++
++type realityPQHello struct {
++	name string
++	id   utls.ClientHelloID
++}
++
++// realityPQHelloFor returns the post-quantum hello for a fingerprint family
++// whose current utls parrot offers X25519MLKEM768, or false when there is none.
++func realityPQHelloFor(fingerprint UClientHelloID) (realityPQHello, bool) {
++	switch fingerprint.Client {
++	case utls.HelloFirefox_Auto.Client:
++		return realityPQHello{name: "Firefox 160", id: HelloFirefox160}, true
++	case utls.HelloSafari_Auto.Client:
++		return realityPQHello{name: "Safari 26.3", id: utls.HelloSafari_26_3}, true
++	}
++	return realityPQHello{}, false
++}
++
++// realityPQConn builds the handshake state from a post-quantum hello.
++func realityPQConn(conn net.Conn, config *utls.Config, hello realityPQHello) (*utls.UConn, error) {
++	uConn := uClient(conn, config, hello.id)
++	if err := uConn.BuildHandshakeState(); err != nil {
++		return nil, err
++	}
++	return uConn, nil
++}
+diff --git a/component/tls/reality_pq_specs_test.go b/component/tls/reality_pq_specs_test.go
+new file mode 100644
+index 0000000..a2883de
+--- /dev/null
++++ b/component/tls/reality_pq_specs_test.go
+@@ -0,0 +1,155 @@
++package tls
++
++import (
++	"bytes"
++	"net"
++	"testing"
++
++	utls "github.com/metacubex/utls"
++)
++
++// xrayAcceptsKeyShares mirrors the key-share gate of XTLS/REALITY 8cdf7bf
++// (Xray 26.9.8+): exactly one X25519MLKEM768 share, an optional X25519 share
++// only after it, and the X25519 key the server will use for the auth key.
++func xrayAcceptsKeyShares(shares []utls.KeyShare) (x25519 []byte, ok bool) {
++	var peerPub, peerPub2 []byte
++	for _, ks := range shares {
++		if ks.Group == utls.X25519MLKEM768 && len(ks.Data) == 1184+32 {
++			if peerPub2 != nil {
++				return nil, false
++			}
++			peerPub2 = ks.Data[1184:]
++			continue
++		}
++		if ks.Group == utls.X25519 && len(ks.Data) == 32 {
++			if peerPub != nil {
++				return nil, false
++			}
++			peerPub = ks.Data
++			break
++		}
++	}
++	if peerPub2 == nil {
++		return nil, false
++	}
++	if peerPub == nil {
++		peerPub = peerPub2
++	}
++	return peerPub, true
++}
++
++func buildPQ(t *testing.T, fp UClientHelloID) *utls.UConn {
++	t.Helper()
++	hello, ok := realityPQHelloFor(fp)
++	if !ok {
++		t.Fatalf("%s: no post-quantum hello", fp.Client)
++	}
++	c1, c2 := net.Pipe()
++	t.Cleanup(func() { c1.Close(); c2.Close() })
++	uConn, err := realityPQConn(c1, &utls.Config{ServerName: "www.example.com", InsecureSkipVerify: true}, hello)
++	if err != nil {
++		t.Fatalf("%s: %v", hello.name, err)
++	}
++	return uConn
++}
++
++func TestRealityPQHelloPassesXrayGate(t *testing.T) {
++	for _, fp := range []UClientHelloID{utls.HelloFirefox_Auto, utls.HelloSafari_Auto} {
++		uConn := buildPQ(t, fp)
++		keys := uConn.HandshakeState.State13.KeyShareKeys
++		if keys == nil || keys.Mlkem == nil || keys.MlkemEcdhe == nil || keys.Ecdhe == nil {
++			t.Fatalf("%s: incomplete private keys %+v", fp.Client, keys)
++		}
++		x25519, ok := xrayAcceptsKeyShares(uConn.HandshakeState.Hello.KeyShares)
++		if !ok {
++			t.Fatalf("%s: hello would be forwarded to the cover site by Xray 26.9.8+", fp.Client)
++		}
++		// The REALITY auth key is computed from State13 Ecdhe on our side and
++		// from this share on the server's: they must be the same key.
++		if !bytes.Equal(x25519, keys.Ecdhe.PublicKey().Bytes()) {
++			t.Fatalf("%s: server-side X25519 share does not match the client's auth key", fp.Client)
++		}
++		if !realityHasMLKEMShare(uConn) {
++			t.Fatalf("%s: realityHasMLKEMShare = false", fp.Client)
++		}
++	}
++}
++
++func TestRealityPQFirefoxReusesX25519(t *testing.T) {
++	uConn := buildPQ(t, utls.HelloFirefox_Auto)
++	var hybrid, classic []byte
++	for _, ks := range uConn.HandshakeState.Hello.KeyShares {
++		switch ks.Group {
++		case utls.X25519MLKEM768:
++			hybrid = ks.Data
++		case utls.X25519:
++			classic = ks.Data
++		}
++	}
++	if len(hybrid) != 1184+32 || len(classic) != 32 || !bytes.Equal(hybrid[1184:], classic) {
++		t.Fatalf("Firefox sends one X25519 key in both shares; got hybrid %d bytes, classic %d bytes", len(hybrid), len(classic))
++	}
++	keys := uConn.HandshakeState.State13.KeyShareKeys
++	if keys.Ecdhe != keys.MlkemEcdhe {
++		t.Fatal("classical private key must be the hybrid one")
++	}
++}
++
++func TestRealityPQSafariKeepsSeparateKeys(t *testing.T) {
++	uConn := buildPQ(t, utls.HelloSafari_Auto)
++	var hybrid, classic []byte
++	for _, ks := range uConn.HandshakeState.Hello.KeyShares {
++		switch ks.Group {
++		case utls.X25519MLKEM768:
++			hybrid = ks.Data
++		case utls.X25519:
++			classic = ks.Data
++		}
++	}
++	if len(classic) != 32 || bytes.Equal(hybrid[1184:], classic) {
++		t.Fatal("Safari 26.3 keeps a separate X25519 key")
++	}
++}
++
++func TestRealityPQSpecsAreFreshPerHandshake(t *testing.T) {
++	a, b := buildPQ(t, utls.HelloFirefox_Auto), buildPQ(t, utls.HelloFirefox_Auto)
++	if bytes.Equal(a.HandshakeState.Hello.Raw, b.HandshakeState.Hello.Raw) {
++		t.Fatal("two handshakes produced the same hello")
++	}
++}
++
++func TestRealityPQHelloFromOldParrot(t *testing.T) {
++	// A pinned pre-quantum parrot of the family has no hybrid share; the hello it
++	// switches to does (and is the one "firefox" / "safari" send themselves).
++	for _, c := range []struct{ old, current UClientHelloID }{
++		{utls.HelloFirefox_120, HelloFirefox160},
++		{utls.HelloFirefox_105, HelloFirefox160},
++		{utls.HelloSafari_16_0, utls.HelloSafari_Auto},
++	} {
++		c1, c2 := net.Pipe()
++		old := utls.UClient(c1, &utls.Config{ServerName: "www.example.com", InsecureSkipVerify: true}, c.old)
++		if err := old.BuildHandshakeState(); err != nil {
++			t.Fatalf("%s/%s: %v", c.old.Client, c.old.Version, err)
++		}
++		c1.Close()
++		c2.Close()
++		if realityHasMLKEMShare(old) {
++			t.Fatalf("%s/%s already offers X25519MLKEM768", c.old.Client, c.old.Version)
++		}
++		hello, ok := realityPQHelloFor(c.old)
++		if !ok || hello.id != c.current {
++			t.Fatalf("%s/%s: post-quantum hello %+v, want %s/%s", c.old.Client, c.old.Version, hello.id, c.current.Client, c.current.Version)
++		}
++		if !realityHasMLKEMShare(buildPQ(t, c.old)) {
++			t.Fatalf("%s/%s: switched hello has no X25519MLKEM768 share", c.old.Client, c.old.Version)
++		}
++	}
++}
++
++func TestRealityPQHelloOnlyForOldParrots(t *testing.T) {
++	for _, fp := range []UClientHelloID{utls.HelloChrome_Auto, utls.HelloIOS_Auto, utls.HelloEdge_Auto, utls.HelloRandomized} {
++		if _, ok := realityPQHelloFor(fp); ok {
++			t.Errorf("%s must not get a post-quantum hello", fp.Client)
++		}
++	}
++}
+diff --git a/transport/vmess/tls.go b/transport/vmess/tls.go
+index 6bede7f..fa99455 100644
+--- a/transport/vmess/tls.go
++++ b/transport/vmess/tls.go
+@@ -111,7 +111,14 @@ func StreamTLSConn(ctx context.Context, conn net.Conn, cfg *TLSConfig) (net.Conn
+ 		return nil, err
+ 	}
+ 
+-	if clientFingerprint, ok := tlsC.GetFingerprint(cfg.ClientFingerprint); ok {
++	clientFingerprintName := cfg.ClientFingerprint
++	if cfg.Reality != nil && clientFingerprintName == "" {
++		// ClashFest core patch 0032 (from Rerowros/veles): REALITY needs uTLS,
++		// and Xray clients default to chrome; an unset client-fingerprint used
++		// to fail every dial below.
++		clientFingerprintName = "chrome"
++	}
++	if clientFingerprint, ok := tlsC.GetFingerprint(clientFingerprintName); ok {
+ 		if cfg.Reality != nil {
+ 			return tlsC.GetRealityConn(ctx, conn, clientFingerprint, tlsConfig.ServerName, cfg.Reality)
+ 		}
+diff --git a/transport/vmess/tls_reality_fingerprint_test.go b/transport/vmess/tls_reality_fingerprint_test.go
+new file mode 100644
+index 0000000..e7aa449
+--- /dev/null
++++ b/transport/vmess/tls_reality_fingerprint_test.go
+@@ -0,0 +1,101 @@
++package vmess
++
++// ClashFest core patch 0032: REALITY without client-fingerprint dials as chrome.
++
++import (
++	"context"
++	"crypto/ecdh"
++	"crypto/rand"
++	"encoding/binary"
++	"io"
++	"net"
++	"testing"
++	"time"
++
++	tlsC "github.com/metacubex/mihomo/component/tls"
++
++	utls "github.com/metacubex/utls"
++)
++
++// realityHelloFrom runs StreamTLSConn with REALITY over a pipe and returns the
++// ClientHello it sent, or the dial error when it sent none.
++func realityHelloFrom(t *testing.T, fingerprint string) (*utls.PubClientHelloMsg, error) {
++	t.Helper()
++	key, err := ecdh.X25519().GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	client, server := net.Pipe()
++	defer client.Close()
++	defer server.Close()
++	deadline := time.Now().Add(5 * time.Second)
++	_ = client.SetDeadline(deadline)
++	_ = server.SetDeadline(deadline)
++
++	dialErr := make(chan error, 1)
++	go func() {
++		_, err := StreamTLSConn(context.Background(), client, &TLSConfig{
++			Host:              "www.example.com",
++			ClientFingerprint: fingerprint,
++			Reality:           &tlsC.RealityConfig{PublicKey: key.PublicKey()},
++		})
++		_ = client.Close()
++		dialErr <- err
++	}()
++
++	header := make([]byte, 5)
++	if _, err := io.ReadFull(server, header); err != nil {
++		return nil, <-dialErr
++	}
++	body := make([]byte, int(binary.BigEndian.Uint16(header[3:5])))
++	if _, err := io.ReadFull(server, body); err != nil {
++		t.Fatalf("read ClientHello: %v", err)
++	}
++	_ = server.Close()
++	<-dialErr
++	hello := utls.UnmarshalClientHello(body)
++	if hello == nil {
++		t.Fatal("captured record is not a ClientHello")
++	}
++	return hello, nil
++}
++
++func TestRealityWithoutFingerprintUsesChrome(t *testing.T) {
++	hello, err := realityHelloFrom(t, "")
++	if err != nil {
++		t.Fatalf("REALITY without client-fingerprint: %v", err)
++	}
++	want, err := realityHelloFrom(t, "chrome")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(hello.SessionId) != 32 {
++		t.Fatalf("session id %d bytes, want a REALITY session id", len(hello.SessionId))
++	}
++	ungrease := func(suites []uint16) []uint16 {
++		out := make([]uint16, len(suites))
++		for i, suite := range suites {
++			if suite>>8 == suite&0xff && suite&0xf == 0xa {
++				suite = 0x0a0a
++			}
++			out[i] = suite
++		}
++		return out
++	}
++	got, exp := ungrease(hello.CipherSuites), ungrease(want.CipherSuites)
++	if len(got) != len(exp) || got[0] != 0x0a0a {
++		t.Fatalf("hello without client-fingerprint has cipher suites %x, chrome's are %x", got, exp)
++	}
++	for i := range got {
++		if got[i] != exp[i] {
++			t.Fatalf("hello without client-fingerprint has cipher suites %x, chrome's are %x", got, exp)
++		}
++	}
++}
++
++// An explicit "none" still means no uTLS, which REALITY cannot use.
++func TestRealityFingerprintNoneStillFails(t *testing.T) {
++	if _, err := realityHelloFrom(t, "none"); err == nil {
++		t.Fatal("REALITY with client-fingerprint none dialed")
++	}
++}

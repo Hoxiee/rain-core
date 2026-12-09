@@ -23,7 +23,7 @@
 
 - [README](README.md): profiles, versioning and the full patch catalog.
 - [CREDITS](CREDITS.md): provenance of every patch family.
-- [Patches](patches/): the numbered series, one concern per patch.
+- [Patches](patches/): the consolidated component series; the historical 152-patch series is at tag `series-152`, mapped in `consolidation.json`.
 - [Profiles](profiles/): the ordered patch lists.
 - [RainClash compatibility guide](https://github.com/Hoxiee/RainClash/blob/dev/docs/en/compatibility/README.md):
   supported Xray and sing-box surfaces and the real-peer laboratory.

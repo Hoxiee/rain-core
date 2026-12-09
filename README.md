@@ -5,8 +5,9 @@ Rain Core (rain-core) is the official patched [mihomo](https://github.com/MetaCu
 client for Android, Windows, macOS and Linux. It is a reviewable patch series that turns a clean
 mihomo checkout into the proxy engine the application ships, adding client-side Xray compatibility
 (VLESS REALITY, Vision, XHTTP, mux.cool), diagnostics and RainClash host integration. The upstream
-tree stays unmodified and every behaviour is a numbered patch that can be rebased or deleted on
-its own.
+tree stays unmodified and every behaviour is a component patch that can be rebased or deleted on
+its own. The active series is 40 patches consolidated from the historical 152-patch development
+series (tag `series-152`); `consolidation.json` maps each component back to its sources.
 
 | | |
 |---|---|
@@ -82,12 +83,12 @@ build-metadata item. A checkout without tags falls back to the commit hash.
 
 ```
 patches/
-  xray/                     core: client-side Xray compatibility
-  diagnostics/              core: probe and transfer diagnostics
+  core/                     mihomo v1.19.34 plus Xray compatibility and diagnostics
   flclash/                  FlClash host integration and feature.Android adaptation
-  rainclash/                 RainClash product layers, one concern per patch
+  rainclash/                RainClash product layers
+consolidation.json          historical component map: hashes, files and source claims
 profiles/
-  core.txt                  xray + diagnostics
+  core.txt                  core layer
   flclash.txt               core + flclash
   rainclash.txt             flclash + rainclash
 tool/
@@ -97,8 +98,10 @@ tool/
 base.env                    upstream pin
 ```
 
-Patch names keep the original ClashFest numbers for the Xray layer, so comments inside the code
-that say “ClashFest core patch 0027” still point at the right source.
+Each patch is a component, not a step in the development history: a fix belongs in the patch that
+owns the code. The historical series is kept at the annotated tag `series-152`; comments inside
+the code that say “ClashFest core patch 0027” still point at the donor number, and
+`consolidation.json` records which historical patches formed each current one.
 
 ## Apply
 
@@ -194,28 +197,28 @@ the documented errors, and the goroutine count must return to its pre-run baseli
 |---|---|
 | `core` | Xray compatibility, transport hardening and diagnostics |
 | `flclash` | core + FlClash host integration and feature.Android adaptation |
-| `rainclash` | flclash + RainClash product patches and xray/0065 |
+| `rainclash` | flclash + RainClash product layers |
 
 `core` is independently usable by any mihomo host. `flclash` keeps the FlClash contract. `rainclash`
 is what the RainClash application consumes.
 
 ## mux.cool
 
-`xray/0037` ports the client from Veles/Prizrak; `xray/0048` fixes the draining-carrier close
-deadlock. The hardening patches keep that port as the wire source and fix the transport around it:
+`core/0060` ports the client from Veles/Prizrak; `core/0061` fixes the draining-carrier close
+deadlock. The lifecycle patch keeps that port as the wire source and fixes the transport around it:
 
-| Patch | Concern |
+| Concern | Detail |
 |---|---|
-| `0049-muxcool-downlink-backpressure` | byte/frame-bounded per-session queues; a slow TCP consumer resets only its session with `ErrSessionOverflow`; UDP drops are counted; pooled buffers are released on overflow/reset/close; End never blocks the read loop |
-| `0050-muxcool-write-deadlines` | deadline-aware carrier write turn; 30 s whole-frame write timeout closes a stalled carrier; `WriteTo` honors its deadline across the turn and the physical write |
-| `0051-muxcool-pool-lifecycle` | the carrier dial belongs to the pool, not the caller; waiters of a failed dial share its error; exponential failure backoff; idle carriers of another pool are reclaimed under limiter pressure |
-| `0052-muxcool-xray-modes` | Xray aliases `concurrency`, `xudpConcurrency`, `xudpProxyUDP443`; TCP-only, UDP-only and Vision+XUDP-only modes; a no-pool block is ignored with a warning |
-| `0053-muxcool-diagnostics` | `Pool.Stats` / `MuxCool.Stats` counters without hot-path logging or a RainClash dependency |
-| `0054-muxcool-protocol-hardening` | server-initiated New is ignored; the uncontended write turn avoids a per-frame timer; fuzz targets, protocol edge tests and benchmarks |
-| `0055-muxcool-xray-interop` | real Xray-core interop suite, pinned and run in CI |
-| `0056-muxcool-expired-write-deadline` | an already-expired caller deadline is rejected after taking the write turn without closing the carrier |
-| `0057-muxcool-soak-fault-injection` | fault-injecting carrier (latency, jitter, token bucket, stalls, short/partial writes), deterministic TCP and UDP fault matrix, goroutine-leak check, opt-in soak; fixes a clean-EOF payload drop and a failed carrier still accepting sessions |
-| `0058-muxcool-dial-retry-contract` | the failed-dial tests follow the 0051 immediate first retry: the caller may observe the error or the transparent success, with exactly two dials, dial-failure stats matching the attempted dials and the limiter slot released |
+| Downlink backpressure | byte/frame-bounded per-session queues; a slow TCP consumer resets only its session with `ErrSessionOverflow`; UDP drops are counted; pooled buffers are released on overflow/reset/close; End never blocks the read loop |
+| Write deadlines | deadline-aware carrier write turn; 30 s whole-frame write timeout closes a stalled carrier; `WriteTo` honors its deadline across the turn and the physical write |
+| Pool lifecycle | the carrier dial belongs to the pool, not the caller; waiters of a failed dial share its error; exponential failure backoff; idle carriers of another pool are reclaimed under limiter pressure |
+| Xray modes | Xray aliases `concurrency`, `xudpConcurrency`, `xudpProxyUDP443`; TCP-only, UDP-only and Vision+XUDP-only modes; a no-pool block is ignored with a warning |
+| Diagnostics | `Pool.Stats` / `MuxCool.Stats` counters without hot-path logging or a RainClash dependency |
+| Protocol hardening | server-initiated New is ignored; the uncontended write turn avoids a per-frame timer; fuzz targets, protocol edge tests and benchmarks |
+| Xray interop | real Xray-core interop suite, pinned and run in CI |
+| Expired write deadline | an already-expired caller deadline is rejected after taking the write turn without closing the carrier |
+| Soak and fault injection | fault-injecting carrier (latency, jitter, token bucket, stalls, short/partial writes), deterministic TCP and UDP fault matrix, goroutine-leak check, opt-in soak; fixes a clean-EOF payload drop and a failed carrier still accepting sessions |
+| Dial retry contract | the failed-dial tests follow the pool's immediate first retry: the caller may observe the error or the transparent success, with exactly two dials, dial-failure stats matching the attempted dials and the limiter slot released |
 
 ### Compatibility
 
@@ -268,28 +271,20 @@ per byte). No hot path gained an allocation.
 
 ### RainClash layer
 
-The former `feat: support ReClash` commit is one concern per patch:
+The former `feat: support ReClash` commit is grouped by product area:
 
 | Patch | Concern |
 |---|---|
-| `0001-external-adapter-registry` | proxy types registered by the embedding application |
-| `0002-proxy-metadata` | annotations, route/endpoint fingerprints, route dependency, diversity |
-| `0003-dial-hooks` | dial policy, dial-result evidence, URL-test status |
-| `0004-provider-health-scheduling` | screen-off deferral and single-prover auto health checks |
-| `0005-flow-evidence` | ingress/route/dial evidence for failed connections |
-| `0006-connection-progress` | connection admission and first-progress notification |
-| `0007-policy-hooks` | metadata policy and mode-change hooks |
-| `0008-site-lock` | the host claims a connection before mode or rules and guards the actual outbound of a protected group |
-| `0009-direct-split` | an explicit DIRECT rule can use another proxy |
-| `0010-geo-digest` | skip a geo database body when the published digest matches |
-| `0011-listener-plumbing` | duplicate close removal and injectable TUN stack |
-| `0012-controller-serve-log` | log external-controller serve errors |
-| `0013-udp-443` | reject QUIC (UDP/443) per proxy or provider |
-| `0014-random-mlkem` | randomized/random ClientHellos always offer X25519MLKEM768; random no longer picks iOS |
-| `0015-fallback-urls` | mirror addresses for HTTP proxy and rule providers |
-| `0016-xhttp-h2-flow` | HTTP/2 downlink flow governor for XHTTP |
-| `0017-reality-password` | Xray's `reality-opts.password` alias for `public-key` |
-| `0018-ping-config` | real-download ping checks with sampling, without the smart group |
+| `rainclash/0010-adapter-integration` | external adapter registry, proxy metadata and dial hooks |
+| `rainclash/0020-connection-observability` | flow evidence, connection progress and dial failure notifications |
+| `rainclash/0030-traffic-policy` | policy hooks, site lock, direct split and UDP/443 rejection |
+| `rainclash/0040-terminal-egress` | terminal egress ownership and resource domains |
+| `rainclash/0041-dns-lifecycle` | DNS listener ownership, reload and shutdown |
+| `rainclash/0050-provider-health` | health-check scheduling, ping loop and admission |
+| `rainclash/0060-provider-fallback` | fallback mirrors, credentials and read budgets |
+| `rainclash/0070-xhttp-extensions` | HTTP/2 flow governor, session bounds and dial coalescing |
+| `rainclash/0080-product-config` | geo digest, listener plumbing, controller log, ML-KEM, REALITY password and ping config |
+| `rainclash/0081-outbound-config` | TrustTunnel QUIC, freedom metadata and WireGuard private config |
 
 ### Xray coverage
 
@@ -304,7 +299,7 @@ The former `feat: support ReClash` commit is one concern per patch:
   `?serverDescription=` after the remark, the full `fm` finalmask block for VLESS and Trojan
   (not just the fragment mask), Xray's `password` alias for the REALITY key, and Trojan REALITY
   links (`pbk`, `sid`, `pqv`). UDP masks are kept only for VLESS over XHTTP with `alpn: h3`.
-  `xray/0072` validates a pasted link before the Core sees it: REALITY needs a usable key and
+  `core/0120` validates a pasted link before the Core sees it: REALITY needs a usable key and
   `sid`/`pqv` shape, REALITY parameters without `security=reality` are rejected instead of
   ignored, unsupported transports (quic/kcp) are skipped rather than dialed as TCP, and the
   SS, TUIC, VMess and HTTP/SOCKS fields map to the keys the outbounds actually read.
@@ -315,7 +310,7 @@ The former `feat: support ReClash` commit is one concern per patch:
 - **protocol rules** — Xray's routing `protocol` matcher: `tls`, `http` and `quic` from the
   domain sniffers, `bittorrent` from TCP handshake, uTP and UDP tracker detection. The sniffer
   records the protocol before routing; the RainClash converter enables the sniffers a profile's
-  rules need. `xray/0073` classifies an HTTP request whose Host is an IP literal, and runs the
+  rules need. `core/0131` classifies an HTTP request whose Host is an IP literal, and runs the
   protocol-only pass for a pure-IP destination when `override-destination` is off.
 - **udp-443** — per-proxy and provider-override QUIC rejection.
 - **providers** — `fallback-urls` for HTTP proxy and rule providers.
@@ -344,7 +339,7 @@ Deliberately left out until they have a product reason and a tested integration:
 - proxy groups of type `chain` (ClashFest 0005);
 - Prizrak's `smart` group, QUIC parrots, mKCP and the server-side roles of mux.cool, finalmask,
   XDRIVE and REALITY. XHTTP `h2-flow` and `h2-flow-control` are already in the series
-  (`rainclash/0016`).
+  (`rainclash/0070`).
 
 They can be added as new layers without changing the base. The split `rainclash` layer also drops
 the former fork's comment-only edit to `component/process/process.go`; it had no behavior.
@@ -409,12 +404,13 @@ step, and let its own preparation step materialise the patched tree.
 
 The FlClash adaptation exists because FlClash replaces upstream's `cmfa` build-tag constant with
 `features.Android`; core keeps `features.CMFA`. If a host keeps `features.CMFA`, use the `core`
-profile and skip `flclash/0002`.
+profile; the `flclash` layer performs the replacement.
 
 ## Adding a patch
 
-- One concern per patch, numbered in the layer directory.
-- Core patches go in `xray/` or `diagnostics/` and must apply before any host layer.
+- One component per patch, numbered in the layer directory. A patch carries the finished
+  component, not the history of how it was fixed.
+- Core patches go in `core/` and must apply before any host layer.
 - Host patches go in `flclash/` or `rainclash/` and must apply after the profile they extend.
 - Keep the original code credit. Patches ported from ClashFest/Prizrak/Veles/Citrus/Xray keep
   their comments and SPDX headers; add the source commit to the patch header.
@@ -422,7 +418,9 @@ profile and skip `flclash/0002`.
 - Record the condition under which the patch is deleted (upstream fix, feature removed, or the
   consuming app no longer needs it).
 - Append the patch to the profile after the patches it depends on.
-- Do not renumber existing patches: external comments and commit messages refer to them.
+- Fix an existing component inside its patch. Add a patch only for a new component or an
+  independently reviewable contract; a temporary security follow-up is folded into its component
+  in the next batch and recorded in `consolidation.json`.
 
 ## When a patch stops applying
 
@@ -484,11 +482,12 @@ stock mihomo: the host layers deliberately change lifecycle and can change the s
 
 ## Composition audit
 
-[AUDIT.md](AUDIT.md) records RC-001–RC-018, the additional lifecycle and Vision fixes, commands,
+[AUDIT.md](AUDIT.md) records RC-001–RC-038, the additional lifecycle and Vision fixes, commands,
 source pins and the remaining stock-peer/platform limits. [provenance.toml](provenance.toml)
-records patch hashes, changed source files, the audited import revision and links to hardening
-patches. Comparison snapshots are pinned separately; an unrecorded historical donor revision
-remains unrecorded. Refresh patch metadata with `python3 tool/provenance.py --write` and check it
+records patch hashes, changed source files, the historical components of every consolidated patch
+and the audited import revision; [consolidation.json](consolidation.json) keeps the source claims
+and hashes of the 152 historical patches. Comparison snapshots are pinned separately; an
+unrecorded historical donor revision remains unrecorded. Refresh patch metadata with `python3 tool/provenance.py --write` and check it
 with `python3 tool/provenance.py --check`.
 
 The same bounded probes can be run against a disposable patched tree, pristine mihomo and

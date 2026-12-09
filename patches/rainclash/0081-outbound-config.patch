@@ -1,0 +1,38 @@
+TrustTunnel QUIC, freedom metadata and WireGuard private config
+
+Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
+
+diff --git a/adapter/outbound/freedom.go b/adapter/outbound/freedom.go
+index 6b55065..024c099 100644
+--- a/adapter/outbound/freedom.go
++++ b/adapter/outbound/freedom.go
+@@ -69,7 +69,7 @@ func (f *Freedom) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn
+ 	if f.sockopt != nil {
+ 		opts = append(opts, dialer.WithNetDialer(&net.Dialer{ControlContext: f.sockopt.Control}))
+ 	}
+-	c, err := dialer.DialContext(ctx, "tcp", metadata.RemoteAddress(), opts...)
++	c, err := dialer.DialContext(resolver.WithInitiator(ctx, resolver.InitiatorDirect), "tcp", metadata.RemoteAddress(), opts...)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -106,6 +106,7 @@ func NewFreedom(option FreedomOption) (*Freedom, error) {
+ 				Name:         option.Name,
+ 				Type:         C.Freedom,
+ 				ProviderName: option.ProviderName,
++				Diversity:    option.Diversity,
+ 				UDP:          true,
+ 				TFO:          option.TFO,
+ 				MPTCP:        option.MPTCP,
+diff --git a/adapter/outbound/wireguard.go b/adapter/outbound/wireguard.go
+index 54a671e..08355ff 100644
+--- a/adapter/outbound/wireguard.go
++++ b/adapter/outbound/wireguard.go
+@@ -580,7 +583,7 @@ func (w *WireGuard) init0(ctx context.Context) (err error) {
+ 	}()
+ 
+ 	if debug.Enabled {
+-		log.SingLogger.Trace(fmt.Sprintf("[WG](%s) created wireguard ipc conf: \n %s", w.option.Name, ipcConf))
++		log.SingLogger.Trace(fmt.Sprintf("[WG](%s) prepared peer configuration", w.option.Name))
+ 	}
+ 	err = wgDevice.IpcSet(ipcConf)
+ 	if err != nil {

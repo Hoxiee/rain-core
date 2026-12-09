@@ -1,0 +1,2863 @@
+XHTTP session, stream and handler lifecycle budgets
+
+Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
+
+diff --git a/transport/xhttp/admission_budget.go b/transport/xhttp/admission_budget.go
+new file mode 100644
+index 0000000..4b13d04
+--- /dev/null
++++ b/transport/xhttp/admission_budget.go
+@@ -0,0 +1,113 @@
++package xhttp
++
++import (
++	"math"
++	"strings"
++	"sync"
++)
++
++const (
++	defaultMaxBufferedBytes int64 = 64 << 20
++	defaultMaxRequests            = 4096
++)
++
++// admissionBudget bounds the resources one server handler admits. Counts are
++// per handler: a payload reservation is held while the payload is buffered by
++// an upload queue, and a request slot is held for the lifetime of a request.
++type admissionBudget struct {
++	mu sync.Mutex
++
++	maxBytes int64
++	buffered int64
++
++	maxRequests int
++	requests    int
++}
++
++func newAdmissionBudget(maxBytes int64, maxRequests int) *admissionBudget {
++	return &admissionBudget{
++		maxBytes:    maxBytes,
++		maxRequests: maxRequests,
++	}
++}
++
++// tryReservePayload reserves bytes without waiting. A caller that fails must
++// fail its request instead of blocking behind a full budget: a missing
++// sequence cannot arrive while every reservation waits for queue space.
++func (b *admissionBudget) tryReservePayload(bytes int64) bool {
++	if bytes < 0 {
++		return false
++	}
++	if bytes == 0 {
++		return true
++	}
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	if bytes > b.maxBytes-b.buffered {
++		return false
++	}
++	b.buffered += bytes
++	return true
++}
++
++func (b *admissionBudget) releasePayload(bytes int64) {
++	if bytes <= 0 {
++		return
++	}
++	b.mu.Lock()
++	b.buffered -= bytes
++	b.mu.Unlock()
++}
++
++func (b *admissionBudget) tryAcquireRequest() bool {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	if b.requests >= b.maxRequests {
++		return false
++	}
++	b.requests++
++	return true
++}
++
++func (b *admissionBudget) releaseRequest() {
++	b.mu.Lock()
++	if b.requests > 0 {
++		b.requests--
++	}
++	b.mu.Unlock()
++}
++
++// encodedPayloadLimit is base64.RawURLEncoding.EncodedLen(decoded), saturated
++// at math.MaxInt64 so a large configured payload cannot overflow an int.
++func encodedPayloadLimit(decoded int) int64 {
++	if decoded <= 0 {
++		return 0
++	}
++	n := int64(decoded)
++	groups := n / 3
++	tail := (n%3*8 + 5) / 6
++	if groups > (math.MaxInt64-tail)/4 {
++		return math.MaxInt64
++	}
++	return groups*4 + tail
++}
++
++// readLimit returns max+1, or math.MaxInt64 when max is already at the limit.
++func readLimit(max int) int64 {
++	n := int64(max)
++	if n < math.MaxInt64 {
++		return n + 1
++	}
++	return math.MaxInt64
++}
++
++// appendEncodedChunk appends a base64 chunk while keeping the accumulated
++// encoded bytes at or below limit. It reports false before exceeding limit.
++func appendEncodedChunk(b *strings.Builder, total *int64, chunk string, limit int64) bool {
++	if int64(len(chunk)) > limit-*total {
++		return false
++	}
++	*total += int64(len(chunk))
++	b.WriteString(chunk)
++	return true
++}
+diff --git a/transport/xhttp/admission_budget_test.go b/transport/xhttp/admission_budget_test.go
+new file mode 100644
+index 0000000..0c56510
+--- /dev/null
++++ b/transport/xhttp/admission_budget_test.go
+@@ -0,0 +1,552 @@
++package xhttp
++
++import (
++	"context"
++	"encoding/base64"
++	"io"
++	"math"
++	"net"
++	"strconv"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"github.com/metacubex/http"
++	"github.com/metacubex/http/httptest"
++	"github.com/stretchr/testify/require"
++)
++
++type countedBody struct {
++	reader *strings.Reader
++	reads  atomic.Int32
++}
++
++func (b *countedBody) Read(p []byte) (int, error) {
++	b.reads.Add(1)
++	return b.reader.Read(p)
++}
++
++func (b *countedBody) Close() error { return nil }
++
++func newBudgetTestHandler(t *testing.T, opt ServerOption) *requestHandler {
++	t.Helper()
++	if opt.ConnHandler == nil {
++		opt.ConnHandler = func(conn net.Conn) { _ = conn.Close() }
++	}
++	if opt.Config.XPaddingBytes == "" {
++		opt.Config.XPaddingBytes = "1"
++	}
++	handler, err := NewServerHandler(opt)
++	require.NoError(t, err)
++	return handler.(*requestHandler)
++}
++
++func newBudgetTestRequest(method, target, body string) *http.Request {
++	req := httptest.NewRequest(method, target, strings.NewReader(body))
++	req.Header.Set("Referer", "http://example.test/?x_padding=X")
++	return req
++}
++
++func waitRequestSlots(t *testing.T, h *requestHandler, want int) {
++	t.Helper()
++	require.Eventually(t, func() bool {
++		h.admission.mu.Lock()
++		defer h.admission.mu.Unlock()
++		return h.admission.requests == want
++	}, 5*time.Second, time.Millisecond)
++}
++
++func TestAdmissionBudgetConcurrentReservations(t *testing.T) {
++	budget := newAdmissionBudget(100, 8)
++	const payload = 10
++	var active, maxActive, reserved atomic.Int32
++	var wg sync.WaitGroup
++	start := make(chan struct{})
++	for range 64 {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			<-start
++			if !budget.tryReservePayload(payload) {
++				return
++			}
++			reserved.Add(1)
++			n := active.Add(1)
++			for {
++				observed := maxActive.Load()
++				if n <= observed || maxActive.CompareAndSwap(observed, n) {
++					break
++				}
++			}
++			time.Sleep(time.Millisecond)
++			active.Add(-1)
++			budget.releasePayload(payload)
++		}()
++	}
++	close(start)
++	wg.Wait()
++
++	require.Positive(t, reserved.Load())
++	require.LessOrEqual(t, int(maxActive.Load()), 10)
++	budget.mu.Lock()
++	require.Zero(t, budget.buffered)
++	budget.mu.Unlock()
++
++	var requestActive, requestMax atomic.Int32
++	for range 32 {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			if !budget.tryAcquireRequest() {
++				return
++			}
++			n := requestActive.Add(1)
++			for {
++				observed := requestMax.Load()
++				if n <= observed || requestMax.CompareAndSwap(observed, n) {
++					break
++				}
++			}
++			time.Sleep(time.Millisecond)
++			requestActive.Add(-1)
++			budget.releaseRequest()
++		}()
++	}
++	wg.Wait()
++	require.LessOrEqual(t, int(requestMax.Load()), 8)
++	budget.mu.Lock()
++	require.Zero(t, budget.requests)
++	budget.mu.Unlock()
++}
++
++func TestAdmissionBudgetReservationAndSlotLimits(t *testing.T) {
++	budget := newAdmissionBudget(100, 2)
++	require.True(t, budget.tryReservePayload(60))
++	require.True(t, budget.tryReservePayload(40))
++	require.False(t, budget.tryReservePayload(1))
++	require.False(t, budget.tryReservePayload(-1))
++	budget.releasePayload(60)
++	require.True(t, budget.tryReservePayload(1))
++
++	require.True(t, budget.tryAcquireRequest())
++	require.True(t, budget.tryAcquireRequest())
++	require.False(t, budget.tryAcquireRequest())
++	budget.releaseRequest()
++	require.True(t, budget.tryAcquireRequest())
++	budget.releaseRequest()
++	budget.releaseRequest()
++	budget.releaseRequest() // extra release must not underflow
++	require.True(t, budget.tryAcquireRequest())
++	budget.releaseRequest()
++}
++
++func TestServerHandlerAdmissionOptions(t *testing.T) {
++	if _, err := NewServerHandler(ServerOption{MaxBufferedBytes: -1}); err == nil {
++		t.Fatal("negative max buffered bytes accepted")
++	}
++	if _, err := NewServerHandler(ServerOption{MaxRequests: -1}); err == nil {
++		t.Fatal("negative max requests accepted")
++	}
++	if _, err := NewServerHandler(ServerOption{
++		MaxBufferedBytes: 4,
++		Config:           Config{ScMaxEachPostBytes: "5"},
++	}); err == nil {
++		t.Fatal("single packet larger than the budget accepted")
++	}
++
++	h := newBudgetTestHandler(t, ServerOption{})
++	require.Equal(t, defaultMaxBufferedBytes, h.admission.maxBytes)
++	require.Equal(t, defaultMaxRequests, h.admission.maxRequests)
++
++	// A huge configured budget and packet must not overflow int conversions.
++	large := strconv.Itoa(math.MaxInt)
++	h = newBudgetTestHandler(t, ServerOption{
++		MaxBufferedBytes: math.MaxInt64,
++		Config:           Config{ScMaxEachPostBytes: large},
++	})
++	require.Positive(t, encodedPayloadLimit(math.MaxInt))
++	require.GreaterOrEqual(t, encodedPayloadLimit(math.MaxInt), int64(math.MaxInt))
++	require.Positive(t, h.admission.maxBytes)
++}
++
++func TestUploadQueueReleasesPayloadReservation(t *testing.T) {
++	t.Run("consumption", func(t *testing.T) {
++		q := NewUploadQueue(1)
++		defer q.Close()
++		var released atomic.Int32
++		require.NoError(t, q.Push(Packet{Seq: 0, Payload: []byte("abcdef"), release: func() { released.Add(1) }}))
++		buf := make([]byte, 2)
++		n, err := q.Read(buf)
++		require.NoError(t, err)
++		require.Equal(t, 2, n)
++		require.Zero(t, released.Load(), "partial read must keep the reservation")
++		n, err = q.Read(make([]byte, 8))
++		require.NoError(t, err)
++		require.Equal(t, 4, n)
++		require.Equal(t, int32(1), released.Load())
++		require.NoError(t, q.Close())
++		_, err = q.Read(buf)
++		require.ErrorIs(t, err, io.EOF)
++		require.Equal(t, int32(1), released.Load(), "release must happen exactly once")
++	})
++
++	t.Run("graceful close", func(t *testing.T) {
++		q := NewUploadQueue(1)
++		var released atomic.Int32
++		require.NoError(t, q.Push(Packet{Seq: 0, Payload: []byte("grace"), release: func() { released.Add(1) }}))
++		require.NoError(t, q.Close())
++		require.Zero(t, released.Load(), "graceful close retains accepted payloads")
++		data, err := io.ReadAll(q)
++		require.NoError(t, err)
++		require.Equal(t, "grace", string(data))
++		require.Equal(t, int32(1), released.Load())
++	})
++
++	t.Run("abort pending and partial", func(t *testing.T) {
++		q := NewUploadQueue(2)
++		var first, second atomic.Int32
++		require.NoError(t, q.Push(Packet{Seq: 0, Payload: []byte("first"), release: func() { first.Add(1) }}))
++		require.NoError(t, q.Push(Packet{Seq: 1, Payload: []byte("second"), release: func() { second.Add(1) }}))
++		_, err := q.Read([]byte("x"))
++		require.NoError(t, err)
++		require.Zero(t, first.Load())
++		require.NoError(t, q.Abort())
++		require.Equal(t, int32(1), first.Load())
++		require.Equal(t, int32(1), second.Load())
++		require.Empty(t, q.packets)
++		require.Nil(t, q.buf)
++		require.NoError(t, q.Abort())
++		require.Equal(t, int32(1), first.Load())
++		require.Equal(t, int32(1), second.Load())
++	})
++
++	t.Run("abort after graceful close", func(t *testing.T) {
++		q := NewUploadQueue(2)
++		var first, second atomic.Int32
++		require.NoError(t, q.Push(Packet{Seq: 0, Payload: []byte("ab"), release: func() { first.Add(1) }}))
++		require.NoError(t, q.Push(Packet{Seq: 1, Payload: []byte("cd"), release: func() { second.Add(1) }}))
++		_, err := q.Read([]byte("x"))
++		require.NoError(t, err)
++		require.NoError(t, q.Close())
++		require.Zero(t, first.Load())
++		require.Zero(t, second.Load())
++		require.NoError(t, q.Abort())
++		require.Equal(t, int32(1), first.Load())
++		require.Equal(t, int32(1), second.Load())
++	})
++
++	t.Run("replay and duplicate", func(t *testing.T) {
++		q := NewUploadQueue(1)
++		defer q.Close()
++		var original, duplicate, replay atomic.Int32
++		require.NoError(t, q.Push(Packet{Seq: 0, Payload: []byte("a"), release: func() { original.Add(1) }}))
++		require.NoError(t, q.Push(Packet{Seq: 0, Payload: []byte("b"), release: func() { duplicate.Add(1) }}))
++		require.Equal(t, int32(1), duplicate.Load())
++		_, err := q.Read([]byte("x"))
++		require.NoError(t, err)
++		require.Equal(t, int32(1), original.Load())
++		require.NoError(t, q.Push(Packet{Seq: 0, Payload: []byte("c"), release: func() { replay.Add(1) }}))
++		require.Equal(t, int32(1), replay.Load())
++	})
++
++	t.Run("zero length", func(t *testing.T) {
++		q := NewUploadQueue(1)
++		defer q.Close()
++		var released atomic.Int32
++		require.NoError(t, q.Push(Packet{Seq: 0, Payload: nil, release: func() { released.Add(1) }}))
++		require.NoError(t, q.Push(Packet{Seq: 1, Payload: []byte("x")}))
++		buf := make([]byte, 1)
++		n, err := q.Read(buf)
++		require.NoError(t, err)
++		require.Equal(t, 1, n)
++		require.Equal(t, int32(1), released.Load())
++	})
++}
++
++func TestUploadQueueReleasesCancelledAndAbortedPushes(t *testing.T) {
++	t.Run("cancel while blocked", func(t *testing.T) {
++		synctest.Test(t, func(t *testing.T) {
++			q := NewUploadQueue(1)
++			require.NoError(t, q.Push(Packet{Seq: 1, Payload: []byte("b")}))
++			require.NoError(t, q.Push(Packet{Seq: 2, Payload: []byte("c")}))
++			var released atomic.Int32
++			ctx, cancel := context.WithCancel(context.Background())
++			result := make(chan error, 1)
++			go func() {
++				result <- q.PushContext(ctx, Packet{
++					Seq: 3, Payload: []byte("d"),
++					release: func() { released.Add(1) },
++				})
++			}()
++			synctest.Wait()
++			select {
++			case err := <-result:
++				t.Fatalf("queue must stay full: %v", err)
++			default:
++			}
++			require.Zero(t, released.Load())
++			cancel()
++			require.ErrorIs(t, <-result, context.Canceled)
++			require.Equal(t, int32(1), released.Load())
++			require.NoError(t, q.Close())
++		})
++	})
++
++	t.Run("abort while blocked", func(t *testing.T) {
++		synctest.Test(t, func(t *testing.T) {
++			q := NewUploadQueue(1)
++			require.NoError(t, q.Push(Packet{Seq: 1, Payload: []byte("b")}))
++			require.NoError(t, q.Push(Packet{Seq: 2, Payload: []byte("c")}))
++			var released atomic.Int32
++			result := make(chan error, 1)
++			go func() {
++				result <- q.PushContext(context.Background(), Packet{
++					Seq: 3, Payload: []byte("d"),
++					release: func() { released.Add(1) },
++				})
++			}()
++			synctest.Wait()
++			require.NoError(t, q.Abort())
++			require.ErrorIs(t, <-result, io.ErrClosedPipe)
++			require.Equal(t, int32(1), released.Load())
++		})
++	})
++}
++
++func TestPacketUpOversizedEncodedPayload(t *testing.T) {
++	for _, tc := range []struct {
++		name      string
++		placement string
++		add       func(*http.Request)
++	}{
++		{
++			name: "header", placement: PlacementHeader,
++			add: func(req *http.Request) {
++				req.Header.Set("X-Data-0", "!!!!!!!!!") // 9 > EncodedLen(4)=8, invalid base64
++			},
++		},
++		{
++			name: "cookie", placement: PlacementCookie,
++			add: func(req *http.Request) {
++				req.AddCookie(&http.Cookie{Name: "x_data_0", Value: "!!!!!!!!!"})
++			},
++		},
++		{
++			name: "header decoded bound", placement: PlacementHeader,
++			add: func(req *http.Request) {
++				req.Header.Set("X-Data-0", "AAAAAAAA") // 8 encoded bytes decode to 6 > 4
++			},
++		},
++		{
++			name: "cookie decoded bound", placement: PlacementCookie,
++			add: func(req *http.Request) {
++				req.AddCookie(&http.Cookie{Name: "x_data_0", Value: "AAAAAAAA"})
++			},
++		},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			h := newBudgetTestHandler(t, ServerOption{Config: Config{
++				Path: "/a", Mode: "packet-up", ScMaxEachPostBytes: "4",
++				UplinkDataPlacement: tc.placement,
++			}})
++			req := newBudgetTestRequest(http.MethodPost, "http://example.test/a/session/0", "")
++			tc.add(req)
++			rec := httptest.NewRecorder()
++			h.ServeHTTP(rec, req)
++			require.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
++			require.Empty(t, h.sessions)
++		})
++	}
++}
++
++func TestPacketUpAutoPlacementCombinedDecodedBound(t *testing.T) {
++	h := newBudgetTestHandler(t, ServerOption{Config: Config{
++		Path: "/a", Mode: "packet-up", ScMaxEachPostBytes: "4",
++		UplinkDataPlacement: PlacementAuto,
++	}})
++	req := newBudgetTestRequest(http.MethodPost, "http://example.test/a/session/0", "")
++	req.Header.Set("X-Data-0", "AAAA") // 3 decoded bytes
++	req.AddCookie(&http.Cookie{Name: "x_data_0", Value: "AAAA"})
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, req)
++	require.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
++	require.Empty(t, h.sessions)
++}
++
++func TestPacketUpPayloadBudgetRejectsBeforeBodyRead(t *testing.T) {
++	config := Config{Path: "/a", Mode: "packet-up", ScMaxEachPostBytes: "100"}
++	h := newBudgetTestHandler(t, ServerOption{Config: config, MaxBufferedBytes: 100})
++
++	first := newBudgetTestRequest(http.MethodPost, "http://example.test/a/session/0", strings.Repeat("x", 100))
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, first)
++	require.Equal(t, http.StatusOK, rec.Code)
++
++	body := &countedBody{reader: strings.NewReader("y")}
++	second := newBudgetTestRequest(http.MethodPost, "http://example.test/a/session/1", "")
++	second.Body = body
++	second.ContentLength = 1
++	rec = httptest.NewRecorder()
++	h.ServeHTTP(rec, second)
++	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
++	require.Zero(t, body.reads.Load(), "over-budget request read its body")
++
++	// A different handler has its own budget.
++	other := newBudgetTestHandler(t, ServerOption{Config: config, MaxBufferedBytes: 100})
++	rec = httptest.NewRecorder()
++	other.ServeHTTP(rec, newBudgetTestRequest(http.MethodPost, "http://example.test/a/session/0", "z"))
++	require.Equal(t, http.StatusOK, rec.Code)
++
++	// Consumption releases the reservation, so the missing packet no longer
++	// starves behind a full handler budget.
++	session := h.getSession("session")
++	require.NotNil(t, session)
++	n, err := session.uploadQueue.Read(make([]byte, 16))
++	require.NoError(t, err)
++	require.Equal(t, 16, n)
++	h.admission.mu.Lock()
++	require.EqualValues(t, 100, h.admission.buffered, "partial reads retain the backing allocation")
++	h.admission.mu.Unlock()
++	n, err = session.uploadQueue.Read(make([]byte, 100))
++	require.NoError(t, err)
++	require.Equal(t, 84, n)
++	h.admission.mu.Lock()
++	require.Zero(t, h.admission.buffered)
++	h.admission.mu.Unlock()
++
++	rec = httptest.NewRecorder()
++	h.ServeHTTP(rec, newBudgetTestRequest(http.MethodPost, "http://example.test/a/session/1", "retry"))
++	require.Equal(t, http.StatusOK, rec.Code)
++}
++
++func TestPacketUpSmallPayloadShrinksReservation(t *testing.T) {
++	h := newBudgetTestHandler(t, ServerOption{
++		Config:           Config{Path: "/a", Mode: "packet-up", ScMaxEachPostBytes: "100"},
++		MaxBufferedBytes: 200,
++	})
++	for i := range 5 {
++		rec := httptest.NewRecorder()
++		h.ServeHTTP(rec, newBudgetTestRequest(http.MethodPost,
++			"http://example.test/a/session/"+strconv.Itoa(i), "x"))
++		require.Equal(t, http.StatusOK, rec.Code)
++		h.admission.mu.Lock()
++		buffered := h.admission.buffered
++		h.admission.mu.Unlock()
++		require.EqualValues(t, i+1, buffered)
++	}
++	session := h.getSession("session")
++	require.NotNil(t, session)
++	require.NoError(t, session.uploadQueue.Abort())
++	h.admission.mu.Lock()
++	buffered := h.admission.buffered
++	h.admission.mu.Unlock()
++	require.Zero(t, buffered)
++}
++
++func TestPacketUpDeclaredLengthIsEnforced(t *testing.T) {
++	for _, length := range []int64{0, 1, -1} {
++		t.Run(strconv.FormatInt(length, 10), func(t *testing.T) {
++			h := newBudgetTestHandler(t, ServerOption{
++				Config:           Config{Path: "/a", Mode: "packet-up", ScMaxEachPostBytes: "100"},
++				MaxBufferedBytes: 100,
++			})
++			req := newBudgetTestRequest(http.MethodPost, "http://example.test/a/session/0", "")
++			req.Body = &countedBody{reader: strings.NewReader(strings.Repeat("x", 101))}
++			req.ContentLength = length
++			rec := httptest.NewRecorder()
++			h.ServeHTTP(rec, req)
++			require.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
++			require.Empty(t, h.sessions)
++			h.admission.mu.Lock()
++			buffered := h.admission.buffered
++			h.admission.mu.Unlock()
++			require.Zero(t, buffered)
++		})
++	}
++}
++
++func TestRequestSaturationRejectsBeforeBodyRead(t *testing.T) {
++	h := newBudgetTestHandler(t, ServerOption{
++		Config:      Config{Path: "/a", Mode: "packet-up", ScMaxEachPostBytes: "100"},
++		MaxRequests: 1,
++	})
++	require.True(t, h.admission.tryAcquireRequest())
++	defer h.admission.releaseRequest()
++
++	body := &countedBody{reader: strings.NewReader("x")}
++	req := newBudgetTestRequest(http.MethodPost, "http://example.test/a/session/0", "")
++	req.Body = body
++	req.ContentLength = 1
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, req)
++	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
++	require.Zero(t, body.reads.Load(), "saturated request read its body")
++	require.Empty(t, h.sessions)
++}
++
++func TestRequestSlotsReleasedForAllModes(t *testing.T) {
++	cases := []struct {
++		name, mode, method, target, secondTarget string
++		blocking                                 bool
++	}{
++		{"packet-up", "packet-up", http.MethodPost, "http://example.test/a/session/0", "", false},
++		{"stream-up", "stream-up", http.MethodPost, "http://example.test/a/session", "http://example.test/a/session2", true},
++		{"stream-one", "stream-one", http.MethodPost, "http://example.test/a/", "http://example.test/a/", true},
++		{"download", "packet-up", http.MethodGet, "http://example.test/a/session", "http://example.test/a/session2", true},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			h := newBudgetTestHandler(t, ServerOption{
++				Config:      Config{Path: "/a", Mode: tc.mode, ScMaxEachPostBytes: "100"},
++				MaxRequests: 1,
++				ConnHandler: func(net.Conn) {},
++			})
++			if !tc.blocking {
++				rec := httptest.NewRecorder()
++				h.ServeHTTP(rec, newBudgetTestRequest(tc.method, tc.target, "x"))
++				require.Equal(t, http.StatusOK, rec.Code)
++				waitRequestSlots(t, h, 0)
++				return
++			}
++
++			ctx, cancel := context.WithCancel(context.Background())
++			req := newBudgetTestRequest(tc.method, tc.target, "").WithContext(ctx)
++			rec := httptest.NewRecorder()
++			done := make(chan struct{})
++			go func() {
++				h.ServeHTTP(rec, req)
++				close(done)
++			}()
++			waitRequestSlots(t, h, 1)
++			cancel()
++			select {
++			case <-done:
++			case <-time.After(5 * time.Second):
++				t.Fatal("request did not return after cancellation")
++			}
++			waitRequestSlots(t, h, 0)
++
++			// The same handler admits a request again after release.
++			ctx, cancel = context.WithCancel(context.Background())
++			req = newBudgetTestRequest(tc.method, tc.secondTarget, "").WithContext(ctx)
++			done = make(chan struct{})
++			go func() {
++				h.ServeHTTP(rec, req)
++				close(done)
++			}()
++			waitRequestSlots(t, h, 1)
++			cancel()
++			<-done
++			waitRequestSlots(t, h, 0)
++		})
++	}
++}
++
++func TestEncodedPayloadLimitMatchesRawBase64(t *testing.T) {
++	for n := 0; n < 100; n++ {
++		require.Equal(t, int64(base64.RawURLEncoding.EncodedLen(n)), encodedPayloadLimit(n))
++	}
++}
+diff --git a/transport/xhttp/client.go b/transport/xhttp/client.go
+index d34f64c..20e4c07 100644
+--- a/transport/xhttp/client.go
++++ b/transport/xhttp/client.go
+@@ -8,8 +8,10 @@ import (
+ 	"io"
+ 	"net"
+ 	"net/url"
++	"os"
+ 	"strconv"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/metacubex/mihomo/common/contextutils"
+@@ -115,44 +268,107 @@ func (c *PacketUpWriter) write(b []byte) (int, error) {
+ 
+ 	req, err := http.NewRequestWithContext(c.ctx, c.cfg.GetNormalizedUplinkHTTPMethod(), u.String(), nil)
+ 	if err != nil {
+-		return 0, err
++		return nil, err
+ 	}
+ 
+ 	seqStr := strconv.FormatUint(c.seq, 10)
+ 	c.seq++
+ 
+ 	if err := c.cfg.FillPacketRequest(req, c.sessionID, seqStr, b); err != nil {
+-		return 0, err
++		return nil, err
+ 	}
+ 	req.Host = c.cfg.Host
++	return req, nil
++}
+ 
++func (c *PacketUpWriter) roundTrip(req *http.Request) error {
+ 	resp, err := c.transport.RoundTrip(req)
+ 	if err != nil {
+-		return 0, err
++		return err
+ 	}
+ 	defer resp.Body.Close()
+-	_, _ = io.Copy(io.Discard, resp.Body)
++	_, bodyErr := io.Copy(io.Discard, resp.Body)
+ 
+ 	if resp.StatusCode != http.StatusOK {
+-		return 0, fmt.Errorf("xhttp packet-up bad status: %s", resp.Status)
++		return fmt.Errorf("xhttp packet-up bad status: %s", resp.Status)
+ 	}
+ 
+-	return len(b), nil
++	if bodyErr != nil {
++		return fmt.Errorf("xhttp packet-up response body: %w", bodyErr)
++	}
++	return nil
+ }
+ 
+ func (c *PacketUpWriter) Close() error {
+-	ch := make(chan struct{})
+-	go func() { // flush in the background
+-		defer close(ch)
+-		c.flush()
+-	}()
+-	select {
+-	case <-ch:
+-	case <-time.After(time.Second):
++	c.closeOnce.Do(func() {
++		c.closing.Store(true)
++		finished := make(chan struct{})
++		go func() {
++			defer close(finished)
++			c.flush()
++			c.uploads.Wait()
++		}()
++		timer := time.NewTimer(uploadGracePeriod)
++		defer timer.Stop()
++		select {
++		case <-finished:
++		case <-c.ctx.Done():
++			c.closeErr = context.Cause(c.ctx)
++		case <-timer.C:
++			c.closeErr = fmt.Errorf("xhttp packet-up drain: %w", os.ErrDeadlineExceeded)
++		}
++		if c.closeErr != nil {
++			_ = c.Abort(c.closeErr)
++		}
++		<-finished
++		c.writeMu.Lock()
++		if c.closeErr == nil {
++			c.closeErr = c.flushErr
++		}
++		c.writeMu.Unlock()
++		if c.closeErr == nil && c.ctx.Err() != nil {
++			c.closeErr = context.Cause(c.ctx)
++		}
++		c.cancel(net.ErrClosed)
++		httputils.CloseTransport(c.transport)
++	})
++	return c.closeErr
++}
++
++func (c *PacketUpWriter) Abort(err error) error {
++	c.closing.Store(true)
++	c.cancel(err)
++	c.writeMu.Lock()
++	if c.timer != nil {
++		c.timer.Stop()
++		c.timer = nil
+ 	}
+-	c.cancel()
++	c.buf = nil
++	if c.flushErr == nil {
++		c.flushErr = err
++	}
++	c.writeCond.Broadcast()
++	c.writeMu.Unlock()
+ 	httputils.CloseTransport(c.transport)
+-	return nil
++	c.uploads.Wait()
++	return err
++}
++
++// http1Transport is the transport of the `alpn: [http/1.1]` mode, marked so that
++// packet-up does not pipeline over it (0038).
++type http1Transport struct {
++	*http.Transport
++}
++
++func isHTTP1Transport(rt http.RoundTripper) bool {
++	switch rt := rt.(type) {
++	case *http1Transport:
++		return true
++	case *ReuseTransport:
++		return isHTTP1Transport(rt.entry.transport)
++	default:
++		return false
++	}
+ }
+ 
+ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFunc, alpn []string, keepAlivePeriod time.Duration) http.RoundTripper {
+@@ -352,7 +568,7 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
+ 	}
+ 	pr, pw := io.Pipe()
+ 
+-	conn := &Conn{writer: pw}
++	conn := &Conn{}
+ 
+ 	// Use gotConn to detect when TCP connection is established, so we can
+ 	// return the conn immediately without waiting for the HTTP response.
+@@ -365,8 +581,11 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
+ 	stop := contextutils.AfterFunc(ctx, reqCancel) // temporarily connect ctx with reqCtx when dialing
+ 	defer stop()                                   // disconnect ctx with reqCtx after dialing
+ 
++	stream := newStreamRequestWriter(reqCtx, pw)
++	conn.writer = stream
+ 	addrCtx := httputils.NewAddrContext(&conn.NetAddr, reqCtx)
+ 	streamCtx := httptrace.WithClientTrace(addrCtx, &httptrace.ClientTrace{
++		WroteRequest: stream.wroteRequest,
+ 		GotConn: func(info httptrace.GotConnInfo) {
+ 			select {
+ 			case gotConn <- true:
+@@ -398,13 +617,16 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
+ 	go func() {
+ 		resp, err := transport.RoundTrip(req)
+ 		if err != nil {
++			stream.finish(err)
+ 			wrc.CloseWithError(err)
+ 			close(gotConn)
+ 			return
+ 		}
+ 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+ 			_ = resp.Body.Close()
+-			wrc.CloseWithError(fmt.Errorf("xhttp stream-one bad status: %s", resp.Status))
++			err = fmt.Errorf("xhttp stream-one bad status: %s", resp.Status)
++			stream.finish(err)
++			wrc.CloseWithError(err)
+ 			return
+ 		}
+ 		wrc.Set(resp.Body)
+@@ -455,7 +677,7 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
+ 	}
+ 	pr, pw := io.Pipe()
+ 
+-	conn := &Conn{writer: pw}
++	conn := &Conn{}
+ 
+ 	sessionID := c.generateSessionID()
+ 
+@@ -497,8 +719,11 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
+ 	}
+ 	downloadReq.Host = downloadCfg.Host
+ 
++	stream := newStreamRequestWriter(reqCtx, pw)
++	conn.writer = stream
++	uploadCtx := httptrace.WithClientTrace(reqCtx, &httptrace.ClientTrace{WroteRequest: stream.wroteRequest})
+ 	uploadReq, err := http.NewRequestWithContext(
+-		reqCtx,
++		uploadCtx,
+ 		c.cfg.GetNormalizedUplinkHTTPMethod(),
+ 		streamURL.String(),
+ 		pr,
+@@ -552,11 +777,15 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
+ 	go func() {
+ 		resp, err := uploadTransport.RoundTrip(uploadReq)
+ 		if err != nil {
++			stream.finish(err)
+ 			_ = pw.CloseWithError(err)
+ 			return
+ 		}
+ 		defer resp.Body.Close()
+-		_, _ = io.Copy(io.Discard, resp.Body)
++		if _, err := io.Copy(io.Discard, resp.Body); err != nil {
++			_ = pw.CloseWithError(fmt.Errorf("xhttp stream-up response body: %w", err))
++			return
++		}
+ 
+ 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+ 			_ = pw.CloseWithError(fmt.Errorf("xhttp stream-up upload bad status: %s", resp.Status))
+@@ -592,19 +821,7 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
+ 		Path:   downloadCfg.NormalizedPath(),
+ 	}
+ 
+-	writerCtx, writerCancel := context.WithCancel(c.ctx)
+-	writer := &PacketUpWriter{
+-		ctx:                  writerCtx,
+-		cancel:               writerCancel,
+-		cfg:                  c.cfg,
+-		scMaxEachPostBytes:   c.scMaxEachPostBytes.Rand(),
+-		scMinPostsIntervalMs: c.scMinPostsIntervalMs,
+-		sessionID:            sessionID,
+-		transport:            uploadTransport,
+-		seq:                  0,
+-	}
+-	writer.writeCond = sync.Cond{L: &writer.writeMu}
+-	conn := &Conn{writer: writer}
++	conn := &Conn{}
+ 
+ 	// Async download: avoid blocking on CDN response header buffering
+ 	gotConn := make(chan bool, 1)
+@@ -669,6 +886,7 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
+ 		return nil, err
+ 	}
+ 
++	conn.writer = newPacketUpWriter(c.ctx, c.cfg, c.scMaxEachPostBytes.Rand(), c.scMinPostsIntervalMs, sessionID, uploadTransport)
+ 	conn.reader = wrc
+ 	conn.onClose = func() {
+ 		// uploadTransport already closed by writer
+diff --git a/transport/xhttp/conn.go b/transport/xhttp/conn.go
+index f7f2acc..d2034e9 100644
+--- a/transport/xhttp/conn.go
++++ b/transport/xhttp/conn.go
+@@ -3,56 +3,222 @@ package xhttp
+ import (
+ 	"errors"
+ 	"io"
++	"net"
++	"os"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/metacubex/mihomo/common/httputils"
+ )
+ 
++const connRelayBufferSize = 32 * 1024
++const uploadGracePeriod = time.Second
++
+ type Conn struct {
+ 	writer  io.WriteCloser
+ 	reader  io.ReadCloser
+ 	onClose func()
+ 	httputils.NetAddr
+ 
+-	// deadlines
+-	deadline *time.Timer
++	initOnce       sync.Once
++	closeOnce      sync.Once
++	closeErr       error
++	writeCloseOnce sync.Once
++	writeCloseErr  error
++	cleanupOnce    sync.Once
++	mu             sync.Mutex
++	upload         net.Conn
++	uploadPeer     net.Conn
++	download       net.Conn
++	downloadPeer   net.Conn
++	uploadDone     chan struct{}
++	downloadDone   chan struct{}
++	uploadErr      error
++	downloadErr    error
++	readDeadline   opDeadline
++	writeDeadline  opDeadline
+ }
+ 
+-func (c *Conn) Write(b []byte) (int, error) {
+-	return c.writer.Write(b)
++// The relays own at most one buffer per direction. A successful Write accepts
++// bytes locally; Close waits for the writer to finish sending those bytes.
++func (c *Conn) init() {
++	c.initOnce.Do(func() {
++		c.upload, c.uploadPeer = net.Pipe()
++		c.download, c.downloadPeer = net.Pipe()
++		c.uploadDone, c.downloadDone = make(chan struct{}), make(chan struct{})
++		go c.copyUpload()
++		go c.copyDownload()
++	})
+ }
+ 
+-func (c *Conn) Read(b []byte) (int, error) {
+-	return c.reader.Read(b)
++func (c *Conn) copyUpload() {
++	defer close(c.uploadDone)
++	defer c.uploadPeer.Close()
++	buf := make([]byte, connRelayBufferSize)
++	var err error
++	for {
++		n, readErr := c.uploadPeer.Read(buf)
++		if n > 0 {
++			written, writeErr := c.writer.Write(buf[:n])
++			if writeErr == nil && written != n {
++				writeErr = io.ErrShortWrite
++			}
++			if writeErr != nil {
++				err = writeErr
++				break
++			}
++		}
++		if readErr != nil {
++			if !errors.Is(readErr, io.EOF) {
++				err = readErr
++			}
++			break
++		}
++	}
++	closeErr := c.writer.Close()
++	c.mu.Lock()
++	c.uploadErr = errors.Join(err, closeErr)
++	c.mu.Unlock()
+ }
+ 
+-func (c *Conn) Close() error {
+-	err := c.writer.Close()
+-	err2 := c.reader.Close()
+-	if c.onClose != nil {
+-		c.onClose()
++func (c *Conn) copyDownload() {
++	defer close(c.downloadDone)
++	defer c.downloadPeer.Close()
++	buf := make([]byte, connRelayBufferSize)
++	var err error
++	for {
++		n, readErr := c.reader.Read(buf)
++		if n > 0 {
++			if _, err = c.downloadPeer.Write(buf[:n]); err != nil {
++				break
++			}
++		}
++		if readErr != nil {
++			err = readErr
++			break
++		}
+ 	}
+-	return errors.Join(err, err2)
++	c.mu.Lock()
++	c.downloadErr = err
++	c.mu.Unlock()
+ }
+ 
+-func (c *Conn) SetReadDeadline(t time.Time) error  { return c.SetDeadline(t) }
+-func (c *Conn) SetWriteDeadline(t time.Time) error { return c.SetDeadline(t) }
++func (c *Conn) Write(b []byte) (int, error) {
++	c.init()
++	if c.writeDeadline.expired() {
++		return 0, os.ErrDeadlineExceeded
++	}
++	n, err := c.upload.Write(b)
++	if err != nil && !isTimeout(err) {
++		c.mu.Lock()
++		if c.uploadErr != nil {
++			err = c.uploadErr
++		}
++		c.mu.Unlock()
++	}
++	return n, err
++}
+ 
+-func (c *Conn) SetDeadline(t time.Time) error {
+-	if t.IsZero() {
+-		if c.deadline != nil {
+-			c.deadline.Stop()
+-			c.deadline = nil
++func (c *Conn) Read(b []byte) (int, error) {
++	c.init()
++	if c.readDeadline.expired() {
++		return 0, os.ErrDeadlineExceeded
++	}
++	n, err := c.download.Read(b)
++	if err != nil && !isTimeout(err) {
++		c.mu.Lock()
++		if c.downloadErr != nil {
++			err = c.downloadErr
+ 		}
+-		return nil
++		c.mu.Unlock()
+ 	}
+-	d := time.Until(t)
+-	if c.deadline != nil {
+-		c.deadline.Reset(d)
+-		return nil
++	return n, err
++}
++
++func isTimeout(err error) bool {
++	var timeout net.Error
++	return errors.As(err, &timeout) && timeout.Timeout()
++}
++
++func (c *Conn) cleanup() {
++	c.cleanupOnce.Do(func() {
++		if c.onClose != nil {
++			c.onClose()
++		}
++		_ = c.reader.Close()
++		_ = c.download.Close()
++	})
++}
++
++func (c *Conn) abortUpload(err error) {
++	if aborter, ok := c.writer.(interface{ Abort(error) error }); ok {
++		_ = aborter.Abort(err)
++	} else {
++		c.cleanup()
++		_ = c.writer.Close()
+ 	}
+-	c.deadline = time.AfterFunc(d, func() {
+-		c.Close()
++}
++
++func (c *Conn) closeUpload() error {
++	c.init()
++	c.writeCloseOnce.Do(func() {
++		_ = c.upload.Close()
++		timer := time.NewTimer(uploadGracePeriod)
++		defer timer.Stop()
++		select {
++		case <-c.uploadDone:
++		case <-timer.C:
++			c.writeCloseErr = os.ErrDeadlineExceeded
++			c.abortUpload(c.writeCloseErr)
++			<-c.uploadDone
++		}
++		c.mu.Lock()
++		c.writeCloseErr = errors.Join(c.writeCloseErr, c.uploadErr)
++		c.mu.Unlock()
+ 	})
+-	return nil
++	return c.writeCloseErr
++}
++
++func (c *Conn) Close() error {
++	c.init()
++	c.closeOnce.Do(func() {
++		_ = c.download.Close()
++		c.closeErr = c.closeUpload()
++		c.cleanup()
++		<-c.downloadDone
++	})
++	return c.closeErr
++}
++
++func (c *Conn) SetReadDeadline(t time.Time) error {
++	c.init()
++	c.readDeadline.set(t)
++	return c.download.SetReadDeadline(t)
++}
++
++func (c *Conn) SetWriteDeadline(t time.Time) error {
++	c.init()
++	c.writeDeadline.set(t)
++	return c.upload.SetWriteDeadline(t)
++}
++
++func (c *Conn) SetDeadline(t time.Time) error {
++	return errors.Join(c.SetReadDeadline(t), c.SetWriteDeadline(t))
++}
++
++type opDeadline struct {
++	mu sync.Mutex
++	at time.Time
++}
++
++func (d *opDeadline) set(t time.Time) {
++	d.mu.Lock()
++	d.at = t
++	d.mu.Unlock()
++}
++
++func (d *opDeadline) expired() bool {
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	return !d.at.IsZero() && !time.Now().Before(d.at)
+ }
+diff --git a/transport/xhttp/conn_test.go b/transport/xhttp/conn_test.go
+new file mode 100644
+index 0000000..3c280b4
+--- /dev/null
++++ b/transport/xhttp/conn_test.go
+@@ -0,0 +1,92 @@
++package xhttp
++
++// ClashFest core patch 0035 tests, from Rerowros/veles (GPL-3.0).
++
++import (
++	"errors"
++	"io"
++	"os"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func newPipeTestConn() (*Conn, *io.PipeReader, *io.PipeWriter, *atomic.Int32) {
++	upR, upW := io.Pipe()     // conn writes go to upR
++	downR, downW := io.Pipe() // downW feeds conn reads
++	var closes atomic.Int32
++	conn := &Conn{writer: upW, reader: downR, onClose: func() { closes.Add(1) }}
++	return conn, upR, downW, &closes
++}
++
++// A write deadline that passes while the conn is idle must not close it: yamux
++// sets one ahead of its writes and leaves it in place between them.
++func TestConnIdleDeadlineKeepsConnOpen(t *testing.T) {
++	conn, upR, downW, closes := newPipeTestConn()
++	defer conn.Close()
++
++	require.NoError(t, conn.SetWriteDeadline(time.Now().Add(20*time.Millisecond)))
++	time.Sleep(60 * time.Millisecond)
++	assert.Equal(t, int32(0), closes.Load(), "an idle conn was closed by its deadline")
++
++	_, err := conn.Write([]byte("x"))
++	assert.ErrorIs(t, err, os.ErrDeadlineExceeded)
++
++	require.NoError(t, conn.SetWriteDeadline(time.Now().Add(time.Minute)))
++	go func() { _, _ = io.ReadFull(upR, make([]byte, 2)) }()
++	_, err = conn.Write([]byte("ok"))
++	assert.NoError(t, err)
++
++	go func() { _, _ = downW.Write([]byte("hi")) }()
++	buf := make([]byte, 2)
++	_, err = io.ReadFull(conn, buf)
++	assert.NoError(t, err)
++	assert.Equal(t, "hi", string(buf))
++}
++
++// A timeout leaves both HTTP directions available after the deadline is cleared.
++func TestConnBlockedReadDeadline(t *testing.T) {
++	conn, _, downW, closes := newPipeTestConn()
++	defer conn.Close()
++	require.NoError(t, conn.SetReadDeadline(time.Now().Add(20*time.Millisecond)))
++	start := time.Now()
++	_, err := conn.Read(make([]byte, 1))
++	assert.ErrorIs(t, err, os.ErrDeadlineExceeded)
++	var ne interface{ Timeout() bool }
++	assert.True(t, errors.As(err, &ne) && ne.Timeout())
++	assert.Less(t, time.Since(start), 5*time.Second)
++	assert.Equal(t, int32(0), closes.Load())
++	require.NoError(t, conn.SetReadDeadline(time.Time{}))
++	go func() { _, _ = downW.Write([]byte("x")) }()
++	b := make([]byte, 1)
++	_, err = conn.Read(b)
++	require.NoError(t, err)
++	require.Equal(t, "x", string(b))
++}
++
++// A deadline cleared or moved before it passes has no effect.
++func TestConnDeadlineReset(t *testing.T) {
++	conn, _, downW, closes := newPipeTestConn()
++	defer conn.Close()
++	require.NoError(t, conn.SetDeadline(time.Now().Add(20*time.Millisecond)))
++	require.NoError(t, conn.SetDeadline(time.Time{}))
++	go func() {
++		time.Sleep(60 * time.Millisecond)
++		_, _ = downW.Write([]byte("z"))
++	}()
++	buf := make([]byte, 1)
++	_, err := conn.Read(buf)
++	assert.NoError(t, err)
++	assert.Equal(t, int32(0), closes.Load())
++}
++
++func TestConnCloseOnce(t *testing.T) {
++	conn, _, _, closes := newPipeTestConn()
++	require.NoError(t, conn.SetReadDeadline(time.Now()))
++	_ = conn.Close()
++	_ = conn.Close()
++	assert.Equal(t, int32(1), closes.Load())
++}
+diff --git a/transport/xhttp/hardening_test.go b/transport/xhttp/hardening_test.go
+new file mode 100644
+index 0000000..8d5df0a
+--- /dev/null
++++ b/transport/xhttp/hardening_test.go
+@@ -0,0 +1,212 @@
++package xhttp
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"io"
++	"net"
++	"os"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/http"
++	"github.com/metacubex/http/httptrace"
++	"github.com/stretchr/testify/require"
++)
++
++type auditRoundTripper func(*http.Request) (*http.Response, error)
++
++func (f auditRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
++
++type auditBrokenBody struct{}
++
++func (auditBrokenBody) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
++func (auditBrokenBody) Close() error             { return nil }
++
++func TestPacketUpResponseBodyErrorIsTerminal(t *testing.T) {
++	var requests atomic.Int32
++	tr := auditRoundTripper(func(r *http.Request) (*http.Response, error) {
++		requests.Add(1)
++		if trace := httptrace.ContextClientTrace(r.Context()); trace != nil && trace.WroteHeaders != nil {
++			trace.WroteHeaders()
++		}
++		return &http.Response{StatusCode: 200, Status: "200 OK", Body: auditBrokenBody{}}, nil
++	})
++	w := newPacketUpWriter(context.Background(), &Config{Host: "example.test"}, 1024, Range{}, "session", tr)
++	_, _ = w.Write([]byte("accepted once"))
++	err := w.Close()
++	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
++	require.Equal(t, int32(1), requests.Load())
++	require.ErrorIs(t, w.Close(), io.ErrUnexpectedEOF)
++}
++
++func TestPacketUpConcurrentCloseDrainsAndJoins(t *testing.T) {
++	var active atomic.Int32
++	tr := auditRoundTripper(func(r *http.Request) (*http.Response, error) {
++		active.Add(1)
++		defer active.Add(-1)
++		if trace := httptrace.ContextClientTrace(r.Context()); trace != nil && trace.WroteHeaders != nil {
++			trace.WroteHeaders()
++		}
++		<-r.Context().Done()
++		return nil, r.Context().Err()
++	})
++	w := newPacketUpWriter(context.Background(), &Config{Host: "example.test"}, 1024, Range{}, "session", tr)
++	_, err := w.Write([]byte("accepted"))
++	require.NoError(t, err)
++	var wg sync.WaitGroup
++	for i := 0; i < 8; i++ {
++		wg.Add(1)
++		go func() { defer wg.Done(); require.ErrorIs(t, w.Close(), os.ErrDeadlineExceeded) }()
++	}
++	wg.Wait()
++	require.Zero(t, active.Load())
++}
++
++func TestConnWriteTimeoutKeepsAcceptedPrefixAndPeerAlive(t *testing.T) {
++	conn, upR, downW, closes := newPipeTestConn()
++	defer conn.Close()
++	require.NoError(t, conn.SetWriteDeadline(time.Now().Add(15*time.Millisecond)))
++	data := bytes.Repeat([]byte("x"), 3*connRelayBufferSize)
++	n, err := conn.Write(data)
++	require.Error(t, err)
++	require.True(t, isTimeout(err))
++	require.Equal(t, connRelayBufferSize, n)
++	for i := range data {
++		data[i] = 'z'
++	}
++	require.Zero(t, closes.Load())
++	require.NoError(t, conn.SetWriteDeadline(time.Time{}))
++	received := make(chan []byte, 1)
++	go func() { b := make([]byte, n+1); _, _ = io.ReadFull(upR, b); received <- b }()
++	_, err = conn.Write([]byte("y"))
++	require.NoError(t, err)
++	select {
++	case b := <-received:
++		require.Equal(t, append(bytes.Repeat([]byte("x"), n), 'y'), b)
++	case <-time.After(time.Second):
++		t.Fatal("accepted bytes were lost")
++	}
++	go func() { _, _ = downW.Write([]byte("reply")) }()
++	b := make([]byte, 5)
++	_, err = io.ReadFull(conn, b)
++	require.NoError(t, err)
++	require.Equal(t, "reply", string(b))
++}
++
++func TestConnChecksAbsoluteDeadline(t *testing.T) {
++	conn, _, _, _ := newPipeTestConn()
++	defer conn.Close()
++	conn.readDeadline.set(time.Now().Add(-time.Second))
++	conn.writeDeadline.set(time.Now().Add(-time.Second))
++	_, err := conn.Read(make([]byte, 1))
++	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
++	_, err = conn.Write([]byte("x"))
++	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
++}
++
++func TestSessionAlphabetValidation(t *testing.T) {
++	for _, placement := range []string{PlacementPath, PlacementQuery, PlacementHeader, PlacementCookie} {
++		_, err := (&Config{SessionPlacement: placement, SessionTable: strings.Repeat("a", 32), SessionLength: "16"}).GetGenerateSessionID()
++		require.ErrorContains(t, err, "duplicate")
++	}
++	for _, tc := range []struct{ placement, alphabet string }{
++		{PlacementPath, "0123456789/"},
++		{PlacementPath, "0123456789."},
++		{PlacementHeader, "0123456789\r"},
++		{PlacementCookie, "0123456789;"},
++	} {
++		_, err := (&Config{SessionPlacement: tc.placement, SessionTable: tc.alphabet, SessionLength: "16"}).GetGenerateSessionID()
++		require.Error(t, err)
++	}
++	for name := range predefinedTable {
++		_, err := (&Config{SessionTable: name, SessionLength: "16"}).GetGenerateSessionID()
++		require.NoError(t, err)
++	}
++	for _, placement := range []string{PlacementQuery, PlacementHeader} {
++		_, err := (&Config{SessionPlacement: placement, SessionTable: "0123456789/", SessionLength: "16"}).GetGenerateSessionID()
++		require.NoError(t, err)
++	}
++}
++
++func TestConnDeadlineResetAcrossHTTPModes(t *testing.T) {
++	for _, mode := range []string{"stream-one", "stream-up", "packet-up"} {
++		t.Run(mode, func(t *testing.T) {
++			cfg := Config{Host: "example.test", Path: "/audit", Mode: mode, ScMaxEachPostBytes: "1024"}
++			handler, err := NewServerHandler(ServerOption{Config: cfg, ConnHandler: func(c net.Conn) { defer c.Close(); _, _ = io.Copy(c, c) }})
++			require.NoError(t, err)
++			ln, err := net.Listen("tcp", "127.0.0.1:0")
++			require.NoError(t, err)
++			protocols := new(http.Protocols)
++			protocols.SetUnencryptedHTTP2(true)
++			srv := &http.Server{Handler: handler, Protocols: protocols}
++			go func() { _ = srv.Serve(ln) }()
++			defer srv.Close()
++			client, err := NewClient(&cfg, func() http.RoundTripper {
++				return NewTransport(func(ctx context.Context) (net.Conn, error) {
++					var d net.Dialer
++					return d.DialContext(ctx, "tcp", ln.Addr().String())
++				}, func(_ context.Context, c net.Conn, _ bool) (net.Conn, error) { return c, nil }, nil, nil, 0)
++			}, nil, false)
++			require.NoError(t, err)
++			defer client.Close()
++			conn, err := client.Dial(context.Background())
++			require.NoError(t, err)
++			defer conn.Close()
++			require.NoError(t, conn.SetReadDeadline(time.Now().Add(10*time.Millisecond)))
++			_, err = conn.Read(make([]byte, 1))
++			require.True(t, isTimeout(err))
++			require.NoError(t, conn.SetDeadline(time.Now().Add(2*time.Second)))
++			_, err = conn.Write([]byte("echo"))
++			require.NoError(t, err)
++			b := make([]byte, 4)
++			_, err = io.ReadFull(conn, b)
++			require.NoError(t, err)
++			require.Equal(t, "echo", string(b))
++			_, halfClose := conn.(interface{ CloseWrite() error })
++			require.False(t, halfClose)
++			require.NoError(t, conn.Close())
++			_, err = conn.Write([]byte("late"))
++			require.True(t, errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed))
++			require.NoError(t, conn.Close())
++		})
++	}
++}
++
++type packetUpParentContext struct {
++	context.Context
++	children atomic.Int32
++}
++
++func (*packetUpParentContext) Value(any) any { return nil }
++
++func (p *packetUpParentContext) AfterFunc(f func()) func() bool {
++	p.children.Add(1)
++	stop := context.AfterFunc(p.Context, f)
++	return func() bool {
++		if stop() {
++			p.children.Add(-1)
++			return true
++		}
++		return false
++	}
++}
++
++func TestPacketUpFailedDialReleasesChildContexts(t *testing.T) {
++	failure := errors.New("download dial failed")
++	tr := auditRoundTripper(func(*http.Request) (*http.Response, error) { return nil, failure })
++	c, err := NewClient(&Config{Host: "example.test", Mode: "packet-up"}, func() http.RoundTripper { return tr }, nil, false)
++	require.NoError(t, err)
++	defer c.Close()
++	parent := &packetUpParentContext{Context: c.ctx}
++	c.ctx = parent
++	for i := 0; i < 3; i++ {
++		_, err = c.Dial(context.Background())
++		require.ErrorIs(t, err, failure)
++	}
++	require.Zero(t, parent.children.Load())
++}
+diff --git a/transport/xhttp/padding_lifecycle_test.go b/transport/xhttp/padding_lifecycle_test.go
+new file mode 100644
+index 0000000..b6334b6
+--- /dev/null
++++ b/transport/xhttp/padding_lifecycle_test.go
+@@ -0,0 +1,32 @@
++package xhttp
++
++import (
++	"testing"
++	"time"
++)
++
++func TestStreamUpPaddingWaitStopsWithSession(t *testing.T) {
++	for _, kind := range []string{"close", "cancel"} {
++		t.Run(kind, func(t *testing.T) {
++			closed, canceled := make(chan struct{}), make(chan struct{})
++			done := make(chan bool, 1)
++			go func() { done <- waitStreamUpPadding(time.Hour, closed, canceled) }()
++			if kind == "close" {
++				close(closed)
++			} else {
++				close(canceled)
++			}
++			select {
++			case elapsed := <-done:
++				if elapsed {
++					t.Fatal("canceled pause reported timer expiration")
++				}
++			case <-time.After(time.Second):
++				t.Fatal("padding worker did not exit after the session stopped")
++			}
++		})
++	}
++	if !waitStreamUpPadding(time.Millisecond, make(chan struct{}), make(chan struct{})) {
++		t.Fatal("normal pause did not expire")
++	}
++}
+diff --git a/transport/xhttp/queue_close_test.go b/transport/xhttp/queue_close_test.go
+new file mode 100644
+index 0000000..898a42d
+--- /dev/null
++++ b/transport/xhttp/queue_close_test.go
+@@ -0,0 +1,56 @@
++package xhttp
++
++import (
++	"io"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestUploadQueueAbortReleasesPayloads(t *testing.T) {
++	q := NewUploadQueue(2)
++	require.NoError(t, q.Push(Packet{Seq: 0, Payload: []byte("first")}))
++	require.NoError(t, q.Push(Packet{Seq: 1, Payload: []byte("second")}))
++	buf := make([]byte, 1)
++	_, err := q.Read(buf)
++	require.NoError(t, err)
++	require.NotEmpty(t, q.buf)
++	require.NoError(t, q.Abort())
++	require.Empty(t, q.packets, "closed queues must not retain queued payloads")
++	require.Nil(t, q.buf, "closed queues must release the partially consumed backing array")
++	n, err := q.Read(buf)
++	require.Zero(t, n)
++	require.ErrorIs(t, err, io.EOF)
++	require.NoError(t, q.Abort())
++}
++
++func TestUploadQueueConsumedPayloadReleasesBackingArray(t *testing.T) {
++	q := NewUploadQueue(1)
++	defer q.Close()
++	require.NoError(t, q.Push(Packet{Seq: 0, Payload: []byte("data")}))
++	buf := make([]byte, 4)
++	_, err := io.ReadFull(q, buf)
++	require.NoError(t, err)
++	require.Nil(t, q.buf, "an empty subslice still retains the payload backing array")
++}
++
++func TestUploadQueueCloseDrainsAcceptedPayloads(t *testing.T) {
++	q := NewUploadQueue(2)
++	require.NoError(t, q.Push(Packet{Seq: 0, Payload: []byte("first")}))
++	require.NoError(t, q.Push(Packet{Seq: 1, Payload: []byte("second")}))
++	require.NoError(t, q.Close())
++	data, err := io.ReadAll(q)
++	require.NoError(t, err)
++	require.Equal(t, "firstsecond", string(data))
++	require.Empty(t, q.packets)
++	require.Nil(t, q.buf)
++}
++
++func TestUploadQueueAbortAfterGracefulCloseReleasesPayloads(t *testing.T) {
++	q := NewUploadQueue(1)
++	require.NoError(t, q.Push(Packet{Seq: 0, Payload: []byte("pending")}))
++	require.NoError(t, q.Close())
++	require.NoError(t, q.Abort())
++	require.Empty(t, q.packets)
++	require.Nil(t, q.buf)
++}
+diff --git a/transport/xhttp/reuse.go b/transport/xhttp/reuse.go
+index 624ea72..5dc28cd 100644
+--- a/transport/xhttp/reuse.go
++++ b/transport/xhttp/reuse.go
+@@ -1,6 +1,7 @@
+ package xhttp
+ 
+ import (
++	"net"
+ 	"sync"
+ 	"sync/atomic"
+ 	"time"
+@@ -39,6 +40,9 @@ type ReuseTransport struct {
+ }
+ 
+ func (rt *ReuseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
++	if rt.removed.Load() || rt.entry.isClosed() {
++		return nil, net.ErrClosed
++	}
+ 	return rt.entry.transport.RoundTrip(req)
+ }
+ 
+@@ -61,6 +65,7 @@ type ReuseManager struct {
+ 	maker            TransportMaker
+ 	mu               sync.Mutex
+ 	entries          []*reuseEntry
++	closed           bool
+ }
+ 
+ func NewReuseManager(cfg *ReuseConfig, makeTransport TransportMaker) (*ReuseManager, error) {
+@@ -93,6 +98,7 @@ func (m *ReuseManager) Close() error {
+ 	m.mu.Lock()
+ 	defer m.mu.Unlock()
+ 
++	m.closed = true
+ 	for _, entry := range m.entries {
+ 		entry.close()
+ 	}
+@@ -196,6 +202,9 @@ func (m *ReuseManager) GetTransport() http.RoundTripper {
+ 	m.mu.Lock()
+ 	defer m.mu.Unlock()
+ 
++	if m.closed {
++		return closedReuseTransport{}
++	}
+ 	m.cleanupLocked(now)
+ 
+ 	var entry *reuseEntry
+@@ -220,3 +229,11 @@ func (m *ReuseManager) GetTransport() http.RoundTripper {
+ 
+ 	return &ReuseTransport{entry: entry}
+ }
++
++// A closed manager must not allocate resources for a late Dial.
++type closedReuseTransport struct{}
++
++func (closedReuseTransport) RoundTrip(*http.Request) (*http.Response, error) {
++	return nil, net.ErrClosed
++}
++func (closedReuseTransport) Close() error { return nil }
+diff --git a/transport/xhttp/reuse_close_test.go b/transport/xhttp/reuse_close_test.go
+new file mode 100644
+index 0000000..c5453ca
+--- /dev/null
++++ b/transport/xhttp/reuse_close_test.go
+@@ -0,0 +1,69 @@
++package xhttp
++
++import (
++	"errors"
++	"net"
++	"sync"
++	"sync/atomic"
++	"testing"
++
++	"github.com/metacubex/http"
++)
++
++func TestReuseManagerClosePreventsNewTransports(t *testing.T) {
++	var made atomic.Int32
++	m, err := NewReuseManager(&ReuseConfig{}, func() http.RoundTripper {
++		made.Add(1)
++		return auditRoundTripper(func(*http.Request) (*http.Response, error) { return nil, nil })
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	active := m.GetTransport()
++	if closer, ok := active.(interface{ Close() error }); ok {
++		_ = closer.Close()
++	}
++	if err := m.Close(); err != nil {
++		t.Fatal(err)
++	}
++	var wg sync.WaitGroup
++	for i := 0; i < 32; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			tr := m.GetTransport()
++			_, err := tr.RoundTrip(nil)
++			if !errors.Is(err, net.ErrClosed) {
++				t.Errorf("after Close: %v", err)
++			}
++		}()
++	}
++	wg.Wait()
++	if n := made.Load(); n != 1 {
++		t.Fatalf("factory calls after Close: %d", n)
++	}
++}
++
++func TestReuseHandleRejectsRequestsAfterClose(t *testing.T) {
++	for _, closeManager := range []bool{false, true} {
++		var requests atomic.Int32
++		m, err := NewReuseManager(&ReuseConfig{}, func() http.RoundTripper {
++			return auditRoundTripper(func(*http.Request) (*http.Response, error) { requests.Add(1); return nil, nil })
++		})
++		if err != nil {
++			t.Fatal(err)
++		}
++		tr := m.GetTransport().(*ReuseTransport)
++		if closeManager {
++			_ = m.Close()
++		} else {
++			_ = tr.Close()
++		}
++		_, err = tr.RoundTrip(nil)
++		if !errors.Is(err, net.ErrClosed) || requests.Load() != 0 {
++			t.Fatalf("closeManager=%v requests=%d err=%v", closeManager, requests.Load(), err)
++		}
++		_ = tr.Close()
++		_ = m.Close()
++	}
++}
+diff --git a/transport/xhttp/server.go b/transport/xhttp/server.go
+index d56ae98..1c33ddf 100644
+--- a/transport/xhttp/server.go
++++ b/transport/xhttp/server.go
+@@ -3,6 +3,7 @@ package xhttp
+ import (
+ 	"bytes"
+ 	"encoding/base64"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"net"
+@@ -21,6 +22,18 @@ type ServerOption struct {
+ 	Config
+ 	ConnHandler func(net.Conn)
+ 	HttpHandler http.Handler
++	// MaxSessions bounds concurrent split-mode sessions; zero uses 4096.
++	MaxSessions int
++	// MaxBufferedBytes bounds the admitted logical packet-up payload: each
++	// request is charged its configured maximum during decoding (or its
++	// enforced Content-Length for body-only uploads), then the owned payload
++	// size until its queue drains. Real memory is that logical
++	// payload plus bounded decode and copy buffers; this is not an exact RSS
++	// limit and does not bound HTTP parser headers. Zero uses 64 MiB.
++	MaxBufferedBytes int64
++	// MaxRequests bounds concurrent requests admitted by this handler; zero
++	// uses 4096.
++	MaxRequests int
+ }
+ 
+ type httpServerConn struct {
+@@ -72,6 +85,16 @@ func (c *httpServerConn) Close() error {
+ 	return c.reader.Close()
+ }
+ 
++func (c *httpServerConn) Abort(cause error) error {
++	// The deadline must interrupt the write before Close acquires its mutex.
++	rc := http.NewResponseController(c.w)
++	now := time.Now()
++	writeErr := rc.SetWriteDeadline(now)
++	readErr := rc.SetReadDeadline(now)
++	closeErr := c.Close()
++	return errors.Join(cause, writeErr, readErr, closeErr)
++}
++
+ func (c *httpServerConn) Wait() <-chan struct{} {
+ 	return c.done
+ }
+@@ -105,8 +128,10 @@ type requestHandler struct {
+ 	scStreamUpServerSecs Range
+ 	scMaxBufferedPosts   Range
+ 
+-	mu       sync.Mutex
+-	sessions map[string]*httpSession
++	mu          sync.Mutex
++	sessions    map[string]*httpSession
++	maxSessions int
++	admission   *admissionBudget
+ }
+ 
+ func NewServerHandler(opt ServerOption) (http.Handler, error) {
+@@ -126,7 +151,34 @@ func NewServerHandler(opt ServerOption) (http.Handler, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	if opt.MaxSessions < 0 {
++		return nil, fmt.Errorf("max sessions must not be negative")
++	}
++	if opt.MaxBufferedBytes < 0 {
++		return nil, fmt.Errorf("max buffered bytes must not be negative")
++	}
++	if opt.MaxRequests < 0 {
++		return nil, fmt.Errorf("max requests must not be negative")
++	}
++	maxSessions := opt.MaxSessions
++	if maxSessions == 0 {
++		maxSessions = 4096
++	}
++	maxBufferedBytes := opt.MaxBufferedBytes
++	if maxBufferedBytes == 0 {
++		maxBufferedBytes = defaultMaxBufferedBytes
++	}
++	maxRequests := opt.MaxRequests
++	if maxRequests == 0 {
++		maxRequests = defaultMaxRequests
++	}
++	if int64(scMaxEachPostBytes.Max) > maxBufferedBytes {
++		return nil, fmt.Errorf("sc-max-each-post-bytes maximum %d does not fit max buffered bytes %d",
++			scMaxEachPostBytes.Max, maxBufferedBytes)
++	}
+ 	return &requestHandler{
++		maxSessions:          maxSessions,
++		admission:            newAdmissionBudget(maxBufferedBytes, maxRequests),
+ 		config:               opt.Config,
+ 		connHandler:          opt.ConnHandler,
+ 		httpHandler:          opt.HttpHandler,
+@@ -138,17 +190,32 @@ func NewServerHandler(opt ServerOption) (http.Handler, error) {
+ 	}, nil
+ }
+ 
+-func (h *requestHandler) upsertSession(sessionID string) *httpSession {
++func (h *requestHandler) upsertSession(sessionID string, connected bool) *httpSession {
+ 	h.mu.Lock()
+ 	defer h.mu.Unlock()
+ 
+ 	s, ok := h.sessions[sessionID]
+ 	if ok {
++		if connected {
++			select {
++			case <-s.connected:
++				return nil
++			default:
++			}
++			s.markConnected()
++		}
+ 		return s
+ 	}
+ 
++	if h.maxSessions > 0 && len(h.sessions) >= h.maxSessions {
++		return nil
++	}
+ 	s = newHTTPSession(h.scMaxBufferedPosts.Max)
+ 	h.sessions[sessionID] = s
++	if connected {
++		s.markConnected()
++		return s
++	}
+ 
+ 	// Reap orphan sessions that never become fully connected (e.g. from probing).
+ 	// Matches Xray-core's 30-second reaper in upsertSession.
+@@ -157,7 +224,7 @@ func (h *requestHandler) upsertSession(sessionID string) *httpSession {
+ 		defer timer.Stop()
+ 		select {
+ 		case <-timer.C:
+-			h.deleteSession(sessionID)
++			h.deleteSession(sessionID, s, true)
+ 		case <-s.connected:
+ 		}
+ 	}()
+@@ -165,14 +232,23 @@ func (h *requestHandler) upsertSession(sessionID string) *httpSession {
+ 	return s
+ }
+ 
+-func (h *requestHandler) deleteSession(sessionID string) {
++func (h *requestHandler) deleteSession(sessionID string, session *httpSession, orphanOnly bool) {
+ 	h.mu.Lock()
+-	defer h.mu.Unlock()
+-
+-	if s, ok := h.sessions[sessionID]; ok {
+-		_ = s.uploadQueue.Close()
+-		delete(h.sessions, sessionID)
++	if h.sessions[sessionID] != session {
++		h.mu.Unlock()
++		return
+ 	}
++	if orphanOnly {
++		select {
++		case <-session.connected:
++			h.mu.Unlock()
++			return
++		default:
++		}
++	}
++	delete(h.sessions, sessionID)
++	h.mu.Unlock()
++	_ = session.uploadQueue.Abort()
+ }
+ 
+ func (h *requestHandler) getSession(sessionID string) *httpSession {
+@@ -274,15 +350,30 @@ func (h *requestHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 	obfsPaddingAccepted := h.config.XPaddingObfsMode && paddingValue != ""
+ 	sessionId, seqStr := h.config.ExtractMetaFromRequest(r, path)
+ 
+-	var currentSession *httpSession
+-	if sessionId != "" {
+-		currentSession = h.upsertSession(sessionId)
++	download := r.Method == http.MethodGet && sessionId != "" && seqStr == "" && h.allowSessionDownload()
++	streamUpUpload := r.Method != http.MethodGet && sessionId != "" && seqStr == "" && h.allowStreamUpUpload()
++	packetUpUpload := (r.Method == http.MethodPost || r.Method == http.MethodGet || r.Method == http.MethodOptions) &&
++		sessionId != "" && seqStr != "" && h.allowPacketUpUpload()
++	streamOne := r.Method != http.MethodGet && sessionId == "" && seqStr == "" && h.allowStreamOne()
++	if download || streamUpUpload || packetUpUpload || streamOne {
++		// Bound concurrent handlers before any request body is read.
++		if !h.admission.tryAcquireRequest() {
++			http.Error(w, "too many requests", http.StatusServiceUnavailable)
++			return
++		}
++		defer h.admission.releaseRequest()
+ 	}
++	var currentSession *httpSession
+ 
+ 	// stream-up upload: POST /path/{session}
+-	if r.Method != http.MethodGet && sessionId != "" && seqStr == "" && h.allowStreamUpUpload() {
++	if streamUpUpload {
++		currentSession = h.upsertSession(sessionId, false)
++		if currentSession == nil {
++			http.Error(w, "session unavailable", http.StatusServiceUnavailable)
++			return
++		}
+ 		httpSC := newHTTPServerConn(w, r.Body)
+-		err := currentSession.uploadQueue.Push(Packet{
++		err := currentSession.uploadQueue.PushContext(r.Context(), Packet{
+ 			Reader: httpSC,
+ 		})
+ 		if err != nil {
+@@ -314,7 +405,9 @@ func (h *requestHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 					if err != nil {
+ 						break
+ 					}
+-					time.Sleep(time.Duration(h.scStreamUpServerSecs.Rand()) * time.Second)
++					if !waitStreamUpPadding(time.Duration(h.scStreamUpServerSecs.Rand())*time.Second, httpSC.Wait(), r.Context().Done()) {
++						return
++					}
+ 				}
+ 			}()
+ 		}
+@@ -328,60 +421,114 @@ func (h *requestHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
+-	// packet-up upload: POST /path/{session}/{seq}
+-	if r.Method != http.MethodGet && sessionId != "" && seqStr != "" && h.allowPacketUpUpload() {
+-		scMaxEachPostBytes := h.scMaxEachPostBytes.Max
+-		dataPlacement := h.config.GetNormalizedUplinkDataPlacement()
+-		uplinkDataKey := h.config.UplinkDataKey
+-		var headerPayload []byte
+-		var err error
+-		if dataPlacement == PlacementAuto || dataPlacement == PlacementHeader {
+-			var headerPayloadChunks []string
+-			for i := 0; true; i++ {
+-				chunk := r.Header.Get(fmt.Sprintf("%s-%d", uplinkDataKey, i))
+-				if chunk == "" {
++	// packet-up upload: POST/GET /path/{session}/{seq}
++	if packetUpUpload {
++		seq, err := strconv.ParseUint(seqStr, 10, 64)
++		if err != nil {
++			http.Error(w, "invalid xhttp seq", http.StatusBadRequest)
++			return
++		}
++
++		maxPayload := h.scMaxEachPostBytes.Max
++		logicalMax := int64(maxPayload)
++		dataPlacement := h.config.GetServerUplinkDataPlacement()
++		payloadCookie, _ := r.Cookie(h.config.GetNormalizedUplinkDataKey(PlacementCookie) + "_0")
++		// A known body-only upload needs no maximum-sized decode reservation.
++		// Still enforce that exact size while reading: Content-Length is untrusted.
++		if r.ContentLength >= 0 && r.ContentLength < logicalMax &&
++			(dataPlacement == PlacementBody || (dataPlacement == PlacementAuto &&
++				r.Header.Get(h.config.GetNormalizedUplinkDataKey(PlacementHeader)+"-0") == "" &&
++				payloadCookie == nil)) {
++			logicalMax = r.ContentLength
++		}
++		if !h.admission.tryReservePayload(logicalMax) {
++			http.Error(w, "payload budget exhausted", http.StatusServiceUnavailable)
++			return
++		}
++		reserved := true
++		retainedBytes := logicalMax
++		release := func() { h.admission.releasePayload(retainedBytes) }
++		defer func() {
++			if reserved {
++				release()
++			}
++		}()
++
++		maxEncoded := encodedPayloadLimit(maxPayload)
++		decodeChunks := func(next func(int) (string, bool), invalid string) ([]byte, bool) {
++			var encoded strings.Builder
++			var total int64
++			for i := 0; ; i++ {
++				chunk, ok := next(i)
++				if !ok {
+ 					break
+ 				}
+-				headerPayloadChunks = append(headerPayloadChunks, chunk)
++				if !appendEncodedChunk(&encoded, &total, chunk, maxEncoded) {
++					http.Error(w, "encoded payload too large", http.StatusRequestEntityTooLarge)
++					return nil, false
++				}
+ 			}
+-			headerPayloadEncoded := strings.Join(headerPayloadChunks, "")
+-			headerPayload, err = base64.RawURLEncoding.DecodeString(headerPayloadEncoded)
++			payload, err := base64.RawURLEncoding.DecodeString(encoded.String())
+ 			if err != nil {
+-				http.Error(w, "invalid base64 in header's payload", http.StatusBadRequest)
++				http.Error(w, invalid, http.StatusBadRequest)
++				return nil, false
++			}
++			return payload, true
++		}
++
++		var headerPayload, cookiePayload, bodyPayload []byte
++		if dataPlacement == PlacementAuto || dataPlacement == PlacementHeader {
++			uplinkDataKey := h.config.GetNormalizedUplinkDataKey(PlacementHeader)
++			var ok bool
++			headerPayload, ok = decodeChunks(func(i int) (string, bool) {
++				chunk := r.Header.Get(fmt.Sprintf("%s-%d", uplinkDataKey, i))
++				return chunk, chunk != ""
++			}, "invalid base64 in header's payload")
++			if !ok {
+ 				return
+ 			}
+ 		}
+ 
+-		var cookiePayload []byte
+ 		if dataPlacement == PlacementAuto || dataPlacement == PlacementCookie {
+-			var cookiePayloadChunks []string
+-			for i := 0; true; i++ {
+-				cookieName := fmt.Sprintf("%s_%d", uplinkDataKey, i)
+-				if c, _ := r.Cookie(cookieName); c != nil {
+-					cookiePayloadChunks = append(cookiePayloadChunks, c.Value)
+-				} else {
+-					break
++			uplinkDataKey := h.config.GetNormalizedUplinkDataKey(PlacementCookie)
++			var ok bool
++			cookiePayload, ok = decodeChunks(func(i int) (string, bool) {
++				c, _ := r.Cookie(fmt.Sprintf("%s_%d", uplinkDataKey, i))
++				if c == nil {
++					return "", false
+ 				}
+-			}
+-			cookiePayloadEncoded := strings.Join(cookiePayloadChunks, "")
+-			cookiePayload, err = base64.RawURLEncoding.DecodeString(cookiePayloadEncoded)
+-			if err != nil {
+-				http.Error(w, "invalid base64 in cookies' payload", http.StatusBadRequest)
++				return c.Value, true
++			}, "invalid base64 in cookies' payload")
++			if !ok {
+ 				return
+ 			}
+ 		}
+ 
+-		var bodyPayload []byte
+-		if dataPlacement == PlacementAuto || dataPlacement == PlacementBody {
+-			if r.ContentLength > int64(scMaxEachPostBytes) {
++		remaining := logicalMax
++		if int64(len(headerPayload)) > remaining {
++			http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
++			return
++		}
++		remaining -= int64(len(headerPayload))
++		if int64(len(cookiePayload)) > remaining {
++			http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
++			return
++		}
++		remaining -= int64(len(cookiePayload))
++		if (dataPlacement == PlacementAuto || dataPlacement == PlacementBody) && r.Body != nil {
++			if r.ContentLength > remaining {
+ 				http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
+ 				return
+ 			}
+-			bodyPayload, err = io.ReadAll(io.LimitReader(r.Body, int64(scMaxEachPostBytes)+1))
++			bodyPayload, err = io.ReadAll(io.LimitReader(r.Body, readLimit(int(remaining))))
+ 			if err != nil {
+ 				http.Error(w, "failed to read body", http.StatusBadRequest)
+ 				return
+ 			}
++			if int64(len(bodyPayload)) > remaining {
++				http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
++				return
++			}
+ 		}
+ 
+ 		var payload []byte
+@@ -393,25 +540,38 @@ func (h *requestHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 		case PlacementBody:
+ 			payload = bodyPayload
+ 		case PlacementAuto:
+-			payload = headerPayload
++			payload = make([]byte, 0, len(headerPayload)+len(cookiePayload)+len(bodyPayload))
++			payload = append(payload, headerPayload...)
+ 			payload = append(payload, cookiePayload...)
+ 			payload = append(payload, bodyPayload...)
+ 		}
+ 
+-		if len(payload) > h.scMaxEachPostBytes.Max {
++		if len(payload) > maxPayload {
+ 			http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
+ 			return
+ 		}
+ 
+-		seq, err := strconv.ParseUint(seqStr, 10, 64)
+-		if err != nil {
+-			http.Error(w, "invalid xhttp seq", http.StatusBadRequest)
++		currentSession = h.upsertSession(sessionId, false)
++		if currentSession == nil {
++			http.Error(w, "session unavailable", http.StatusServiceUnavailable)
+ 			return
+ 		}
+-
+-		err = currentSession.uploadQueue.Push(Packet{
++		// Decoding is complete: retain only the payload backing allocation,
++		// not the configured maximum, while the queue owns this packet.
++		if cap(payload) > len(payload) {
++			owned := make([]byte, len(payload))
++			copy(owned, payload)
++			payload = owned
++		}
++		retainedBytes = int64(len(payload))
++		if retainedBytes < logicalMax {
++			h.admission.releasePayload(logicalMax - retainedBytes)
++		}
++		reserved = false
++		err = currentSession.uploadQueue.PushContext(r.Context(), Packet{
+ 			Seq:     seq,
+ 			Payload: payload,
++			release: release,
+ 		})
+ 		if err != nil {
+ 			http.Error(w, err.Error(), http.StatusInternalServerError)
+@@ -427,8 +587,12 @@ func (h *requestHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 
+ 	// stream-up/packet-up download: GET /path/{session}
+-	if r.Method == http.MethodGet && sessionId != "" && seqStr == "" && h.allowSessionDownload() {
+-		currentSession.markConnected()
++	if download {
++		currentSession = h.upsertSession(sessionId, true)
++		if currentSession == nil {
++			http.Error(w, "session unavailable", http.StatusServiceUnavailable)
++			return
++		}
+ 
+ 		// magic header instructs nginx + apache to not buffer response body
+ 		w.Header().Set("X-Accel-Buffering", "no")
+@@ -451,7 +615,7 @@ func (h *requestHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 			writer: httpSC,
+ 			reader: currentSession.uploadQueue,
+ 			onClose: func() {
+-				h.deleteSession(sessionId)
++				h.deleteSession(sessionId, currentSession, false)
+ 			},
+ 		}
+ 		httputils.SetAddrFromRequest(&conn.NetAddr, r)
+@@ -468,7 +632,7 @@ func (h *requestHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 
+ 	// stream-one: POST /path
+-	if r.Method != http.MethodGet && sessionId == "" && seqStr == "" && h.allowStreamOne() {
++	if streamOne {
+ 		w.Header().Set("X-Accel-Buffering", "no")
+ 		w.Header().Set("Cache-Control", "no-store")
+ 		w.WriteHeader(http.StatusOK)
+@@ -522,3 +686,17 @@ func equalHost(a, b string) bool {
+ 
+ 	return a == b
+ }
++
++// Stopping a session must interrupt the padding worker pause.
++func waitStreamUpPadding(delay time.Duration, closed, canceled <-chan struct{}) bool {
++	timer := time.NewTimer(delay)
++	defer timer.Stop()
++	select {
++	case <-timer.C:
++		return true
++	case <-closed:
++		return false
++	case <-canceled:
++		return false
++	}
++}
+diff --git a/transport/xhttp/server_abort_test.go b/transport/xhttp/server_abort_test.go
+new file mode 100644
+index 0000000..803deaf
+--- /dev/null
++++ b/transport/xhttp/server_abort_test.go
+@@ -0,0 +1,55 @@
++package xhttp
++
++import (
++	"errors"
++	"io"
++	"os"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/metacubex/http"
++	"github.com/stretchr/testify/require"
++)
++
++type backpressuredResponse struct {
++	started  chan struct{}
++	unblock  chan struct{}
++	stopOnce sync.Once
++}
++
++func (*backpressuredResponse) Header() http.Header { return make(http.Header) }
++func (*backpressuredResponse) WriteHeader(int)     {}
++func (w *backpressuredResponse) Write([]byte) (int, error) {
++	close(w.started)
++	<-w.unblock
++	return 0, os.ErrDeadlineExceeded
++}
++func (w *backpressuredResponse) SetWriteDeadline(at time.Time) error {
++	if !at.After(time.Now()) {
++		w.stopOnce.Do(func() { close(w.unblock) })
++	}
++	return nil
++}
++
++func TestServerConnCloseInterruptsBackpressuredResponse(t *testing.T) {
++	w := &backpressuredResponse{started: make(chan struct{}), unblock: make(chan struct{})}
++	sc := newHTTPServerConn(w, io.NopCloser(strings.NewReader("")))
++	conn := &Conn{writer: sc, reader: sc}
++	_, err := conn.Write([]byte("response"))
++	require.NoError(t, err)
++	<-w.started
++	closed := make(chan error, 1)
++	go func() { closed <- conn.Close() }()
++	select {
++	case err := <-closed:
++		if !errors.Is(err, os.ErrDeadlineExceeded) {
++			t.Errorf("close: %v, want deadline exceeded", err)
++		}
++	case <-time.After(2 * uploadGracePeriod):
++		w.stopOnce.Do(func() { close(w.unblock) })
++		<-closed
++		t.Error("Close did not interrupt the response write")
++	}
++}
+diff --git a/transport/xhttp/session_admission_test.go b/transport/xhttp/session_admission_test.go
+new file mode 100644
+index 0000000..639ffc9
+--- /dev/null
++++ b/transport/xhttp/session_admission_test.go
+@@ -0,0 +1,70 @@
++package xhttp
++
++import (
++	"github.com/metacubex/http"
++	"github.com/metacubex/http/httptest"
++	"strings"
++	"sync"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestSessionAdmissionLimitAndRelease(t *testing.T) {
++	handler, err := NewServerHandler(ServerOption{MaxSessions: 1})
++	require.NoError(t, err)
++	h := handler.(*requestHandler)
++	first := h.upsertSession("first", true)
++	require.NotNil(t, first)
++	require.Nil(t, h.upsertSession("second", false))
++	require.Nil(t, h.upsertSession("first", true))
++	require.Same(t, first, h.upsertSession("first", false))
++	h.deleteSession("first", first, false)
++	second := h.upsertSession("second", true)
++	require.NotNil(t, second)
++	h.deleteSession("second", second, false)
++}
++
++func TestConcurrentDownloadsClaimSessionOnce(t *testing.T) {
++	handler, err := NewServerHandler(ServerOption{})
++	require.NoError(t, err)
++	h := handler.(*requestHandler)
++	results := make(chan *httpSession, 32)
++	var wg sync.WaitGroup
++	for i := 0; i < 32; i++ {
++		wg.Add(1)
++		go func() { defer wg.Done(); results <- h.upsertSession("shared", true) }()
++	}
++	wg.Wait()
++	close(results)
++	count := 0
++	for s := range results {
++		if s != nil {
++			count++
++		}
++	}
++	require.Equal(t, 1, count)
++	h.deleteSession("shared", h.getSession("shared"), false)
++}
++
++func TestSessionAdmissionRejectsHTTPBeforeStartingWork(t *testing.T) {
++	for _, tc := range []struct{ mode, method, target, body string }{
++		{"packet-up", "POST", "http://example.test/a/new/0", "x"},
++		{"stream-up", "POST", "http://example.test/a/new/", ""},
++		{"packet-up", "GET", "http://example.test/a/new/", ""},
++	} {
++		t.Run(tc.mode+tc.method, func(t *testing.T) {
++			handler, err := NewServerHandler(ServerOption{MaxSessions: 1, Config: Config{Mode: tc.mode, Path: "/a/", XPaddingBytes: "1"}})
++			require.NoError(t, err)
++			h := handler.(*requestHandler)
++			first := h.upsertSession("first", true)
++			defer h.deleteSession("first", first, false)
++			req := httptest.NewRequest(tc.method, tc.target, strings.NewReader(tc.body))
++			req.Header.Set("Referer", "http://example.test/?x_padding=X")
++			response := httptest.NewRecorder()
++			h.ServeHTTP(response, req)
++			require.Equal(t, http.StatusServiceUnavailable, response.Code)
++			require.Len(t, h.sessions, 1)
++		})
++	}
++}
+diff --git a/transport/xhttp/stream_request.go b/transport/xhttp/stream_request.go
+new file mode 100644
+index 0000000..205c4b3
+--- /dev/null
++++ b/transport/xhttp/stream_request.go
+@@ -0,0 +1,47 @@
++package xhttp
++
++import (
++	"context"
++	"io"
++	"sync"
++
++	"github.com/metacubex/http/httptrace"
++)
++
++type streamRequestWriter struct {
++	*io.PipeWriter
++	ctx      context.Context
++	result   chan error
++	complete sync.Once
++	closed   sync.Once
++	closeErr error
++}
++
++func newStreamRequestWriter(ctx context.Context, p *io.PipeWriter) *streamRequestWriter {
++	return &streamRequestWriter{PipeWriter: p, ctx: ctx, result: make(chan error, 1)}
++}
++
++func (w *streamRequestWriter) wroteRequest(info httptrace.WroteRequestInfo) {
++	w.finish(info.Err)
++}
++
++func (w *streamRequestWriter) finish(err error) {
++	w.complete.Do(func() { w.result <- err })
++}
++
++func (w *streamRequestWriter) Close() error {
++	w.closed.Do(func() {
++		_ = w.PipeWriter.Close()
++		// The request body must drain, but the response may remain open until download completes.
++		select {
++		case w.closeErr = <-w.result:
++		case <-w.ctx.Done():
++			select {
++			case w.closeErr = <-w.result:
++			default:
++				w.closeErr = w.ctx.Err()
++			}
++		}
++	})
++	return w.closeErr
++}
+diff --git a/transport/xhttp/stream_request_test.go b/transport/xhttp/stream_request_test.go
+new file mode 100644
+index 0000000..d93e1b0
+--- /dev/null
++++ b/transport/xhttp/stream_request_test.go
+@@ -0,0 +1,100 @@
++package xhttp
++
++import (
++	"context"
++	"io"
++	"net"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/metacubex/http"
++	"github.com/metacubex/http/httptrace"
++	"github.com/stretchr/testify/require"
++)
++
++func TestStreamCloseWaitsForRequestBodyNotResponseEOF(t *testing.T) {
++	for _, mode := range []string{"stream-one", "stream-up"} {
++		t.Run(mode, func(t *testing.T) {
++			body := make(chan string, 1)
++			finishSend := make(chan struct{})
++			responseClosed := make(chan struct{})
++			tr := auditRoundTripper(func(req *http.Request) (*http.Response, error) {
++				trace := httptrace.ContextClientTrace(req.Context())
++				if trace != nil && trace.GotConn != nil {
++					local, peer := net.Pipe()
++					defer local.Close()
++					defer peer.Close()
++					trace.GotConn(httptrace.GotConnInfo{Conn: local})
++				}
++				if req.Method == http.MethodGet {
++					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))}, nil
++				}
++				data, err := io.ReadAll(req.Body)
++				if err != nil {
++					return nil, err
++				}
++				body <- string(data)
++				select {
++				case <-finishSend:
++				case <-req.Context().Done():
++					return nil, req.Context().Err()
++				}
++				if trace != nil && trace.WroteRequest != nil {
++					trace.WroteRequest(httptrace.WroteRequestInfo{})
++				}
++				return &http.Response{StatusCode: http.StatusOK, Body: &openStreamResponse{ctx: req.Context(), closed: responseClosed}}, nil
++			})
++			client, err := NewClient(&Config{Host: "example.test", Mode: mode}, func() http.RoundTripper { return tr }, nil, false)
++			require.NoError(t, err)
++			defer client.Close()
++			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++			defer cancel()
++			conn, err := client.Dial(ctx)
++			require.NoError(t, err)
++			defer conn.Close()
++			_, err = conn.Write([]byte("accepted tail"))
++			require.NoError(t, err)
++			closed := make(chan error, 1)
++			go func(c net.Conn) { closed <- c.Close() }(conn)
++			select {
++			case got := <-body:
++				require.Equal(t, "accepted tail", got)
++			case <-ctx.Done():
++				t.Fatal("request body did not reach the transport")
++			}
++			select {
++			case err := <-closed:
++				t.Fatalf("Close returned before sending the body: %v", err)
++			case <-time.After(20 * time.Millisecond):
++			}
++			close(finishSend)
++			select {
++			case err := <-closed:
++				require.NoError(t, err)
++			case <-ctx.Done():
++				t.Fatal("Close waited for the response to finish")
++			}
++			select {
++			case <-responseClosed:
++			case <-ctx.Done():
++				t.Fatal("response body was not closed")
++			}
++		})
++	}
++}
++
++type openStreamResponse struct {
++	ctx    context.Context
++	closed chan struct{}
++}
++
++func (r *openStreamResponse) Read([]byte) (int, error) {
++	<-r.ctx.Done()
++	return 0, r.ctx.Err()
++}
++
++func (r *openStreamResponse) Close() error {
++	close(r.closed)
++	return nil
++}
+diff --git a/transport/xhttp/upload_queue.go b/transport/xhttp/upload_queue.go
+index b7bff43..7854b6e 100644
+--- a/transport/xhttp/upload_queue.go
++++ b/transport/xhttp/upload_queue.go
+@@ -1,6 +1,7 @@
+ package xhttp
+ 
+ import (
++	"context"
+ 	"errors"
+ 	"io"
+ 	"sync"
+@@ -12,91 +13,173 @@ type Packet struct {
+ 	Seq     uint64
+ 	Payload []byte // UploadQueue will hold Payload, so never reuse it after UploadQueue.Push
+ 	Reader  io.ReadCloser
++
++	// release is private queue bookkeeping: it returns the payload's logical
++	// reservation exactly once when the payload is consumed, discarded or
++	// aborted. It must not capture the request or its body.
++	release func()
++}
++
++type packetRelease struct {
++	once sync.Once
++	fn   func()
++}
++
++func newPacketRelease(fn func()) *packetRelease {
++	if fn == nil {
++		return nil
++	}
++	return &packetRelease{fn: fn}
++}
++
++func (r *packetRelease) release() {
++	if r == nil {
++		return
++	}
++	r.once.Do(r.fn)
+ }
+ 
+ type UploadQueue struct {
+ 	mu         sync.Mutex
+ 	condPushed sync.Cond
+-	condPopped sync.Cond
++	popped     chan struct{}
+ 	packets    map[uint64][]byte
++	releases   map[uint64]*packetRelease
+ 	nextSeq    uint64
+ 	buf        []byte
++	bufRelease *packetRelease
+ 	closed     bool
+ 	maxPackets int
+ 	reader     io.ReadCloser
++	closeOnce  sync.Once
++	closeErr   error
+ }
+ 
+ func NewUploadQueue(maxPackets int) *UploadQueue {
+ 	q := &UploadQueue{
+ 		packets:    make(map[uint64][]byte, maxPackets),
++		releases:   make(map[uint64]*packetRelease),
+ 		maxPackets: maxPackets,
++		popped:     make(chan struct{}),
+ 	}
+ 	q.condPushed = sync.Cond{L: &q.mu}
+-	q.condPopped = sync.Cond{L: &q.mu}
+ 	return q
+ }
+ 
+ func (q *UploadQueue) Push(p Packet) error {
+-	q.mu.Lock()
+-	defer q.mu.Unlock()
+-
+-	if q.closed {
+-		return io.ErrClosedPipe
+-	}
++	return q.PushContext(context.Background(), p)
++}
+ 
+-	if q.reader != nil {
+-		return errors.New("uploadQueue.reader already exists")
+-	}
++func (q *UploadQueue) PushContext(ctx context.Context, p Packet) error {
++	release := newPacketRelease(p.release)
++	accepted := false
++	// Every path that does not retain the payload returns its reservation.
++	defer func() {
++		if !accepted {
++			release.release()
++		}
++	}()
+ 
+-	if p.Reader != nil {
+-		q.reader = p.Reader
+-		q.condPushed.Broadcast()
+-		return nil
+-	}
++	q.mu.Lock()
++	defer q.mu.Unlock()
+ 
+-	for len(q.packets) > q.maxPackets {
+-		q.condPopped.Wait() // wait for the reader to read the packets
++	for {
+ 		if q.closed {
+ 			return io.ErrClosedPipe
+ 		}
++		if err := ctx.Err(); err != nil {
++			return err
++		}
++		if q.reader != nil {
++			return errors.New("uploadQueue.reader already exists")
++		}
++		if p.Reader != nil {
++			q.reader = p.Reader
++			accepted = true
++			q.condPushed.Broadcast()
++			q.signalPopped()
++			return nil
++		}
++		if _, duplicate := q.packets[p.Seq]; duplicate || p.Seq < q.nextSeq {
++			return nil
++		}
++		// Reserve space for the packet required to advance the queue.
++		if p.Seq == q.nextSeq || len(q.packets) <= q.maxPackets {
++			q.packets[p.Seq] = p.Payload
++			if release != nil {
++				q.releases[p.Seq] = release
++			}
++			accepted = true
++			q.condPushed.Broadcast()
++			return nil
++		}
++		popped := q.popped
++		q.mu.Unlock()
++		select {
++		case <-popped:
++		case <-ctx.Done():
++		}
++		q.mu.Lock()
+ 	}
++}
+ 
+-	q.packets[p.Seq] = p.Payload
+-	q.condPushed.Broadcast()
+-	return nil
++func (q *UploadQueue) signalPopped() {
++	close(q.popped)
++	q.popped = make(chan struct{})
+ }
+ 
+ func (q *UploadQueue) Read(b []byte) (int, error) {
++	var releases []*packetRelease
+ 	q.mu.Lock()
++	defer func() {
++		q.mu.Unlock()
++		for _, release := range releases {
++			release.release()
++		}
++	}()
+ 
+ 	for {
+ 		if len(q.buf) > 0 {
+ 			n := copy(b, q.buf)
+ 			q.buf = q.buf[n:]
+-			q.mu.Unlock()
++			if len(q.buf) == 0 {
++				q.buf = nil
++				releases = append(releases, q.bufRelease)
++				q.bufRelease = nil
++			}
+ 			return n, nil
+ 		}
+ 
+ 		if payload, ok := q.packets[q.nextSeq]; ok {
+ 			delete(q.packets, q.nextSeq)
++			release := q.releases[q.nextSeq]
++			delete(q.releases, q.nextSeq)
+ 			q.nextSeq++
++			q.signalPopped()
++			if len(payload) == 0 {
++				// A zero-length payload is fully consumed on dequeue.
++				q.mu.Unlock()
++				release.release()
++				q.mu.Lock()
++				continue
++			}
+ 			q.buf = payload
+-			q.condPopped.Broadcast()
++			q.bufRelease = release
+ 			continue
+ 		}
+ 
+ 		if reader := q.reader; reader != nil {
+ 			q.mu.Unlock() // unlock before calling q.reader.Read
+-			return reader.Read(b)
++			n, err := reader.Read(b)
++			q.mu.Lock()
++			return n, err
+ 		}
+ 
+ 		if q.closed {
+-			q.mu.Unlock()
+ 			return 0, io.EOF
+ 		}
+ 
+ 		if len(q.packets) > q.maxPackets {
+-			q.mu.Unlock()
+ 			// the "reassembly buffer" is too large, and we want to constrain memory usage somehow.
+ 			// let's tear down the connection and hope the application retries.
+ 			return 0, ErrQueueTooLarge
+@@ -107,15 +190,62 @@ func (q *UploadQueue) Read(b []byte) (int, error) {
+ }
+ 
+ func (q *UploadQueue) Close() error {
++	return q.close(false)
++}
++
++// Abort terminates a session without retaining unread payloads.
++func (q *UploadQueue) Abort() error {
++	err := q.close(true)
++	// A preceding graceful Close must not prevent terminal cleanup.
+ 	q.mu.Lock()
+-	defer q.mu.Unlock()
++	releases := q.discardPendingLocked()
++	q.mu.Unlock()
++	releaseAll(releases)
++	return err
++}
+ 
+-	var err error
+-	if q.reader != nil {
+-		err = q.reader.Close()
++func (q *UploadQueue) close(discard bool) error {
++	q.closeOnce.Do(func() {
++		q.mu.Lock()
++		reader := q.reader
++		q.reader = nil
++		q.closed = true
++		var releases []*packetRelease
++		if discard {
++			releases = q.discardPendingLocked()
++		}
++		q.condPushed.Broadcast()
++		q.signalPopped()
++		q.mu.Unlock()
++		if reader != nil {
++			q.closeErr = reader.Close()
++		}
++		releaseAll(releases)
++	})
++	return q.closeErr
++}
++
++// discardPendingLocked drops queued and partially read payloads and returns
++// their reservations. q.mu must be held.
++func (q *UploadQueue) discardPendingLocked() []*packetRelease {
++	releases := make([]*packetRelease, 0, len(q.releases)+1)
++	for _, release := range q.releases {
++		if release != nil {
++			releases = append(releases, release)
++		}
++	}
++	if q.bufRelease != nil {
++		releases = append(releases, q.bufRelease)
++	}
++	q.packets = nil
++	q.releases = nil
++	q.buf = nil
++	q.bufRelease = nil
++	return releases
++}
++
++func releaseAll(releases []*packetRelease) {
++	for _, release := range releases {
++		release.release()
+ 	}
+-	q.closed = true
+-	q.condPushed.Broadcast()
+-	q.condPopped.Broadcast()
+-	return err
+ }
+diff --git a/transport/xhttp/upload_queue_test.go b/transport/xhttp/upload_queue_test.go
+index 2f4882c..504653b 100644
+--- a/transport/xhttp/upload_queue_test.go
++++ b/transport/xhttp/upload_queue_test.go
+@@ -1,10 +1,13 @@
+ package xhttp
+ 
+ import (
++	"context"
+ 	"io"
+ 	"testing"
++	"testing/synctest"
+ 
+ 	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
+ )
+ 
+ func TestUploadQueueMaxPackets(t *testing.T) {
+@@ -51,3 +54,72 @@ func TestUploadQueueMaxPackets(t *testing.T) {
+ 
+ 	<-ch
+ }
++
++func TestUploadQueueKeepsFirstPacketAndDropsReplays(t *testing.T) {
++	q := NewUploadQueue(1)
++	defer q.Close()
++	push := func(seq uint64, body string) {
++		t.Helper()
++		if err := q.Push(Packet{Seq: seq, Payload: []byte(body)}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	push(0, "abc")
++	push(0, "def")
++	buf := make([]byte, 1)
++	if _, err := io.ReadFull(q, buf); err != nil || string(buf) != "a" {
++		t.Fatalf("first byte: %q, %v", buf, err)
++	}
++	push(0, "ghi")
++	if len(q.packets) != 0 {
++		t.Fatal("duplicate of a consumed packet remained queued")
++	}
++	push(1, "jkl")
++	buf = make([]byte, 5)
++	if _, err := io.ReadFull(q, buf); err != nil || string(buf) != "bcjkl" {
++		t.Fatalf("remaining stream: %q, %v", buf, err)
++	}
++}
++
++func TestUploadQueueCancellationAndMissingPacket(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		q := NewUploadQueue(1)
++		defer q.Close()
++		require.NoError(t, q.Push(Packet{Seq: 1, Payload: []byte("b")}))
++		require.NoError(t, q.Push(Packet{Seq: 2, Payload: []byte("c")}))
++		ctx, cancel := context.WithCancel(context.Background())
++		defer cancel()
++		result := make(chan error, 1)
++		go func() { result <- q.PushContext(ctx, Packet{Seq: 3, Payload: []byte("d")}) }()
++		synctest.Wait()
++		select {
++		case err := <-result:
++			t.Fatalf("queue must be full: %v", err)
++		default:
++		}
++		cancel()
++		require.ErrorIs(t, <-result, context.Canceled)
++		require.NoError(t, q.Push(Packet{Seq: 0, Payload: []byte("a")}))
++		buf := make([]byte, 3)
++		_, err := io.ReadFull(q, buf)
++		require.NoError(t, err)
++		require.Equal(t, "abc", string(buf))
++	})
++}
++
++func TestSessionCleanupDoesNotDeleteReplacement(t *testing.T) {
++	old := newHTTPSession(1)
++	current := newHTTPSession(1)
++	defer old.uploadQueue.Close()
++	defer current.uploadQueue.Close()
++	h := &requestHandler{sessions: map[string]*httpSession{"same": current}}
++	h.deleteSession("same", old, false)
++	require.Same(t, current, h.getSession("same"))
++	require.Same(t, current, h.upsertSession("same", true))
++	h.deleteSession("same", current, true)
++	require.Same(t, current, h.getSession("same"))
++	require.NoError(t, current.uploadQueue.Push(Packet{Seq: 0}))
++	h.deleteSession("same", current, false)
++	require.Nil(t, h.getSession("same"))
++	require.ErrorIs(t, current.uploadQueue.Push(Packet{Seq: 1}), io.ErrClosedPipe)
++}
