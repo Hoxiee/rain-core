@@ -1,0 +1,236 @@
+Assemble the Vision ServerHello across TLS records
+
+Source: own composition hardening of inherited mihomo Vision TLS classification (GPL-3.0).
+
+diff --git a/transport/vless/vision/conn.go b/transport/vless/vision/conn.go
+index 019fe128..40a7e94d 100644
+--- a/transport/vless/vision/conn.go
++++ b/transport/vless/vision/conn.go
+@@ -39,6 +39,7 @@ type Conn struct {
+ 	enableXTLS                 bool
+ 	cipher                     uint16
+ 	serverHello                []byte
++	serverHandshake            []byte
+ 	readRemainingBuffer        *buf.Buffer
+ 	readRemainingContent       int
+ 	readRemainingPadding       int
+diff --git a/transport/vless/vision/filter.go b/transport/vless/vision/filter.go
+index 0f166df6..a118c508 100644
+--- a/transport/vless/vision/filter.go
++++ b/transport/vless/vision/filter.go
+@@ -57,9 +57,9 @@ func (vc *Conn) FilterTLS(buffer []byte, outgoing bool) (index int) {
+ }
+ 
+ func (vc *Conn) filterServerHello(buffer []byte) {
+-	// Reassemble from the first byte of the stream: the record header, the
+-	// handshake header and the body can each arrive in any number of reads.
+-	if len(vc.serverHello) == 0 && len(buffer) != 0 && (buffer[0] != 22) {
++	// Reassemble the handshake from the record stream: record headers, the
++	// handshake header and its body can each span reads and records.
++	if len(vc.serverHello) == 0 && len(vc.serverHandshake) == 0 && len(buffer) != 0 && buffer[0] != 22 {
+ 		vc.packetsToFilter = 0 // not TLS; nothing to classify
+ 		return
+ 	}
+@@ -70,34 +70,64 @@ func (vc *Conn) filterServerHello(buffer []byte) {
+ 		}
+ 		vc.serverHello = append(vc.serverHello, buffer[:take]...)
+ 	}
+-	if len(vc.serverHello) < 5 {
+-		return
++	for len(vc.serverHello) >= 5 {
++		if vc.serverHello[0] != 22 || vc.serverHello[1] != 3 || vc.serverHello[2] != 3 {
++			vc.stopServerHello()
++			return
++		}
++		vc.isTLS = true
++		recordLen := int(binary.BigEndian.Uint16(vc.serverHello[3:5]))
++		if recordLen == 0 || recordLen > maxServerHelloBytes {
++			vc.stopServerHello()
++			return
++		}
++		if len(vc.serverHello) < 5+recordLen {
++			break
++		}
++		payload := vc.serverHello[5 : 5+recordLen]
++		vc.serverHello = vc.serverHello[5+recordLen:]
++		if len(vc.serverHandshake)+len(payload) > 4+maxServerHelloBytes {
++			vc.stopServerHello()
++			return
++		}
++		vc.serverHandshake = append(vc.serverHandshake, payload...)
++		if vc.classifyHandshake(len(buffer)) {
++			return
++		}
+ 	}
+-	if vc.serverHello[0] != 22 || vc.serverHello[1] != 3 || vc.serverHello[2] != 3 {
+-		vc.packetsToFilter = 0
++	if vc.packetsToFilter <= 0 {
+ 		vc.serverHello = nil
+-		return
++		vc.serverHandshake = nil
+ 	}
+-	vc.isTLS = true
+-	recordLen := int(binary.BigEndian.Uint16(vc.serverHello[3:5]))
+-	if recordLen == 0 || recordLen > maxServerHelloBytes {
+-		vc.packetsToFilter = 0
+-		vc.serverHello = nil
+-		return
++}
++
++// classifyHandshake consumes a complete ServerHello message when one has
++// arrived. It reports true when filtering is finished, either way.
++func (vc *Conn) classifyHandshake(packetLen int) bool {
++	if len(vc.serverHandshake) > 0 && vc.serverHandshake[0] == tlsHandshakeTypeServerHello {
++		vc.isTLS12orAbove = true
+ 	}
+-	if len(vc.serverHello) < 5+recordLen {
+-		if vc.packetsToFilter <= 0 {
+-			vc.serverHello = nil
+-		}
+-		return
++	if len(vc.serverHandshake) < 4 {
++		return false
+ 	}
+-	if vc.serverHello[5] == tlsHandshakeTypeServerHello {
+-		vc.isTLS12orAbove = true
++	if vc.serverHandshake[0] != tlsHandshakeTypeServerHello {
++		vc.stopServerHello()
++		return true
+ 	}
+-	cipher, tls13, ok := classifyServerHello(vc.serverHello[:5+recordLen])
++	handshakeLen := int(vc.serverHandshake[1])<<16 | int(vc.serverHandshake[2])<<8 | int(vc.serverHandshake[3])
++	if handshakeLen < 2+32+1 || handshakeLen > maxServerHelloBytes {
++		vc.stopServerHello()
++		return true
++	}
++	if len(vc.serverHandshake) < 4+handshakeLen {
++		return false
++	}
++	cipher, tls13, ok := classifyServerHello(vc.serverHandshake[:4+handshakeLen])
+ 	vc.serverHello = nil
++	vc.serverHandshake = nil
+ 	if !ok {
+-		return
++		vc.packetsToFilter = 0
++		return true
+ 	}
+ 	vc.packetsToFilter = 0
+ 	if tls13 {
+@@ -105,19 +135,26 @@ func (vc *Conn) filterServerHello(buffer []byte) {
+ 		if known && cs != "TLS_AES_128_CCM_8_SHA256" {
+ 			vc.enableXTLS = true
+ 		}
+-		log.Debugln("XTLS Vision found TLS 1.3, packetLength=%d, CipherSuite=%s", len(buffer), cs)
+-		return
++		log.Debugln("XTLS Vision found TLS 1.3, packetLength=%d, CipherSuite=%s", packetLen, cs)
++		return true
+ 	}
+-	log.Debugln("XTLS Vision found TLS 1.2, packetLength=%d", len(buffer))
++	log.Debugln("XTLS Vision found TLS 1.2, packetLength=%d", packetLen)
++	return true
++}
++
++func (vc *Conn) stopServerHello() {
++	vc.packetsToFilter = 0
++	vc.serverHello = nil
++	vc.serverHandshake = nil
+ }
+ 
+-// classifyServerHello parses one complete ServerHello record.
+-func classifyServerHello(record []byte) (cipher uint16, tls13 bool, ok bool) {
+-	if len(record) < 5+4 || record[5] != tlsHandshakeTypeServerHello {
++// classifyServerHello parses a complete ServerHello handshake message.
++func classifyServerHello(handshake []byte) (cipher uint16, tls13 bool, ok bool) {
++	if len(handshake) < 4 || handshake[0] != tlsHandshakeTypeServerHello {
+ 		return 0, false, false
+ 	}
+-	body := record[5+4:]
+-	handshakeLen := int(record[6])<<16 | int(record[7])<<8 | int(record[8])
++	body := handshake[4:]
++	handshakeLen := int(handshake[1])<<16 | int(handshake[2])<<8 | int(handshake[3])
+ 	if handshakeLen < 2+32+1 || handshakeLen > len(body) {
+ 		return 0, false, false
+ 	}
+diff --git a/transport/vless/vision/filter_test.go b/transport/vless/vision/filter_test.go
+index b24641d2..7055c6fc 100644
+--- a/transport/vless/vision/filter_test.go
++++ b/transport/vless/vision/filter_test.go
+@@ -20,23 +20,36 @@ func buildServerHello(cipher uint16, tls13 bool) []byte {
+ 	body = append(body, extensions...)
+ 
+ 	handshake := []byte{tlsHandshakeTypeServerHello, byte(len(body) >> 16), byte(len(body) >> 8), byte(len(body))}
+-	handshake = append(handshake, body...)
++	return append(handshake, body...)
++}
++
++func frameRecord(handshake []byte) []byte {
+ 	record := []byte{22, 3, 3, byte(len(handshake) >> 8), byte(len(handshake))}
+ 	return append(record, handshake...)
+ }
+ 
+-func classifyAt(t *testing.T, hello []byte, split int) tlsState {
+-	t.Helper()
++func frameRecords(handshake []byte, split int) []byte {
++	first := frameRecord(handshake[:split])
++	return append(first, frameRecord(handshake[split:])...)
++}
++
++func feedFrames(handshake []byte, recordSplit int, tcpSplit int) tlsState {
+ 	conn := &Conn{packetsToFilter: 8}
+-	conn.FilterTLS(hello[:split], false)
+-	conn.FilterTLS(hello[split:], false)
++	var framed []byte
++	if recordSplit == 0 {
++		framed = frameRecord(handshake)
++	} else {
++		framed = frameRecords(handshake, recordSplit)
++	}
++	conn.FilterTLS(framed[:tcpSplit], false)
++	conn.FilterTLS(framed[tcpSplit:], false)
+ 	return conn.tlsState()
+ }
+ 
+ func TestServerHelloClassificationIgnoresTCPBoundaries(t *testing.T) {
+-	hello := buildServerHello(0x1301, true)
++	hello := frameRecord(buildServerHello(0x1301, true))
+ 	for split := 0; split <= len(hello); split++ {
+-		state := classifyAt(t, hello, split)
++		state := feedFrames(buildServerHello(0x1301, true), 0, split)
+ 		if !state.isTLS || !state.isTLS12orAbove || !state.enableXTLS {
+ 			t.Fatalf("split %d: state %+v", split, state)
+ 		}
+@@ -46,10 +59,23 @@ func TestServerHelloClassificationIgnoresTCPBoundaries(t *testing.T) {
+ 	}
+ }
+ 
++func TestServerHelloAcrossRecords(t *testing.T) {
++	handshake := buildServerHello(0x1301, true)
++	for recordSplit := 1; recordSplit < len(handshake); recordSplit++ {
++		framed := frameRecords(handshake, recordSplit)
++		for tcpSplit := 0; tcpSplit <= len(framed); tcpSplit++ {
++			state := feedFrames(handshake, recordSplit, tcpSplit)
++			if !state.isTLS || !state.isTLS12orAbove || !state.enableXTLS {
++				t.Fatalf("record split %d, tcp split %d: state %+v", recordSplit, tcpSplit, state)
++			}
++		}
++	}
++}
++
+ func TestServerHelloTLS12DoesNotEnableDirect(t *testing.T) {
+-	hello := buildServerHello(0xc02f, false)
++	hello := frameRecord(buildServerHello(0xc02f, false))
+ 	for split := 0; split <= len(hello); split++ {
+-		state := classifyAt(t, hello, split)
++		state := feedFrames(buildServerHello(0xc02f, false), 0, split)
+ 		if !state.isTLS || !state.isTLS12orAbove || state.enableXTLS {
+ 			t.Fatalf("split %d: state %+v", split, state)
+ 		}
+@@ -67,7 +93,7 @@ func TestClientHelloDoesNotEnableDirect(t *testing.T) {
+ }
+ 
+ func TestServerHelloStopsAtFilterBudget(t *testing.T) {
+-	hello := buildServerHello(0x1301, true)
++	hello := frameRecord(buildServerHello(0x1301, true))
+ 	conn := &Conn{packetsToFilter: 1}
+ 	conn.FilterTLS(hello[:10], false)
+ 	conn.FilterTLS(hello[10:], false)

@@ -2,19 +2,6 @@ Isolate DNS cache and flights by client subnet and request owner
 
 Source: own composition hardening of inherited mihomo DNS caching; the ECS key follows Citrus at 648e4eb7 (GPL-3.0).
 
-diff --git a/dns/patch_test.go b/dns/patch_test.go
-index 41c3c3d7..2c00562f 100644
---- a/dns/patch_test.go
-+++ b/dns/patch_test.go
-@@ -257,7 +257,7 @@ func TestClearAllDropsEveryCachedAnswer(t *testing.T) {
- 
- 	question := D.Question{Name: "cached.example.", Qtype: D.TypeA, Qclass: D.ClassINET}
- 	for name, r := range map[string]*Resolver{"default-nameserver": bootstrap, "main": main, "proxy": proxy} {
--		if _, _, hit := getMsgFromCache(r.cache, question); hit {
-+		if _, _, hit := getMsgFromCache(r.cache, question.String()); hit {
- 			t.Errorf("the %s answer outlived ClearAll", name)
- 		}
- 	}
 diff --git a/dns/request_scope_test.go b/dns/request_scope_test.go
 new file mode 100644
 index 00000000..7789dac5
@@ -214,10 +201,10 @@ index 00000000..7789dac5
 +func (u *blockingUpstream) Address() string  { return "fake://blocking" }
 +func (u *blockingUpstream) ResetConnection() {}
 diff --git a/dns/resolver.go b/dns/resolver.go
-index e8a03ddd..a460b468 100644
+index 9438590c..19461977 100644
 --- a/dns/resolver.go
 +++ b/dns/resolver.go
-@@ -187,17 +187,21 @@ func (r *Resolver) exchangeCached(ctx context.Context, m *D.Msg) (msg *D.Msg, er
+@@ -166,17 +166,20 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
  	refreshing := false
  	defer func() {
  		if !refreshing && (continueFetch || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
@@ -233,15 +220,15 @@ index e8a03ddd..a460b468 100644
  		}
  	}()
  
- 	q := m.Question[0]
+-	q := m.Question[0]
  	domain := msgToDomain(m)
 -	msg, expireTime, hit := getMsgFromCache(r.cache, q)
 +	key := cacheKey(m)
 +	msg, expireTime, hit := getMsgFromCache(r.cache, key)
  	if hit {
  		log.Debugln("[DNS] cache hit %s --> %s, expire at %s", domain, msgToLogString(msg), expireTime.Format("2006-01-02 15:04:05"))
- 		r.traceCacheHit(ctx, q, msg)
-@@ -229,7 +233,7 @@ func (r *Resolver) exchangeWithExpired(ctx context.Context, query, expired *D.Ms
+ 		now := time.Now()
+@@ -207,7 +210,7 @@ func (r *Resolver) exchangeWithExpired(ctx context.Context, query, expired *D.Ms
  		return nil, err
  	}
  	query = query.Copy()
@@ -250,7 +237,7 @@ index e8a03ddd..a460b468 100644
  		refreshCtx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
  		defer cancel()
  		return r.exchangeWithoutCache(refreshCtx, query)
-@@ -258,7 +262,11 @@ func (r *Resolver) exchangeWithExpired(ctx context.Context, query, expired *D.Ms
+@@ -236,7 +239,11 @@ func (r *Resolver) exchangeWithExpired(ctx context.Context, query, expired *D.Ms
  
  // ExchangeWithoutCache a batch of dns request, and it do NOT GET from cache
  func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
@@ -262,7 +249,7 @@ index e8a03ddd..a460b468 100644
  
  	retryNum := 0
  	retryMax := 3
-@@ -278,7 +286,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
+@@ -254,7 +261,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
  			}
  
  			if cache {
@@ -270,17 +257,17 @@ index e8a03ddd..a460b468 100644
 +				putMsgToCache(r.cache, q, key, result)
  			}
  		}()
- 		defer func() { trace.finish(result, err) }()
-@@ -307,7 +315,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
- 		}
+ 
+@@ -272,7 +279,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
  		return
  	}
+ 
 -	ch := r.group.DoChan(q.String(), fn)
 +	ch := r.group.DoChan(key, fn)
  
  	var result singleflight.Result[*D.Msg]
  
-@@ -323,7 +331,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
+@@ -288,7 +295,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
  				result := <-ch
  				ret, err, shared := result.Val, result.Err, result.Shared
  				if err != nil && !shared && ret.Opcode < retryMax { // retry
@@ -289,7 +276,7 @@ index e8a03ddd..a460b468 100644
  				}
  			}()
  			return nil, ctx.Err()
-@@ -332,7 +340,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
+@@ -297,7 +304,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
  
  	ret, err, shared := result.Val, result.Err, result.Shared
  	if err != nil && !shared && ret.Opcode < retryMax { // retry
@@ -335,7 +322,7 @@ index 962457c5..e770923a 100644
  	}
  }
 diff --git a/dns/util.go b/dns/util.go
-index 71dcaf06..765c162f 100644
+index 0a0c6e48..3b7d32f6 100644
 --- a/dns/util.go
 +++ b/dns/util.go
 @@ -45,10 +45,33 @@ func updateTTL(records []D.RR, ttl uint32) {

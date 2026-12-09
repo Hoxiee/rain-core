@@ -133,15 +133,29 @@ prepare_series() {
       # The scratch tree has tracked files and nonignored untracked files, but
       # not ignored ones. A patch that creates a path already present as
       # ignored would pass here and fail on the real tree, so check those.
-      local path
+      local line path
+      declare -A gone=()
       for ((i=applied; i<${#patches[@]}; i++)); do
         p=${patches[$i]}
-        while IFS= read -r path; do
-          [ -n "$path" ] || continue
-          [ ! -e "$target/$path" ] ||
-            die "patch $p creates $path, which already exists in the target"
-        done < <(git -C "$target" apply --summary "$(patch_path "$p")" 2>/dev/null |
-          sed -n 's/^ create mode [0-9]* //p')
+        while IFS= read -r line; do
+          case "$line" in
+            " create mode "*)
+              path=${line#" create mode "}
+              path=${path#* }
+              if [ -n "${gone[$path]:-}" ]; then
+                unset 'gone[$path]'
+                continue
+              fi
+              [ ! -e "$target/$path" ] ||
+                die "patch $p creates $path, which already exists in the target"
+              ;;
+            " delete mode "*)
+              path=${line#" delete mode "}
+              path=${path#* }
+              gone[$path]=1
+              ;;
+          esac
+        done < <(git -C "$target" apply --summary "$(patch_path "$p")" 2>/dev/null)
       done
       return
     fi

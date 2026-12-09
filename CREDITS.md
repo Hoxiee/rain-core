@@ -69,9 +69,9 @@ authoritative.
 ## Composition hardening
 
 Rain-core's RC audit is carried separately from the donor ports: `xray/0074`–`0080`,
-`xray/0117`–`0118` and `rainclash/0026`–`0034`. These patches repair Finalmask
+`xray/0117`–`0121`, `rainclash/0026`–`0030` and `rainclash/0032`–`0034`. These patches repair Finalmask
 lifecycle/deadlines, XHTTP I/O and session validation, DNS cancellation and request scope,
 provider ownership, internal Site Lock routing, XDRIVE worker joins and close bounds, and
-mihomo Vision classification. The DNS ECS cache key follows Citrus at `648e4eb7`; the donor
+mihomo Vision classification across TCP reads and TLS records. The DNS ECS cache key follows Citrus at `648e4eb7`; the donor
 source claims and exact patch hashes remain in `provenance.toml`, and missing historical donor
 revisions are explicitly identified there.

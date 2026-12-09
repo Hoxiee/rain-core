@@ -80,6 +80,26 @@ before_ignored=$(snapshot)
 reject check "$target" --profile ignored
 [ "$(snapshot)" = "$before_ignored" ] || fail 'ignored preflight mutated target'
 rm "$target/ignored.go"
+cat > "$tmp/series/patches/test/delete-value.patch" <<'PATCH'
+diff --git a/value b/value
+deleted file mode 100644
+--- a/value
++++ /dev/null
+@@ -1 +0,0 @@
+-base
+PATCH
+cat > "$tmp/series/patches/test/create-value.patch" <<'PATCH'
+diff --git a/value b/value
+new file mode 100644
+--- /dev/null
++++ b/value
+@@ -0,0 +1 @@
++base
+PATCH
+printf 'test/delete-value.patch\ntest/create-value.patch\n' > "$tmp/series/profiles/recreate.txt"
+before_recreate=$(snapshot)
+"$manager" check "$target" --profile recreate >/dev/null
+[ "$(snapshot)" = "$before_recreate" ] || fail 'recreate preflight mutated target'
 printf 'package unrelated\n' > "$target/untracked file.go"
 printf 'staged data\n' > "$target/staged.txt"
 git -C "$target" add value staged.txt
