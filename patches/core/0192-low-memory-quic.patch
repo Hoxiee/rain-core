@@ -1,6 +1,6 @@
 Low-memory QUIC receive windows
 
-Source: ported from Rerowros/veles adapter/outbound/quic_window.go and its tests (GPL-3.0).
+Source: ported from Rerowros/veles 02c91175 adapter/outbound/quic_window.go and its tests (GPL-3.0).
 
 diff --git a/adapter/outbound/hysteria.go b/adapter/outbound/hysteria.go
 index fdf1644..27eb346 100644

@@ -305,8 +305,8 @@ consolidated_from = ["diagnostics/0001-probe-error-details.patch", "diagnostics/
 
 [[patch]]
 path = "core/0170-adaptive-relay.patch"
-sha256 = "5efbcb699ef9f0d32c8c6f935cd5ab1da1a14e17a6e2d710ca6a3499044a0720"
-source_claim = "ported from getmikan/Citrus common/net/relay_copy.go and relay_yield.go (GPL-3.0), via Rerowros/veles (GPL-3.0), without relay batching."
+sha256 = "b94d13558ed9490aa060569d4837c229f0d47e26a31d1b66f657ee9596c0f656"
+source_claim = "ported from getmikan/Citrus 648e4eb7 common/net/relay_copy.go and relay_yield.go and Rerowros/veles 02c91175 (GPL-3.0), without relay batching."
 files = ["common/net/relay_copy.go", "common/net/relay_copy_test.go", "common/net/relay_yield.go", "common/net/sing.go"]
 imported_patch_revision = ""
 imported_patch_sha256 = ""
@@ -345,8 +345,8 @@ consolidated_from = []
 
 [[patch]]
 path = "core/0192-low-memory-quic.patch"
-sha256 = "f3d726ca6f3cbcc68f8bf70431971a5172a90b7a73d504e5d1f32b567b4ea539"
-source_claim = "ported from Rerowros/veles adapter/outbound/quic_window.go and its tests (GPL-3.0)."
+sha256 = "cfe9c9f1f78211faeb6726c569258509b0ccc3a5d9642c9769695cf0f726f209"
+source_claim = "ported from Rerowros/veles 02c91175 adapter/outbound/quic_window.go and its tests (GPL-3.0)."
 files = ["adapter/outbound/hysteria.go", "adapter/outbound/hysteria2.go", "adapter/outbound/quic_window.go", "adapter/outbound/quic_window_lowmem_test.go", "adapter/outbound/quic_window_standard_test.go", "adapter/outbound/quic_window_test.go", "adapter/outbound/shadowquic.go", "adapter/outbound/tuic.go"]
 imported_patch_revision = ""
 imported_patch_sha256 = ""

@@ -1,6 +1,6 @@
 Adaptive relay buffers for idle connections
 
-Source: ported from getmikan/Citrus common/net/relay_copy.go and relay_yield.go (GPL-3.0), via Rerowros/veles (GPL-3.0), without relay batching.
+Source: ported from getmikan/Citrus 648e4eb7 common/net/relay_copy.go and relay_yield.go and Rerowros/veles 02c91175 (GPL-3.0), without relay batching.
 
 diff --git a/common/net/relay_copy.go b/common/net/relay_copy.go
 new file mode 100644
