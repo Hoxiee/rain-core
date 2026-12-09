@@ -2,7 +2,9 @@
 
 Baseline: rain-core `97c6d3ee76c83b50ecf9795d7aad5d1b15acc30f` on mihomo
 `0455d0d28c4526937380505153e65a843d8612e8` (`v1.19.34`). The current series has
-139 patches, including `xray/0115` for caller-buffer ownership in pinned smux.
+140 patches, including `xray/0115` for caller-buffer ownership in pinned smux
+and `0116` for enrollment control-body bounds. The broad matrix below tested
+139 patches; focused `0116` acceptance is recorded separately below.
 RC-001..RC-018 are fixed. Evidence is bounded regression/build evidence, not an
 exhaustive audit of every donor patch, peer, or platform. No commit, push,
 deploy, or production rollout was made.
@@ -103,6 +105,13 @@ isolated snapshot; unrelated tracked/staged/untracked work is preserved.
   enqueue-barrier tests fail the original on all three early returns and pass
   100 race repetitions corrected. The upstream 8 GiB transfer test timed out;
   its separate 24-hour fake-writer harness is excluded from the local copy.
+- `0116`: enrollment control requests and responses are capped at 64 KiB;
+  declared oversize is rejected before reading, and unknown/dishonest sizes stop
+  at limit+1. Requests return HTTP 413. Valid unknown protobuf fields within the
+  limit and true/false replies retain compatibility. Applied-patch regressions
+  passed race x100, the full transport race x10, live enrollment both ways
+  x10, and the full stock-V2Ray TLSMirror interop matrix under race x3 (47.249s).
+  These focused checks do not extend the prior 42-build matrix to 140 patches.
 - `rainclash/0028-0030`, `flclash/0003`, `diagnostics/0002`: idle health checks
   release shared ping claims; flow evidence uses the dialed leaf; rejected
   trackers publish no progress; initial rule-provider loads precede `OnRunning`

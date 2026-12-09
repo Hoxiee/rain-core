@@ -1283,3 +1283,12 @@ files = ["go.mod", "third_party/smux/LICENSE", "third_party/smux/go.mod", "third
 imported_patch_revision = ""
 imported_patch_sha256 = ""
 own_fixes = []
+
+[[patch]]
+path = "xray/0116-tlsmirror-control-body-bounds.patch"
+sha256 = "e6d794917daa8f104a2cbcba1645103c5dff132de037792d0e2bcb08931563bc"
+source_claim = "own composition hardening of carried TLSMirror control HTTP handling."
+files = ["transport/tlsmirror/enrollment.go", "transport/tlsmirror/enrollment_resource_test.go"]
+imported_patch_revision = ""
+imported_patch_sha256 = ""
+own_fixes = []

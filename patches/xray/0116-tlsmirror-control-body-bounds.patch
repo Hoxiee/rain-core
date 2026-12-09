@@ -1,0 +1,327 @@
+Bound TLSMirror enrollment control request and response bodies
+
+Source: own composition hardening of carried TLSMirror control HTTP handling.
+
+--- a/transport/tlsmirror/enrollment.go
++++ b/transport/tlsmirror/enrollment.go
+@@ -20,6 +20,21 @@
+ 
+ const enrollmentControlConnectionPostfix = ".tlsmirror-controlconnection.v2fly.arpa"
+ 
++const enrollmentMaxControlBodyBytes int64 = 64 << 10
++
++var errEnrollmentControlBodyTooLarge = errors.New("tlsmirror: enrollment control body exceeds 65536 bytes")
++
++func readEnrollmentControlBody(body io.Reader) ([]byte, error) {
++	data, err := io.ReadAll(io.LimitReader(body, enrollmentMaxControlBodyBytes+1))
++	if err != nil {
++		return nil, err
++	}
++	if int64(len(data)) > enrollmentMaxControlBodyBytes {
++		return nil, errEnrollmentControlBodyTooLarge
++	}
++	return data, nil
++}
++
+ var enrollmentBase32 = base32.NewEncoding("0123456789abcdefghijklmnopqrstuv").WithPadding(base32.NoPadding)
+ 
+ type connectionLoopbackPrevention struct {
+@@ -75,31 +90,7 @@
+ 	processor := enrollmentProcessorFor(key)
+ 	listener := newSingleConnListener(conn)
+ 	server := &http.Server{
+-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+-			body, err := io.ReadAll(r.Body)
+-			if err != nil {
+-				http.Error(w, "failed to read request body: "+err.Error(), http.StatusInternalServerError)
+-				return
+-			}
+-			req, err := unmarshalEnrollmentConfirmationReq(body)
+-			if err != nil {
+-				http.Error(w, "failed to unmarshal request: "+err.Error(), http.StatusBadRequest)
+-				return
+-			}
+-			enrolled, err := processor.verify(req)
+-			if err != nil {
+-				http.Error(w, "failed to verify connection enrollment: "+err.Error(), http.StatusInternalServerError)
+-				return
+-			}
+-			responseBody := marshalEnrollmentConfirmationResp(enrolled)
+-			w.Header().Set("Content-Type", "application/octet-stream")
+-			w.Header().Set("Content-Length", strconv.Itoa(len(responseBody)))
+-			w.WriteHeader(http.StatusOK)
+-			_, _ = w.Write(responseBody)
+-			if flusher, ok := w.(http.Flusher); ok {
+-				flusher.Flush()
+-			}
+-		}),
++		Handler:   newEnrollmentControlHandler(processor),
+ 		Protocols: new(http.Protocols),
+ 	}
+ 	server.Protocols.SetHTTP2(true)
+@@ -124,6 +115,42 @@
+ 	return err
+ }
+ 
++func newEnrollmentControlHandler(processor *enrollmentProcessor) http.Handler {
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.ContentLength > enrollmentMaxControlBodyBytes {
++			http.Error(w, errEnrollmentControlBodyTooLarge.Error(), http.StatusRequestEntityTooLarge)
++			return
++		}
++		body, err := readEnrollmentControlBody(r.Body)
++		if err != nil {
++			if errors.Is(err, errEnrollmentControlBodyTooLarge) {
++				http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
++				return
++			}
++			http.Error(w, "failed to read request body: "+err.Error(), http.StatusInternalServerError)
++			return
++		}
++		req, err := unmarshalEnrollmentConfirmationReq(body)
++		if err != nil {
++			http.Error(w, "failed to unmarshal request: "+err.Error(), http.StatusBadRequest)
++			return
++		}
++		enrolled, err := processor.verify(req)
++		if err != nil {
++			http.Error(w, "failed to verify connection enrollment: "+err.Error(), http.StatusInternalServerError)
++			return
++		}
++		responseBody := marshalEnrollmentConfirmationResp(enrolled)
++		w.Header().Set("Content-Type", "application/octet-stream")
++		w.Header().Set("Content-Length", strconv.Itoa(len(responseBody)))
++		w.WriteHeader(http.StatusOK)
++		_, _ = w.Write(responseBody)
++		if flusher, ok := w.(http.Flusher); ok {
++			flusher.Flush()
++		}
++	})
++}
++
+ func (c *Conn) verifyConnectionEnrollment(ctx context.Context, cfg ClientConfig) error {
+ 	if cfg.EnrollmentDialer == nil {
+ 		return errors.New("tlsmirror: connection enrolment requires an enrollment dialer")
+@@ -174,7 +201,10 @@
+ 	if httpResp.StatusCode != http.StatusOK {
+ 		return fmt.Errorf("tlsmirror: unexpected enrollment response status %d", httpResp.StatusCode)
+ 	}
+-	respBody, err := io.ReadAll(httpResp.Body)
++	if httpResp.ContentLength > enrollmentMaxControlBodyBytes {
++		return errEnrollmentControlBodyTooLarge
++	}
++	respBody, err := readEnrollmentControlBody(httpResp.Body)
+ 	if err != nil {
+ 		return err
+ 	}
+--- /dev/null
++++ b/transport/tlsmirror/enrollment_resource_test.go
+@@ -0,0 +1,208 @@
++package tlsmirror
++
++import (
++	"bytes"
++	"errors"
++	"io"
++	"testing"
++
++	"github.com/metacubex/http"
++	"github.com/metacubex/http/httptest"
++)
++
++type enrollmentCountingReader struct {
++	remaining int64
++	read      int64
++}
++
++func (r *enrollmentCountingReader) Read(p []byte) (int, error) {
++	if r.remaining <= 0 {
++		return 0, io.EOF
++	}
++	if int64(len(p)) > r.remaining {
++		p = p[:r.remaining]
++	}
++	for i := range p {
++		p[i] = 0
++	}
++	r.read += int64(len(p))
++	r.remaining -= int64(len(p))
++	return len(p), nil
++}
++
++func (r *enrollmentCountingReader) Close() error {
++	return nil
++}
++
++func testEnrollmentProcessor() *enrollmentProcessor {
++	return &enrollmentProcessor{primaryKey: make([]byte, 32)}
++}
++
++func protoVarintLen(value uint64) int {
++	n := 1
++	for value >= 0x80 {
++		value >>= 7
++		n++
++	}
++	return n
++}
++
++// padEnrollmentBodyTo appends a single unknown length-delimited protobuf field
++// so that the encoded body is exactly size bytes.
++func padEnrollmentBodyTo(t *testing.T, base []byte, size int) []byte {
++	t.Helper()
++	tag := appendProtoVarint(nil, 100<<3|2)
++	remaining := size - len(base)
++	payload := 0
++	for range 8 {
++		payload = remaining - len(tag) - protoVarintLen(uint64(payload))
++	}
++	pad := appendProtoVarint(nil, uint64(payload))
++	if len(base)+len(tag)+len(pad)+payload != size {
++		t.Fatalf("cannot pad enrollment body to %d bytes", size)
++	}
++	out := make([]byte, 0, size)
++	out = append(out, base...)
++	out = append(out, tag...)
++	out = append(out, pad...)
++	out = append(out, make([]byte, payload)...)
++	return out
++}
++
++func TestEnrollmentControlHandlerAcceptsExactLimit(t *testing.T) {
++	var clientRandom, serverRandom [32]byte
++	clientRandom[0] = 1
++	serverRandom[0] = 2
++	processor := testEnrollmentProcessor()
++	release, err := processor.add(clientRandom, serverRandom, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(release)
++
++	base := marshalEnrollmentConfirmationReq(enrollmentConfirmationReq{
++		clientRandom: clientRandom[:],
++		serverRandom: serverRandom[:],
++	})
++	body := padEnrollmentBodyTo(t, base, int(enrollmentMaxControlBodyBytes))
++	req := httptest.NewRequest(http.MethodPost, "http://enrollment.test/", bytes.NewReader(body))
++	if req.ContentLength != enrollmentMaxControlBodyBytes {
++		t.Fatalf("unexpected test content length %d", req.ContentLength)
++	}
++	rec := httptest.NewRecorder()
++	newEnrollmentControlHandler(processor).ServeHTTP(rec, req)
++	if rec.Code != http.StatusOK {
++		t.Fatalf("expected status 200 for exact-limit body, got %d: %s", rec.Code, rec.Body.String())
++	}
++	enrolled, err := unmarshalEnrollmentConfirmationResp(rec.Body.Bytes())
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !enrolled {
++		t.Fatal("expected enrolled response for registered handshake")
++	}
++}
++
++func TestEnrollmentControlHandlerEnrolledFalse(t *testing.T) {
++	processor := testEnrollmentProcessor()
++	var clientRandom, serverRandom [32]byte
++	clientRandom[0] = 3
++	serverRandom[0] = 4
++	body := marshalEnrollmentConfirmationReq(enrollmentConfirmationReq{
++		clientRandom: clientRandom[:],
++		serverRandom: serverRandom[:],
++	})
++	req := httptest.NewRequest(http.MethodPost, "http://enrollment.test/", bytes.NewReader(body))
++	rec := httptest.NewRecorder()
++	newEnrollmentControlHandler(processor).ServeHTTP(rec, req)
++	if rec.Code != http.StatusOK {
++		t.Fatalf("expected status 200, got %d: %s", rec.Code, rec.Body.String())
++	}
++	enrolled, err := unmarshalEnrollmentConfirmationResp(rec.Body.Bytes())
++	if err != nil {
++		t.Fatal(err)
++	}
++	if enrolled {
++		t.Fatal("expected not-enrolled response for unregistered handshake")
++	}
++}
++
++func TestEnrollmentControlHandlerRejectsMaxPlusOne(t *testing.T) {
++	body := make([]byte, enrollmentMaxControlBodyBytes+1)
++	req := httptest.NewRequest(http.MethodPost, "http://enrollment.test/", bytes.NewReader(body))
++	req.ContentLength = -1
++	rec := httptest.NewRecorder()
++	newEnrollmentControlHandler(testEnrollmentProcessor()).ServeHTTP(rec, req)
++	if rec.Code != http.StatusRequestEntityTooLarge {
++		t.Fatalf("expected status 413, got %d: %s", rec.Code, rec.Body.String())
++	}
++}
++
++func TestEnrollmentControlHandlerBoundsOversizeBodies(t *testing.T) {
++	const hugeBody = 10 << 20
++	cases := []struct {
++		name          string
++		contentLength int64
++		wantRead      int64
++	}{
++		{"declared over limit is rejected before read", enrollmentMaxControlBodyBytes + 1, 0},
++		{"unknown content length is bounded", -1, enrollmentMaxControlBodyBytes + 1},
++		{"dishonest content length is bounded", 16, enrollmentMaxControlBodyBytes + 1},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			body := &enrollmentCountingReader{remaining: hugeBody}
++			req := httptest.NewRequest(http.MethodPost, "http://enrollment.test/", body)
++			req.ContentLength = tc.contentLength
++			rec := httptest.NewRecorder()
++			newEnrollmentControlHandler(testEnrollmentProcessor()).ServeHTTP(rec, req)
++			if rec.Code != http.StatusRequestEntityTooLarge {
++				t.Fatalf("expected status 413, got %d: %s", rec.Code, rec.Body.String())
++			}
++			if body.read != tc.wantRead {
++				t.Fatalf("expected %d body bytes read, got %d", tc.wantRead, body.read)
++			}
++			if !bytes.Contains(rec.Body.Bytes(), []byte(errEnrollmentControlBodyTooLarge.Error())) {
++				t.Fatalf("expected explicit oversize error, got %q", rec.Body.String())
++			}
++		})
++	}
++}
++
++func TestReadEnrollmentControlBodyBounds(t *testing.T) {
++	exact := bytes.Repeat([]byte{0x08}, int(enrollmentMaxControlBodyBytes))
++	data, err := readEnrollmentControlBody(bytes.NewReader(exact))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(data) != len(exact) {
++		t.Fatalf("expected %d bytes, got %d", len(exact), len(data))
++	}
++
++	if _, err = readEnrollmentControlBody(bytes.NewReader(append(exact, 0))); !errors.Is(err, errEnrollmentControlBodyTooLarge) {
++		t.Fatalf("expected oversize error for max+1 body, got %v", err)
++	}
++
++	body := &enrollmentCountingReader{remaining: 10 << 20}
++	if _, err = readEnrollmentControlBody(body); !errors.Is(err, errEnrollmentControlBodyTooLarge) {
++		t.Fatalf("expected oversize error for large body, got %v", err)
++	}
++	if body.read != enrollmentMaxControlBodyBytes+1 {
++		t.Fatalf("expected %d bytes read, got %d", enrollmentMaxControlBodyBytes+1, body.read)
++	}
++}
++
++func TestEnrollmentResponseUnknownFieldsAtLimit(t *testing.T) {
++	body := padEnrollmentBodyTo(t, marshalEnrollmentConfirmationResp(true), int(enrollmentMaxControlBodyBytes))
++	data, err := readEnrollmentControlBody(bytes.NewReader(body))
++	if err != nil {
++		t.Fatal(err)
++	}
++	enrolled, err := unmarshalEnrollmentConfirmationResp(data)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !enrolled {
++		t.Fatal("expected enrolled response to survive unknown fields at the limit")
++	}
++}
