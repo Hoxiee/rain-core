@@ -1,0 +1,39 @@
+Reject XHTTP packet size ranges containing zero
+
+Source: Rain Core progress fix for inherited XHTTP packet-up configuration (GPL-3.0).
+
+diff --git a/transport/xhttp/config.go b/transport/xhttp/config.go
+--- a/transport/xhttp/config.go
++++ b/transport/xhttp/config.go
+@@ -218,8 +218,8 @@
+ 	if err != nil {
+ 		return Range{}, fmt.Errorf("invalid sc-max-each-post-bytes: %w", err)
+ 	}
+-	if r.Max == 0 {
+-		return Range{}, fmt.Errorf("invalid sc-max-each-post-bytes: must be greater than zero")
++	if r.Min <= 0 {
++		return Range{}, fmt.Errorf("invalid sc-max-each-post-bytes: minimum must be greater than zero")
+ 	}
+ 	return r, nil
+ }
+diff --git a/transport/xhttp/packet_range_test.go b/transport/xhttp/packet_range_test.go
+new file mode 100644
+--- /dev/null
++++ b/transport/xhttp/packet_range_test.go
+@@ -0,0 +1,16 @@
++package xhttp
++
++import "testing"
++
++func TestPacketSizeRangeRequiresPositiveMinimum(t *testing.T) {
++	for _, value := range []string{"0", "0-1", "0-1000000"} {
++		if _, err := (&Config{ScMaxEachPostBytes: value}).GetNormalizedScMaxEachPostBytes(); err == nil {
++			t.Errorf("accepted packet size range %q with a zero-sized sample", value)
++		}
++	}
++	for _, value := range []string{"", "1", "1-1000000"} {
++		if _, err := (&Config{ScMaxEachPostBytes: value}).GetNormalizedScMaxEachPostBytes(); err != nil {
++			t.Errorf("rejected positive packet size range %q: %v", value, err)
++		}
++	}
++}

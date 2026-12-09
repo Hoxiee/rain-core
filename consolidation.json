@@ -1,0 +1,70 @@
+{
+  "format": 1,
+  "groups": [
+    {
+      "target": "diagnostics/0002-proxy-transfer-test.patch",
+      "sha256": "c8836bda321c4940adb80461fafdc21cfecc56e0fbc15af21ee9956108393064",
+      "components": [
+        {
+          "path": "diagnostics/0002-proxy-transfer-test.patch",
+          "sha256": "098764e9fd62b5dbcfa91aa939ac1ca244161bc9e2d758acf11bbce1f54d4ff7",
+          "source_claim": "ClashFest core patch 0024 (GPL-3.0); the router hunk was adapted because RainClash does not carry the desync routes, and the test helper is local.",
+          "files": [
+            "hub/route/proxies.go",
+            "hub/route/proxy_transfer.go",
+            "hub/route/proxy_transfer_test.go"
+          ],
+          "imported_patch_revision": "97c6d3ee76c83b50ecf9795d7aad5d1b15acc30f",
+          "imported_patch_sha256": "098764e9fd62b5dbcfa91aa939ac1ca244161bc9e2d758acf11bbce1f54d4ff7",
+          "own_fixes": [
+            "diagnostics/0004-transfer-duration-bounds.patch"
+          ]
+        },
+        {
+          "path": "diagnostics/0004-transfer-duration-bounds.patch",
+          "sha256": "4a0113845d51e737e60c8d055238522ef91e62554e0a63583c6ba9c35a6bd0b1",
+          "source_claim": "Rain Core transfer diagnostics fix (GPL-3.0).",
+          "files": [
+            "hub/route/proxy_transfer.go",
+            "hub/route/proxy_transfer_test.go"
+          ],
+          "imported_patch_revision": "",
+          "imported_patch_sha256": "",
+          "own_fixes": []
+        }
+      ]
+    },
+    {
+      "target": "xray/0068-openvpn-subject-exact.patch",
+      "sha256": "dc3aeff0b5d940f6e617534b46016d92fda7980e622896461ba5f80e217fe17a",
+      "components": [
+        {
+          "path": "xray/0068-openvpn-subject-exact.patch",
+          "sha256": "9f8caf5ac6940db486588352d29938b134f1ad9a74d0634d041b9afdd7703041",
+          "source_claim": "OpenVPN ssl_verify.c X509_NAME_print_ex + strcmp semantics.",
+          "files": [
+            "transport/openvpn/identity.go",
+            "transport/openvpn/identity_test.go"
+          ],
+          "imported_patch_revision": "97c6d3ee76c83b50ecf9795d7aad5d1b15acc30f",
+          "imported_patch_sha256": "9f8caf5ac6940db486588352d29938b134f1ad9a74d0634d041b9afdd7703041",
+          "own_fixes": [
+            "xray/0089-openvpn-subject-rdn.patch"
+          ]
+        },
+        {
+          "path": "xray/0089-openvpn-subject-rdn.patch",
+          "sha256": "9fdd7e2d0b3ffa323e4a9126fa03b8c54b6dcbbcfc802d067d7efe31d0b49439",
+          "source_claim": "Rain Core compatibility fix against OpenVPN OpenSSL subject rendering (GPL-3.0).",
+          "files": [
+            "transport/openvpn/identity.go",
+            "transport/openvpn/identity_test.go"
+          ],
+          "imported_patch_revision": "",
+          "imported_patch_sha256": "",
+          "own_fixes": []
+        }
+      ]
+    }
+  ]
+}

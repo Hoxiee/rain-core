@@ -48,6 +48,9 @@ kept wherever the source had them.
 
 ## Libraries referenced by the patches
 
+- [metacubex/smux](https://github.com/metacubex/smux) — MIT. Patch `xray/0115`
+  carries a minimal local copy of revision `d0c8756d3141` with its license,
+  fixes queued-write payload ownership and adds deterministic regression tests.
 - [metacubex/utls](https://github.com/metacubex/utls) — BSD-3-Clause. The TLS fingerprint
   implementation the patches extend without forking.
 - [metacubex/mldsa](https://github.com/metacubex/mldsa) — BSD-3-Clause. The ML-DSA-65

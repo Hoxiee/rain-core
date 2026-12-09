@@ -1,0 +1,99 @@
+Wait for rule providers before activating the loaded profile
+
+Source: Rain Core fix for FlClash host integration (GPL-3.0).
+
+diff --git a/hub/executor/executor.go b/hub/executor/executor.go
+index f1bc2f5..20855fb 100644
+--- a/hub/executor/executor.go
++++ b/hub/executor/executor.go
+@@ -112,9 +112,9 @@ func ApplyConfig(cfg *config.Config, force bool) {
+ 	tunnel.OnInnerLoading()
+ 
+ 	initInnerTcp()
+-	loadProvider(cfg.Providers)
++	loadProvider(cfg.Providers, false)
+ 	updateProfile(cfg)
+-	loadProvider(cfg.RuleProviders)
++	loadProvider(cfg.RuleProviders, true)
+ 	runtime.GC()
+ 	tunnel.OnRunning()
+ 	updateUpdater(cfg)
+@@ -320,7 +320,7 @@ func updateRules(rules []C.Rule, subRules map[string][]C.Rule, ruleProviders map
+ 	tunnel.UpdateRules(rules, subRules, ruleProviders)
+ }
+ 
+-func loadProvider[T P.Provider](providers map[string]T) {
++func loadProvider[T P.Provider](providers map[string]T, wait bool) {
+ 	load := func(pv T) {
+ 		name := pv.Name()
+ 		if pv.VehicleType() == P.Compatible {
+@@ -358,6 +358,9 @@ func loadProvider[T P.Provider](providers map[string]T) {
+ 			load(pv)
+ 		}()
+ 	}
++	if wait {
++		wg.Wait()
++	}
+ }
+ 
+ func updateSniffer(snifferConfig *sniffer.Config) {
+diff --git a/hub/executor/provider_load_test.go b/hub/executor/provider_load_test.go
+new file mode 100644
+index 0000000..751edbc
+--- /dev/null
++++ b/hub/executor/provider_load_test.go
+@@ -0,0 +1,54 @@
++package executor
++
++import (
++	"testing"
++	"testing/synctest"
++
++	P "github.com/metacubex/mihomo/constant/provider"
++)
++
++type gatedInitialProvider struct {
++	P.Provider
++	release chan struct{}
++}
++
++func (*gatedInitialProvider) Name() string               { return "gated-test" }
++func (*gatedInitialProvider) VehicleType() P.VehicleType { return P.Compatible }
++func (p *gatedInitialProvider) Initial() error {
++	<-p.release
++	return nil
++}
++
++func TestProviderLoadRulesWaitButProxiesCanContinue(t *testing.T) {
++	for _, tc := range []struct {
++		name string
++		wait bool
++	}{
++		{"rule", true},
++		{"proxy", false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			synctest.Test(t, func(t *testing.T) {
++				release := make(chan struct{})
++				returned := make(chan struct{})
++				go func() {
++					loadProvider(map[string]*gatedInitialProvider{"test": {release: release}}, tc.wait)
++					close(returned)
++				}()
++				synctest.Wait()
++				select {
++				case <-returned:
++					if tc.wait {
++						t.Error("rule loading returned before Initial completed")
++					}
++				default:
++					if !tc.wait {
++						t.Error("proxy loading waited for Initial to complete")
++					}
++				}
++				close(release)
++				<-returned
++			})
++		})
++	}
++}

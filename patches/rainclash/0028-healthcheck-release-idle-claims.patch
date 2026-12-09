@@ -1,0 +1,64 @@
+Release scheduled ping claims on skipped health-check cycles
+
+Source: Rain Core health-check lifecycle fix (GPL-3.0).
+
+diff --git a/adapter/provider/healthcheck.go b/adapter/provider/healthcheck.go
+index 90df3ba..263a0b8 100644
+--- a/adapter/provider/healthcheck.go
++++ b/adapter/provider/healthcheck.go
+@@ -114,6 +114,7 @@ func (hc *HealthCheck) process() {
+ 			case hcSkip:
+ 				log.Debugln("Skip once health check because we are lazy")
+ 			default:
++				deferred = false
+ 				hc.scheduledCheck()
+ 			}
+ 		case <-wake:
+@@ -374,6 +375,7 @@ func (hc *HealthCheck) pingLoop(url string, profile *pingconfig.Profile) {
+ 		start := time.Now()
+ 		timer.Reset(cycle)
+ 		if !hc.pingCycleDue(cycle) {
++			pingconfig.Retain(hc, url, nil)
+ 			continue
+ 		}
+ 		hc.pingCycle(url, profile, rnd, sem, own, start)
+diff --git a/adapter/provider/healthcheck_lifecycle_test.go b/adapter/provider/healthcheck_lifecycle_test.go
+index cfea426..1e5e00f 100644
+--- a/adapter/provider/healthcheck_lifecycle_test.go
++++ b/adapter/provider/healthcheck_lifecycle_test.go
+@@ -5,9 +5,11 @@ import (
+ 	"math/rand"
+ 	"sync"
+ 	"testing"
++	"testing/synctest"
+ 	"time"
+ 
+ 	"github.com/metacubex/mihomo/common/utils"
++	"github.com/metacubex/mihomo/component/pingconfig"
+ 	C "github.com/metacubex/mihomo/constant"
+ 	"github.com/stretchr/testify/require"
+ )
+@@ -108,3 +110,23 @@ func TestHealthWakeRechecksOwnSuppressionAndScreen(t *testing.T) {
+ 		SetScreenOff(false)
+ 	}
+ }
++
++func TestIdleHealthCheckReleasesSharedPingClaim(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		p := newPingProxy("shared")
++		idle := NewHealthCheck([]C.Proxy{p}, pingURL, 100, 1, true, nil)
++		active := NewHealthCheck([]C.Proxy{p}, pingURL, 100, 1, false, nil)
++		defer active.close()
++		defer idle.close()
++		profile := pingProfile(pingURL, time.Second, 1)
++		require.True(t, pingconfig.Claim(idle, p, pingURL))
++		idle.launch(func() { idle.pingLoop(pingURL, profile) })
++		synctest.Wait()
++		require.False(t, pingconfig.Claim(active, p, pingURL))
++		time.Sleep(profile.Cycle())
++		synctest.Wait()
++		require.True(t, pingconfig.Claim(active, p, pingURL))
++		runCycle(active, profile, map[C.Proxy]time.Time{})
++		require.Equal(t, 1, p.count(pingURL))
++	})
++}

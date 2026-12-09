@@ -2,3 +2,4 @@
 include core.txt
 flclash/0001-flclash-host-integration.patch
 flclash/0002-finalmask-android-guard.patch
+flclash/0003-wait-for-rule-providers.patch

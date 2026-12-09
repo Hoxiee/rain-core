@@ -4,9 +4,16 @@
 ./transport/masque/
 ./transport/vless/muxcool/
 ./dns/
+./hub/executor/
+./hub/route/
 ./adapter/provider/
 ./tunnel/
+./tunnel/statistic/
 ./component/tls/
 ./component/pingconfig/
 ./component/resource/
 ./transport/vless/vision/
+./transport/openvpn/
+./adapter/inbound/
+./log/
+./transport/tlsmirror/

@@ -1,0 +1,47 @@
+Honor XDRIVE read deadlines before returning buffered bytes
+
+Source: Rain Core imported XDRIVE deadline fix (MPL-2.0).
+
+diff --git a/transport/xdrive/conn.go b/transport/xdrive/conn.go
+--- a/transport/xdrive/conn.go
++++ b/transport/xdrive/conn.go
+@@ -43,6 +43,11 @@
+ 	select {
+ 	case <-c.done:
+ 		return 0, net.ErrClosed
++	default:
++	}
++	select {
++	case <-c.readDeadline.Wait():
++		return 0, os.ErrDeadlineExceeded
+ 	default:
+ 	}
+ 	if len(c.readBuf) == 0 {
+diff --git a/transport/xdrive/read_deadline_test.go b/transport/xdrive/read_deadline_test.go
+new file mode 100644
+--- /dev/null
++++ b/transport/xdrive/read_deadline_test.go
+@@ -0,0 +1,23 @@
++package xdrive
++
++import (
++	"errors"
++	"os"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/common/net/deadline"
++)
++
++func TestBufferedReadHonorsExpiredDeadlineAndReset(t *testing.T) {
++	c := &Conn{readBuf: []byte("tail"), done: make(chan struct{}), readDeadline: deadline.MakePipeDeadline()}
++	c.SetReadDeadline(time.Now().Add(-time.Second))
++	b := make([]byte, 4)
++	if n, err := c.Read(b); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
++		t.Fatalf("expired deadline: n=%d err=%v", n, err)
++	}
++	c.SetReadDeadline(time.Time{})
++	if n, err := c.Read(b); n != 4 || err != nil || string(b) != "tail" {
++		t.Fatalf("after reset: n=%d err=%v data=%q", n, err, b)
++	}
++}

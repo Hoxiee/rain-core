@@ -19,16 +19,22 @@ SOURCES = [
     ('xray', 'XTLS/Xray-core', '676eaf66f8f05d4d558ee7a74b4736623d3feeb9'),
 ]
 FIXES = {
-    'xray/0041-finalmask.patch': ['xray/0074-finalmask-custom-lifecycle.patch', 'xray/0078-finalmask-packet-contracts.patch', 'xray/0080-vision-concurrent-classification.patch'],
-    'xray/0035-xhttp-conn-deadlines.patch': ['xray/0075-xhttp-io-lifecycle.patch'],
-    'xray/0038-xhttp-packet-up-pipelining.patch': ['xray/0075-xhttp-io-lifecycle.patch'],
+    'rainclash/0006-connection-progress.patch': ['rainclash/0030-rejected-tracker-progress.patch'],
+    'rainclash/0005-flow-evidence.patch': ['rainclash/0029-flow-evidence-connected-leaf.patch'],
+    'xray/0054-muxcool-protocol-hardening.patch': ['xray/0085-muxcool-truncated-frame-eof.patch'],
+    'flclash/0001-flclash-host-integration.patch': ['flclash/0003-wait-for-rule-providers.patch'],
+    'xray/0066-muxcool-carrier-lifecycle.patch': ['xray/0082-muxcool-shared-capacity-wakeup.patch'],
+    'xray/0002-reality-adaptive-mlkem.patch': ['xray/0081-reality-bound-mlkem-memo.patch'],
+    'xray/0041-finalmask.patch': ['xray/0074-finalmask-custom-lifecycle.patch', 'xray/0078-finalmask-packet-contracts.patch', 'xray/0080-vision-concurrent-classification.patch', 'xray/0084-udphop-unconnected-remote-only.patch', 'xray/0087-finalmask-noise-lifecycle.patch'],
+    'xray/0035-xhttp-conn-deadlines.patch': ['xray/0075-xhttp-io-lifecycle.patch', 'xray/0086-xhttp-server-abort-deadline.patch', 'xray/0091-xhttp-stream-request-drain.patch'],
+    'xray/0038-xhttp-packet-up-pipelining.patch': ['xray/0075-xhttp-io-lifecycle.patch', 'xray/0083-xhttp-packet-up-ownership.patch', 'xray/0090-xhttp-session-queue-cancellation.patch'],
     'xray/0014-dns-serve-expired.patch': ['xray/0076-dns-stale-cancellation.patch'],
     'rainclash/0019-xhttp-session-bounds.patch': ['xray/0077-xhttp-session-validation.patch'],
     'rainclash/0004-provider-health-scheduling.patch': ['rainclash/0026-healthcheck-lifecycle.patch'],
     'rainclash/0018-ping-config.patch': ['rainclash/0026-healthcheck-lifecycle.patch'],
-    'rainclash/0021-ping-loop-safety.patch': ['rainclash/0026-healthcheck-lifecycle.patch'],
+    'rainclash/0021-ping-loop-safety.patch': ['rainclash/0026-healthcheck-lifecycle.patch', 'rainclash/0028-healthcheck-release-idle-claims.patch'],
     'rainclash/0008-site-lock.patch': ['rainclash/0027-site-lock-inner-bypass.patch'],
-    'xray/0003-vless-xdrive.patch': ['xray/0079-xdrive-worker-shutdown.patch'],
+    'xray/0003-vless-xdrive.patch': ['xray/0079-xdrive-worker-shutdown.patch', 'xray/0088-xdrive-close-drain.patch', 'xray/0092-xdrive-token-cancellation.patch', 'xray/0094-xdrive-stall-timer-lifecycle.patch', 'xray/0095-xdrive-template-token-cancellation.patch', 'xray/0096-xdrive-wal-conflicting-objects.patch', 'xray/0097-xdrive-local-read-limit.patch', 'xray/0098-xdrive-buffered-read-deadline.patch', 'xray/0099-xdrive-accept-after-close.patch', 'xray/0100-xdrive-drive-pagination-cycle.patch', 'xray/0101-xdrive-drive-id-cache-bound.patch', 'xray/0104-xdrive-local-root-isolation.patch'],
     'xray/0030-xdrive-muxcool-citrus-fixes.patch': ['xray/0079-xdrive-worker-shutdown.patch'],
 }
 
@@ -37,7 +43,13 @@ def facts(path):
     data = path.read_bytes()
     text = data.decode()
     source = next((line.removeprefix('Source: ') for line in text.splitlines() if line.startswith('Source: ')), '')
-    files = re.findall(r'^diff --git a/(.*?) b/.*$', text, re.MULTILINE)
+    files = []
+    for direction in ([], ['--reverse']):
+        names = subprocess.run(['git', 'apply', '--numstat', '-z', *direction],
+                               cwd=ROOT, input=data, capture_output=True, check=True).stdout
+        files.extend(entry.split(b'\t', 2)[2].decode() for entry in names.split(b'\0') if entry)
+    if not files:
+        raise ValueError(f'{path}: no file changes in patch')
     return {'path': path.relative_to(ROOT / 'patches').as_posix(), 'sha256': hashlib.sha256(data).hexdigest(),
             'source_claim': source, 'files': list(dict.fromkeys(files))}
 
@@ -83,6 +95,28 @@ def check_manifest(path):
     for source in manifest['comparison_source']:
         if not re.fullmatch('[0-9a-f]{40}', source['commit']):
             raise ValueError(f'invalid comparison source: {source["id"]}')
+    consolidation = ROOT / 'consolidation.json'
+    if consolidation.exists():
+        history = json.loads(consolidation.read_text())
+        if history.get('format') != 1:
+            raise ValueError('unsupported consolidation format')
+        targets = set()
+        for group in history['groups']:
+            target = group['target']
+            if target in targets or target not in expected:
+                raise ValueError(f'invalid consolidation target: {target}')
+            targets.add(target)
+            if group['sha256'] != expected[target]['sha256']:
+                raise ValueError(f'{target}: stale consolidation hash')
+            components = group['components']
+            if len(components) < 2 or components[0]['path'] != target:
+                raise ValueError(f'{target}: invalid consolidation components')
+            names = [component['path'] for component in components]
+            if len(set(names)) != len(names) or any(name in expected for name in names[1:]):
+                raise ValueError(f'{target}: duplicate or still active component')
+            for component in components:
+                if not re.fullmatch('[0-9a-f]{64}', component['sha256']):
+                    raise ValueError(f'{target}: invalid component hash')
     print(f'provenance ok: {len(actual)} patches')
 
 

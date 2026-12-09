@@ -1,0 +1,299 @@
+Bound XDRIVE listing pages, entries and aggregate response bytes
+
+Source: Rain Core resource hardening for imported XDRIVE storage (MPL-2.0).
+
+diff --git a/transport/xdrive/storage.go b/transport/xdrive/storage.go
+--- a/transport/xdrive/storage.go
++++ b/transport/xdrive/storage.go
+@@ -11,6 +11,31 @@
+ )
+ 
+ var errNotFound = errors.New("object not found")
++
++// Listings are complete or fail explicitly; never silently omit WAL objects.
++const (
++	maxListingEntries = 65536
++	maxListingBytes   = 64 << 20
++	maxListingPages   = 1024
++)
++
++type listingBudget struct{ entries, bytes, pages int }
++
++func (b *listingBudget) page(size int) error {
++	if b.pages >= maxListingPages || size > maxListingBytes-b.bytes {
++		return newError("storage listing budget exceeded")
++	}
++	b.pages++
++	b.bytes += size
++	return nil
++}
++func (b *listingBudget) entry() error {
++	if b.entries >= maxListingEntries {
++		return newError("storage listing entry limit exceeded")
++	}
++	b.entries++
++	return nil
++}
+ 
+ // A listing can contain many inline objects. Bound the whole response as well
+ // as individual segments, including responses from a misconfigured template.
+diff --git a/transport/xdrive/drive.go b/transport/xdrive/drive.go
+--- a/transport/xdrive/drive.go
++++ b/transport/xdrive/drive.go
+@@ -332,8 +332,12 @@
+ 	found := make(map[string]driveFile)
+ 	pageToken := ""
+ 	seenTokens := make(map[string]bool)
++	var budget listingBudget
+ 
+ 	for {
++		if budget.pages >= maxListingPages {
++			return nil, newError("storage listing page limit exceeded")
++		}
+ 		params := url.Values{
+ 			"q":                         {"'" + quoteDriveValue(s.folder) + "' in parents and trashed = false and " + condition},
+ 			"fields":                    {"nextPageToken,files(id,name,description)"},
+@@ -353,6 +357,9 @@
+ 			return nil, newError("Drive listing answered ", status, ": ", string(payload))
+ 		}
+ 
++		if err := budget.page(len(payload)); err != nil {
++			return nil, err
++		}
+ 		var parsed struct {
+ 			NextPageToken string `json:"nextPageToken"`
+ 			Files         []struct {
+@@ -366,6 +373,9 @@
+ 		}
+ 
+ 		for _, file := range parsed.Files {
++			if err := budget.entry(); err != nil {
++				return nil, err
++			}
+ 			found[file.Name] = driveFile{id: file.ID, description: file.Description}
+ 			s.rememberID(file.Name, file.ID)
+ 		}
+diff --git a/transport/xdrive/template.go b/transport/xdrive/template.go
+--- a/transport/xdrive/template.go
++++ b/transport/xdrive/template.go
+@@ -447,7 +447,10 @@
+ 		return nil, newError("list of ", prefix, " answered ", status, ": ", string(payload))
+ 	}
+ 
+-	matches := s.tmpl.names.FindAllStringSubmatch(string(payload), -1)
++	matches := s.tmpl.names.FindAllStringSubmatch(string(payload), maxListingEntries+1)
++	if len(matches) > maxListingEntries {
++		return nil, newError("storage listing entry limit exceeded")
++	}
+ 	if !s.tmpl.Flatten {
+ 		entries := make([]Entry, 0, len(matches))
+ 		for _, m := range matches {
+diff --git a/transport/xdrive/local.go b/transport/xdrive/local.go
+--- a/transport/xdrive/local.go
++++ b/transport/xdrive/local.go
+@@ -162,12 +162,15 @@
+ 		return nil, err
+ 	}
+ 	defer directory.Close()
+-	entries, err := directory.ReadDir(-1)
+-	if err != nil {
++	entries, err := directory.ReadDir(maxListingEntries + 1)
++	if err != nil && !errors.Is(err, io.EOF) {
+ 		if os.IsNotExist(err) {
+ 			return nil, nil
+ 		}
+ 		return nil, newError("failed to list ", prefix).Base(err)
++	}
++	if len(entries) > maxListingEntries {
++		return nil, newError("storage listing entry limit exceeded")
+ 	}
+ 	found := make([]Entry, 0, len(entries))
+ 	for _, entry := range entries {
+diff --git a/transport/xdrive/listing_budget_test.go b/transport/xdrive/listing_budget_test.go
+new file mode 100644
+--- /dev/null
++++ b/transport/xdrive/listing_budget_test.go
+@@ -0,0 +1,79 @@
++package xdrive
++
++import (
++	"context"
++	"fmt"
++	"io"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/metacubex/http"
++)
++
++func TestListingBudgetBoundaries(t *testing.T) {
++	var b listingBudget
++	if err := b.page(maxListingBytes); err != nil {
++		t.Fatal(err)
++	}
++	if err := b.page(1); err == nil {
++		t.Fatal("accepted excessive listing bytes")
++	}
++	b = listingBudget{entries: maxListingEntries - 1}
++	if err := b.entry(); err != nil {
++		t.Fatal(err)
++	}
++	if err := b.entry(); err == nil {
++		t.Fatal("accepted excessive listing entries")
++	}
++	b = listingBudget{pages: maxListingPages - 1}
++	if err := b.page(0); err != nil {
++		t.Fatal(err)
++	}
++	if err := b.page(0); err == nil {
++		t.Fatal("accepted excessive listing pages")
++	}
++}
++
++func TestDriveListingRejectsUniquePageFlood(t *testing.T) {
++	calls := 0
++	tr := tokenRoundTripper(func(req *http.Request) (*http.Response, error) {
++		calls++
++		if calls > maxListingPages+1 {
++			return nil, context.Canceled
++		}
++		payload := fmt.Sprintf(`{"nextPageToken":"page-%d","files":[]}`, calls)
++		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(payload))}, nil
++	})
++	s, err := newDriveStorage(&http.Client{Transport: tr}, driveSettings())
++	if err != nil {
++		t.Fatal(err)
++	}
++	s.token = "cached"
++	s.tokenExpiry = time.Now().Add(time.Hour)
++	entries, err := s.query(context.Background(), "trashed = false")
++	if err == nil || !strings.Contains(err.Error(), "listing page limit") || entries != nil || calls != maxListingPages {
++		t.Fatalf("entries=%v error=%v calls=%d", entries, err, calls)
++	}
++}
++
++func TestTemplateListingRejectsMatchFlood(t *testing.T) {
++	for _, flatten := range []bool{false, true} {
++		t.Run(fmt.Sprint(flatten), func(t *testing.T) {
++			tr := tokenRoundTripper(func(*http.Request) (*http.Response, error) {
++				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(strings.Repeat("x ", maxListingEntries+1)))}, nil
++			})
++			cfg := &Config{RemoteFolder: "folder", Service: "template", Template: map[string]any{
++				"flatten": flatten, "put": map[string]any{"url": "https://store.invalid/put"}, "get": map[string]any{"url": "https://store.invalid/get"}, "delete": map[string]any{"url": "https://store.invalid/delete"}, "list": map[string]any{"url": "https://store.invalid/list", "namesRegex": "(x)"},
++			}}
++			s, err := newTemplateStorage(&http.Client{Transport: tr}, cfg)
++			if err != nil {
++				t.Fatal(err)
++			}
++			entries, err := s.List(context.Background(), "streams")
++			if err == nil || !strings.Contains(err.Error(), "listing entry limit") || entries != nil {
++				t.Fatalf("entries=%d error=%v", len(entries), err)
++			}
++		})
++	}
++}
+diff --git a/transport/xdrive/listing_integration_test.go b/transport/xdrive/listing_integration_test.go
+new file mode 100644
+--- /dev/null
++++ b/transport/xdrive/listing_integration_test.go
+@@ -0,0 +1,55 @@
++package xdrive
++
++import (
++	"context"
++	"fmt"
++	"io"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/metacubex/http"
++)
++
++func TestDriveListingCountsDuplicateRecords(t *testing.T) {
++	calls := 0
++	tr := tokenRoundTripper(func(*http.Request) (*http.Response, error) {
++		calls++
++		count := 1024
++		if calls > 64 {
++			count = 1
++		}
++		payload := fmt.Sprintf(`{"nextPageToken":"p-%d","files":[%s{}]}`, calls, strings.Repeat(`{"id":"same","name":"same"},`, count-1))
++		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(payload))}, nil
++	})
++	s, err := newDriveStorage(&http.Client{Transport: tr}, driveSettings())
++	if err != nil {
++		t.Fatal(err)
++	}
++	s.token = "cached"
++	s.tokenExpiry = time.Now().Add(time.Hour)
++	entries, err := s.query(context.Background(), "trashed = false")
++	if err == nil || !strings.Contains(err.Error(), "listing entry limit") || entries != nil || calls != 65 {
++		t.Fatalf("entries=%v error=%v calls=%d", entries, err, calls)
++	}
++}
++
++func TestDriveListingCountsCumulativeResponseBytes(t *testing.T) {
++	calls := 0
++	tr := tokenRoundTripper(func(*http.Request) (*http.Response, error) {
++		calls++
++		// Each valid page is below readResponse's individual 32 MiB bound.
++		payload := fmt.Sprintf(`{"nextPageToken":"p-%d","files":[]}`, calls) + strings.Repeat(" ", 1<<20)
++		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(payload))}, nil
++	})
++	s, err := newDriveStorage(&http.Client{Transport: tr}, driveSettings())
++	if err != nil {
++		t.Fatal(err)
++	}
++	s.token = "cached"
++	s.tokenExpiry = time.Now().Add(time.Hour)
++	entries, err := s.query(context.Background(), "trashed = false")
++	if err == nil || !strings.Contains(err.Error(), "listing budget") || entries != nil || calls != 64 {
++		t.Fatalf("entries=%v error=%v calls=%d", entries, err, calls)
++	}
++}
+diff --git a/transport/xdrive/local_listing_budget_test.go b/transport/xdrive/local_listing_budget_test.go
+new file mode 100644
+--- /dev/null
++++ b/transport/xdrive/local_listing_budget_test.go
+@@ -0,0 +1,39 @@
++//go:build go1.25
++
++package xdrive
++
++import (
++	"context"
++	"fmt"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++func TestLocalListingRejectsEntryFloodIncludingTemporaryNames(t *testing.T) {
++	root := t.TempDir()
++	store, err := newLocalStorage(root)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer store.Close()
++	directory := filepath.Join(root, "streams")
++	if err := os.Mkdir(directory, 0o700); err != nil {
++		t.Fatal(err)
++	}
++	// Temporary names count before filtering, so they cannot bypass the bound.
++	for i := 0; i <= maxListingEntries; i++ {
++		file, err := os.Create(filepath.Join(directory, fmt.Sprintf("%s%d", tempPrefix, i)))
++		if err != nil {
++			t.Fatal(err)
++		}
++		if err := file.Close(); err != nil {
++			t.Fatal(err)
++		}
++	}
++	entries, err := store.List(context.Background(), "streams")
++	if err == nil || !strings.Contains(err.Error(), "listing entry limit") || entries != nil {
++		t.Fatalf("entries=%d error=%v", len(entries), err)
++	}
++}

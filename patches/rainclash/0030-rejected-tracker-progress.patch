@@ -1,0 +1,108 @@
+Suppress first-progress credit for rejected connections
+
+Source: Rain Core tracker admission fix (GPL-3.0).
+
+diff --git a/tunnel/statistic/manager.go b/tunnel/statistic/manager.go
+index bb42160..95a355e 100644
+--- a/tunnel/statistic/manager.go
++++ b/tunnel/statistic/manager.go
+@@ -44,14 +44,19 @@ type Manager struct {
+ }
+ 
+ func (m *Manager) Join(c Tracker) {
++	m.join(c)
++}
++
++func (m *Manager) join(c Tracker) bool {
+ 	m.connections.Store(c.ID(), c)
+ 	if DefaultConnectionAdmission != nil && !DefaultConnectionAdmission(c) {
+ 		m.connections.Delete(c.ID())
+-		return
++		return false
+ 	}
+ 	if DefaultRequestNotify != nil {
+ 		DefaultRequestNotify(c)
+ 	}
++	return true
+ }
+ 
+ func (m *Manager) Leave(c Tracker) {
+diff --git a/tunnel/statistic/progress_test.go b/tunnel/statistic/progress_test.go
+index 8818eeb..678f5ca 100644
+--- a/tunnel/statistic/progress_test.go
++++ b/tunnel/statistic/progress_test.go
+@@ -1,6 +1,10 @@
+ package statistic
+ 
+-import "testing"
++import (
++	"testing"
++
++	C "github.com/metacubex/mihomo/constant"
++)
+ 
+ func TestTCPTrackerFirstProgressOnly(t *testing.T) {
+ 	previous := DefaultFirstProgressNotify
+@@ -34,3 +38,31 @@ func TestUDPTrackerFirstProgressOnly(t *testing.T) {
+ 		t.Fatalf("progress notifications = %d, want 1", calls)
+ 	}
+ }
++
++type progressTCP struct{ C.Conn }
++
++func (progressTCP) RemoteDestination() string { return "example.test" }
++func (progressTCP) Chains() C.Chain           { return C.Chain{"proxy"} }
++func (progressTCP) ProviderChains() C.Chain   { return nil }
++
++type progressUDP struct{ C.PacketConn }
++
++func (progressUDP) RemoteDestination() string { return "example.test" }
++func (progressUDP) Chains() C.Chain           { return C.Chain{"proxy"} }
++func (progressUDP) ProviderChains() C.Chain   { return nil }
++
++func TestRejectedTrackersDoNotPublishProgress(t *testing.T) {
++	prevAdmission, prevProgress := DefaultConnectionAdmission, DefaultFirstProgressNotify
++	t.Cleanup(func() { DefaultConnectionAdmission, DefaultFirstProgressNotify = prevAdmission, prevProgress })
++	DefaultConnectionAdmission = func(Tracker) bool { return false }
++	calls := 0
++	DefaultFirstProgressNotify = func(Tracker) { calls++ }
++	manager := &Manager{}
++	tcp := NewTCPTracker(progressTCP{}, manager, &C.Metadata{}, nil, 42, 0, false)
++	udp := NewUDPTracker(progressUDP{}, manager, &C.Metadata{}, nil, 0, 42, false)
++	tcp.notifyProgress(1)
++	udp.notifyProgress(1)
++	if calls != 0 || manager.Get(tcp.ID()) != nil || manager.Get(udp.ID()) != nil {
++		t.Fatalf("rejected connection published: %d notifications", calls)
++	}
++}
+diff --git a/tunnel/statistic/tracker.go b/tunnel/statistic/tracker.go
+index 42f2ef2..7f3050b 100644
+--- a/tunnel/statistic/tracker.go
++++ b/tunnel/statistic/tracker.go
+@@ -167,8 +167,11 @@ func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.R
+ 		tt.TrackerInfo.RulePayload = rule.Payload()
+ 	}
+ 
+-	manager.Join(tt)
+-	tt.notifyProgress(uploadTotal + downloadTotal)
++	if manager.join(tt) {
++		tt.notifyProgress(uploadTotal + downloadTotal)
++	} else {
++		tt.progress.Store(true)
++	}
+ 	return tt
+ }
+ 
+@@ -275,7 +278,10 @@ func NewUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, ru
+ 		ut.TrackerInfo.RulePayload = rule.Payload()
+ 	}
+ 
+-	manager.Join(ut)
+-	ut.notifyProgress(uploadTotal + downloadTotal)
++	if manager.join(ut) {
++		ut.notifyProgress(uploadTotal + downloadTotal)
++	} else {
++		ut.progress.Store(true)
++	}
+ 	return ut
+ }

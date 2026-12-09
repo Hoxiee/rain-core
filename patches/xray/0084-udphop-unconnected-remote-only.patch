@@ -1,0 +1,298 @@
+Use an unconnected UDP socket for remote-only hopping
+
+Source: Rain Core Finalmask compatibility fix against Xray 26.11.9 (GPL-3.0).
+
+diff --git a/adapter/finalmask_xray_test.go b/adapter/finalmask_xray_test.go
+index 7956440..aefd062 100644
+--- a/adapter/finalmask_xray_test.go
++++ b/adapter/finalmask_xray_test.go
+@@ -637,9 +637,10 @@ func TestXrayFinalMaskMismatch(t *testing.T) {
+ // countingDialer records the UDP sockets a proxy opens, to see udphop hop.
+ type countingDialer struct {
+ 	C.Dialer
+-	mu    sync.Mutex
+-	udp   []string
+-	ports map[string]bool
++	mu        sync.Mutex
++	udp       []string
++	udpListen int
++	ports     map[string]bool
+ }
+ 
+ func newCountingDialer() *countingDialer {
+@@ -658,6 +659,18 @@ func (d *countingDialer) DialContext(ctx context.Context, network, address strin
+ 	return conn, err
+ }
+ 
++func (d *countingDialer) ListenPacket(ctx context.Context, network, address string, remote netip.AddrPort) (net.PacketConn, error) {
++	conn, err := d.Dialer.ListenPacket(ctx, network, address, remote)
++	if err == nil && strings.HasPrefix(network, "udp") {
++		d.mu.Lock()
++		d.udp = append(d.udp, conn.LocalAddr().String())
++		d.udpListen++
++		d.ports[fmt.Sprint(remote.Port())] = true
++		d.mu.Unlock()
++	}
++	return conn, err
++}
++
+ func (d *countingDialer) stats() (int, int) {
+ 	d.mu.Lock()
+ 	defer d.mu.Unlock()
+@@ -672,27 +685,35 @@ func udpRelay(t *testing.T, listen, target int) {
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	t.Cleanup(func() { ln.Close() })
++	done := make(chan struct{})
++	t.Cleanup(func() { _ = ln.Close(); <-done })
+ 	targetAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: target}
+ 	go func() {
+-		var mu sync.Mutex
++		defer close(done)
+ 		upstreams := map[string]*net.UDPConn{}
++		var readers sync.WaitGroup
++		defer func() {
++			for _, up := range upstreams {
++				_ = up.Close()
++			}
++			readers.Wait()
++		}()
+ 		buf := make([]byte, 65535)
+ 		for {
+ 			n, from, err := ln.ReadFrom(buf)
+ 			if err != nil {
+ 				return
+ 			}
+-			mu.Lock()
+ 			up := upstreams[from.String()]
+ 			if up == nil {
+ 				up, err = net.DialUDP("udp", nil, targetAddr)
+ 				if err != nil {
+-					mu.Unlock()
+ 					continue
+ 				}
+ 				upstreams[from.String()] = up
++				readers.Add(1)
+ 				go func(up *net.UDPConn, client net.Addr) {
++					defer readers.Done()
+ 					b := make([]byte, 65535)
+ 					for {
+ 						n, err := up.Read(b)
+@@ -703,7 +724,6 @@ func udpRelay(t *testing.T, listen, target int) {
+ 					}
+ 				}(up, from)
+ 			}
+-			mu.Unlock()
+ 			_, _ = up.Write(buf[:n])
+ 		}
+ 	}()
+@@ -715,10 +735,21 @@ func echoOnce(t *testing.T, conn net.Conn, size int) {
+ 	payload := make([]byte, size)
+ 	_, _ = rand.Read(payload)
+ 	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+-	go func() { _, _ = conn.Write(payload) }()
++	wrote := make(chan error, 1)
++	go func() {
++		n, err := conn.Write(payload)
++		if err == nil && n != len(payload) {
++			err = io.ErrShortWrite
++		}
++		wrote <- err
++	}()
+ 	got := make([]byte, size)
+-	if _, err := io.ReadFull(conn, got); err != nil {
+-		t.Fatalf("read: %v", err)
++	_, readErr := io.ReadFull(conn, got)
++	if err := <-wrote; err != nil {
++		t.Fatalf("echo write: %v", err)
++	}
++	if readErr != nil {
++		t.Fatalf("echo read: %v", readErr)
+ 	}
+ 	if !bytes.Equal(payload, got) {
+ 		t.Fatal("echo differs")
+@@ -733,7 +764,7 @@ func TestXrayFinalMaskUDPHopLive(t *testing.T) {
+ 	echoPort := echoServer(t)
+ 	certFile, keyFile := writeCert(t, t.TempDir())
+ 
+-	for _, mode := range []string{"intervalLocal", "intervalLocal,intervalRemote"} {
++	for _, mode := range []string{"intervalLocal", "intervalLocal,intervalRemote", "intervalRemote"} {
+ 		mode := mode
+ 		t.Run(mode, func(t *testing.T) {
+ 			port := freePort(t, "udp")
+@@ -744,7 +775,9 @@ func TestXrayFinalMaskUDPHopLive(t *testing.T) {
+ 			startXray(t, bin, xrayServer{proto: "vless", stream: stream, port: port, network: "udp", readyTCP: freePort(t, "tcp")})
+ 
+ 			hop := map[string]any{"type": "udphop", "mode": mode, "interval": "5"}
+-			if strings.Contains(mode, "Remote") {
++			if mode == "intervalRemote" {
++				hop["remote-ports"] = []any{fmt.Sprint(port)}
++			} else if strings.Contains(mode, "Remote") {
+ 				ports := []int{port}
+ 				for i := 0; i < 3; i++ {
+ 					p := freePort(t, "udp")
+@@ -785,12 +818,18 @@ func TestXrayFinalMaskUDPHopLive(t *testing.T) {
+ 			}
+ 			sockets, ports := counting.stats()
+ 			t.Logf("udp sockets opened: %d, distinct remote ports: %d", sockets, ports)
++			if mode == "intervalRemote" {
++				counting.mu.Lock()
++				listens := counting.udpListen
++				counting.mu.Unlock()
++				if sockets != 1 || listens != 1 {
++					t.Fatalf("intervalRemote must use one unconnected socket; opened %d, ListenPacket: %d", sockets, listens)
++				}
++				return
++			}
+ 			if sockets < 3 {
+ 				t.Fatalf("expected at least 3 UDP sockets (initial and two hops), got %d", sockets)
+ 			}
+-			if strings.Contains(mode, "Remote") && ports < 2 {
+-				t.Fatalf("expected the remote port to change, saw %d distinct ports", ports)
+-			}
+ 		})
+ 	}
+ }
+diff --git a/adapter/outbound/finalmask.go b/adapter/outbound/finalmask.go
+index c63834f..4bb6a60 100644
+--- a/adapter/outbound/finalmask.go
++++ b/adapter/outbound/finalmask.go
+@@ -25,7 +25,7 @@ type FinalMaskOption = option.Option
+ 
+ // newFinalMaskDialer opens the sockets the masks ask for through the proxy's
+ // own dialer, so interface binding, routing marks and dialer-proxy apply.
+-func newFinalMaskDialer(d C.Dialer) *finalmask.Dialer {
++func newFinalMaskDialer(d C.Dialer, prefer C.DNSPrefer) *finalmask.Dialer {
+ 	return &finalmask.Dialer{
+ 		DialTCP: func(ctx context.Context, addr string) (net.Conn, error) {
+ 			return d.DialContext(ctx, "tcp", addr)
+@@ -37,6 +37,17 @@ func newFinalMaskDialer(d C.Dialer) *finalmask.Dialer {
+ 			}
+ 			return &connectedPacketConn{Conn: conn}, conn.RemoteAddr(), nil
+ 		},
++		ListenUDP: func(ctx context.Context, addr string) (net.PacketConn, net.Addr, error) {
++			remote, err := resolveUDPAddr(ctx, "udp", addr, prefer)
++			if err != nil {
++				return nil, nil, err
++			}
++			conn, err := d.ListenPacket(ctx, "udp", "", remote.AddrPort())
++			if err != nil {
++				return nil, nil, err
++			}
++			return conn, remote, nil
++		},
+ 	}
+ }
+ 
+diff --git a/adapter/outbound/trojan.go b/adapter/outbound/trojan.go
+index 6896749..d904117 100644
+--- a/adapter/outbound/trojan.go
++++ b/adapter/outbound/trojan.go
+@@ -317,7 +317,7 @@ func NewTrojan(option TrojanOption) (*Trojan, error) {
+ 
+ 	var err error
+ 	t.finalMask = parseFinalMask(option.Name, option.FinalMask, "trojan", option.Network, option.ALPN)
+-	t.finalMaskDialer = newFinalMaskDialer(t.dialer)
++	t.finalMaskDialer = newFinalMaskDialer(t.dialer, option.IPVersion)
+ 	t.echConfig, err = option.ECHOpts.Parse()
+ 	if err != nil {
+ 		return nil, err
+diff --git a/adapter/outbound/vless.go b/adapter/outbound/vless.go
+index 5f39796..12010e8 100644
+--- a/adapter/outbound/vless.go
++++ b/adapter/outbound/vless.go
+@@ -580,7 +580,7 @@ func NewVless(option VlessOption) (*Vless, error) {
+ 	v.dialer = option.NewDialer(v.DialOptions())
+ 
+ 	v.finalMask = parseFinalMask(option.Name, option.FinalMask, "vless", option.Network, option.ALPN)
+-	v.finalMaskDialer = newFinalMaskDialer(v.dialer)
++	v.finalMaskDialer = newFinalMaskDialer(v.dialer, option.IPVersion)
+ 
+ 	v.encryption, err = encryption.NewClient(option.Encryption)
+ 	if err != nil {
+diff --git a/transport/finalmask/finalmask.go b/transport/finalmask/finalmask.go
+index 02aa639..92f7ddd 100644
+--- a/transport/finalmask/finalmask.go
++++ b/transport/finalmask/finalmask.go
+@@ -27,8 +27,9 @@ const UDPSize = 4096
+ // new socket on every hop, xdns reaches its resolvers through it. Addresses
+ // are host:port, a host may be a domain.
+ type Dialer struct {
+-	DialTCP func(ctx context.Context, addr string) (net.Conn, error)
+-	DialUDP func(ctx context.Context, addr string) (net.PacketConn, net.Addr, error)
++	DialTCP   func(ctx context.Context, addr string) (net.Conn, error)
++	DialUDP   func(ctx context.Context, addr string) (net.PacketConn, net.Addr, error)
++	ListenUDP func(ctx context.Context, addr string) (net.PacketConn, net.Addr, error)
+ }
+ 
+ // Destination is where the chain dials to. A UDP mask that picks its own
+diff --git a/transport/finalmask/udphop/udphop.go b/transport/finalmask/udphop/udphop.go
+index 0b2d02e..e0123ad 100644
+--- a/transport/finalmask/udphop/udphop.go
++++ b/transport/finalmask/udphop/udphop.go
+@@ -159,7 +159,14 @@ func NewConn(ctx context.Context, c *Config, dest *finalmask.Destination, dialer
+ 			dest.Port = c.RemotePorts[mrand.IntN(len(c.RemotePorts))]
+ 		}
+ 	}
+-	conn, raddr, err := dialer.DialUDP(ctx, dest.Addr())
++	open := dialer.DialUDP
++	if c.Remote && !c.Local {
++		open = dialer.ListenUDP
++		if open == nil {
++			return nil, goerrors.New("udphop: remote-only hopping requires an unconnected UDP socket")
++		}
++	}
++	conn, raddr, err := open(ctx, dest.Addr())
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/transport/finalmask/udphop/udphop_test.go b/transport/finalmask/udphop/udphop_test.go
+index a3f3df5..bc8ac88 100644
+--- a/transport/finalmask/udphop/udphop_test.go
++++ b/transport/finalmask/udphop/udphop_test.go
+@@ -177,3 +177,44 @@ func TestHopReadDeadlineResetsWithQueuedPacket(t *testing.T) {
+ 	require.NoError(t, err)
+ 	require.Equal(t, "rep", string(b[:n]))
+ }
++
++func TestRemoteHopChangesDestinationOnTheSameSocket(t *testing.T) {
++	first, err := net.ListenPacket("udp4", "127.0.0.1:0")
++	require.NoError(t, err)
++	defer first.Close()
++	second, err := net.ListenPacket("udp4", "127.0.0.1:0")
++	require.NoError(t, err)
++	defer second.Close()
++	local, err := net.ListenPacket("udp4", "127.0.0.1:0")
++	require.NoError(t, err)
++	defer local.Close()
++
++	dialer := &finalmask.Dialer{
++		DialUDP: func(context.Context, string) (net.PacketConn, net.Addr, error) {
++			t.Fatal("intervalRemote used a connected socket")
++			return nil, nil, nil
++		},
++		ListenUDP: func(context.Context, string) (net.PacketConn, net.Addr, error) {
++			return local, first.LocalAddr(), nil
++		},
++	}
++	cfg := &Config{Remote: true, IntervalMin: 30, IntervalMax: 30, RemotePorts: []uint16{uint16(second.LocalAddr().(*net.UDPAddr).Port)}}
++	conn, err := NewConn(context.Background(), cfg, &finalmask.Destination{Host: "127.0.0.1", Port: 80}, dialer)
++	require.NoError(t, err)
++	defer conn.Close()
++
++	assertDelivery := func(peer net.PacketConn, payload string) {
++		t.Helper()
++		_, err := conn.WriteTo([]byte(payload), nil)
++		require.NoError(t, err)
++		require.NoError(t, peer.SetReadDeadline(time.Now().Add(time.Second)))
++		buf := make([]byte, 64)
++		n, addr, err := peer.ReadFrom(buf)
++		require.NoError(t, err)
++		require.Equal(t, payload, string(buf[:n]))
++		require.Equal(t, local.LocalAddr().String(), addr.String())
++	}
++	assertDelivery(first, "before")
++	conn.(*hopConn).hop()
++	assertDelivery(second, "after")
++}

@@ -1,0 +1,133 @@
+Release failed XHTTP dials and ignore repeated packet-up sequences
+
+Source: Rain Core XHTTP lifecycle fix (GPL-3.0).
+
+diff --git a/transport/xhttp/client.go b/transport/xhttp/client.go
+index 2998174..caefe6a 100644
+--- a/transport/xhttp/client.go
++++ b/transport/xhttp/client.go
+@@ -811,8 +811,7 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
+ 		Path:   downloadCfg.NormalizedPath(),
+ 	}
+ 
+-	writer := newPacketUpWriter(c.ctx, c.cfg, c.scMaxEachPostBytes.Rand(), c.scMinPostsIntervalMs, sessionID, uploadTransport)
+-	conn := &Conn{writer: writer}
++	conn := &Conn{}
+ 
+ 	// Async download: avoid blocking on CDN response header buffering
+ 	gotConn := make(chan bool, 1)
+@@ -877,6 +876,7 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
+ 		return nil, err
+ 	}
+ 
++	conn.writer = newPacketUpWriter(c.ctx, c.cfg, c.scMaxEachPostBytes.Rand(), c.scMinPostsIntervalMs, sessionID, uploadTransport)
+ 	conn.reader = wrc
+ 	conn.onClose = func() {
+ 		// uploadTransport already closed by writer
+diff --git a/transport/xhttp/hardening_test.go b/transport/xhttp/hardening_test.go
+index fc0f26d..8d5df0a 100644
+--- a/transport/xhttp/hardening_test.go
++++ b/transport/xhttp/hardening_test.go
+@@ -176,3 +176,37 @@ func TestConnDeadlineResetAcrossHTTPModes(t *testing.T) {
+ 		})
+ 	}
+ }
++
++type packetUpParentContext struct {
++	context.Context
++	children atomic.Int32
++}
++
++func (*packetUpParentContext) Value(any) any { return nil }
++
++func (p *packetUpParentContext) AfterFunc(f func()) func() bool {
++	p.children.Add(1)
++	stop := context.AfterFunc(p.Context, f)
++	return func() bool {
++		if stop() {
++			p.children.Add(-1)
++			return true
++		}
++		return false
++	}
++}
++
++func TestPacketUpFailedDialReleasesChildContexts(t *testing.T) {
++	failure := errors.New("download dial failed")
++	tr := auditRoundTripper(func(*http.Request) (*http.Response, error) { return nil, failure })
++	c, err := NewClient(&Config{Host: "example.test", Mode: "packet-up"}, func() http.RoundTripper { return tr }, nil, false)
++	require.NoError(t, err)
++	defer c.Close()
++	parent := &packetUpParentContext{Context: c.ctx}
++	c.ctx = parent
++	for i := 0; i < 3; i++ {
++		_, err = c.Dial(context.Background())
++		require.ErrorIs(t, err, failure)
++	}
++	require.Zero(t, parent.children.Load())
++}
+diff --git a/transport/xhttp/upload_queue.go b/transport/xhttp/upload_queue.go
+index b7bff43..701a407 100644
+--- a/transport/xhttp/upload_queue.go
++++ b/transport/xhttp/upload_queue.go
+@@ -54,16 +54,20 @@ func (q *UploadQueue) Push(p Packet) error {
+ 		return nil
+ 	}
+ 
+-	for len(q.packets) > q.maxPackets {
+-		q.condPopped.Wait() // wait for the reader to read the packets
++	for {
+ 		if q.closed {
+ 			return io.ErrClosedPipe
+ 		}
++		if _, duplicate := q.packets[p.Seq]; duplicate || p.Seq < q.nextSeq {
++			return nil
++		}
++		if len(q.packets) <= q.maxPackets {
++			q.packets[p.Seq] = p.Payload
++			q.condPushed.Broadcast()
++			return nil
++		}
++		q.condPopped.Wait()
+ 	}
+-
+-	q.packets[p.Seq] = p.Payload
+-	q.condPushed.Broadcast()
+-	return nil
+ }
+ 
+ func (q *UploadQueue) Read(b []byte) (int, error) {
+diff --git a/transport/xhttp/upload_queue_test.go b/transport/xhttp/upload_queue_test.go
+index 2f4882c..6e4d507 100644
+--- a/transport/xhttp/upload_queue_test.go
++++ b/transport/xhttp/upload_queue_test.go
+@@ -51,3 +51,29 @@ func TestUploadQueueMaxPackets(t *testing.T) {
+ 
+ 	<-ch
+ }
++
++func TestUploadQueueKeepsFirstPacketAndDropsReplays(t *testing.T) {
++	q := NewUploadQueue(1)
++	defer q.Close()
++	push := func(seq uint64, body string) {
++		t.Helper()
++		if err := q.Push(Packet{Seq: seq, Payload: []byte(body)}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	push(0, "abc")
++	push(0, "def")
++	buf := make([]byte, 1)
++	if _, err := io.ReadFull(q, buf); err != nil || string(buf) != "a" {
++		t.Fatalf("first byte: %q, %v", buf, err)
++	}
++	push(0, "ghi")
++	if len(q.packets) != 0 {
++		t.Fatal("duplicate of a consumed packet remained queued")
++	}
++	push(1, "jkl")
++	buf = make([]byte, 5)
++	if _, err := io.ReadFull(q, buf); err != nil || string(buf) != "bcjkl" {
++		t.Fatalf("remaining stream: %q, %v", buf, err)
++	}
++}

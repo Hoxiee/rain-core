@@ -1,0 +1,1169 @@
+Bound XHTTP handler packet ownership and concurrent requests
+
+Source: Rain Core resource admission for inherited XHTTP transport (GPL-3.0).
+
+diff --git a/transport/xhttp/server.go b/transport/xhttp/server.go
+--- a/transport/xhttp/server.go
++++ b/transport/xhttp/server.go
+@@ -24,6 +24,16 @@
+ 	HttpHandler http.Handler
+ 	// MaxSessions bounds concurrent split-mode sessions; zero uses 4096.
+ 	MaxSessions int
++	// MaxBufferedBytes bounds the admitted logical packet-up payload: each
++	// request is charged its configured maximum during decoding (or its
++	// enforced Content-Length for body-only uploads), then the owned payload
++	// size until its queue drains. Real memory is that logical
++	// payload plus bounded decode and copy buffers; this is not an exact RSS
++	// limit and does not bound HTTP parser headers. Zero uses 64 MiB.
++	MaxBufferedBytes int64
++	// MaxRequests bounds concurrent requests admitted by this handler; zero
++	// uses 4096.
++	MaxRequests int
+ }
+ 
+ type httpServerConn struct {
+@@ -121,6 +131,7 @@
+ 	mu          sync.Mutex
+ 	sessions    map[string]*httpSession
+ 	maxSessions int
++	admission   *admissionBudget
+ }
+ 
+ func NewServerHandler(opt ServerOption) (http.Handler, error) {
+@@ -143,12 +154,31 @@
+ 	if opt.MaxSessions < 0 {
+ 		return nil, fmt.Errorf("max sessions must not be negative")
+ 	}
++	if opt.MaxBufferedBytes < 0 {
++		return nil, fmt.Errorf("max buffered bytes must not be negative")
++	}
++	if opt.MaxRequests < 0 {
++		return nil, fmt.Errorf("max requests must not be negative")
++	}
+ 	maxSessions := opt.MaxSessions
+ 	if maxSessions == 0 {
+ 		maxSessions = 4096
+ 	}
++	maxBufferedBytes := opt.MaxBufferedBytes
++	if maxBufferedBytes == 0 {
++		maxBufferedBytes = defaultMaxBufferedBytes
++	}
++	maxRequests := opt.MaxRequests
++	if maxRequests == 0 {
++		maxRequests = defaultMaxRequests
++	}
++	if int64(scMaxEachPostBytes.Max) > maxBufferedBytes {
++		return nil, fmt.Errorf("sc-max-each-post-bytes maximum %d does not fit max buffered bytes %d",
++			scMaxEachPostBytes.Max, maxBufferedBytes)
++	}
+ 	return &requestHandler{
+ 		maxSessions:          maxSessions,
++		admission:            newAdmissionBudget(maxBufferedBytes, maxRequests),
+ 		config:               opt.Config,
+ 		connHandler:          opt.ConnHandler,
+ 		httpHandler:          opt.HttpHandler,
+@@ -321,10 +351,22 @@
+ 	sessionId, seqStr := h.config.ExtractMetaFromRequest(r, path)
+ 
+ 	download := r.Method == http.MethodGet && sessionId != "" && seqStr == "" && h.allowSessionDownload()
++	streamUpUpload := r.Method != http.MethodGet && sessionId != "" && seqStr == "" && h.allowStreamUpUpload()
++	packetUpUpload := (r.Method == http.MethodPost || r.Method == http.MethodGet || r.Method == http.MethodOptions) &&
++		sessionId != "" && seqStr != "" && h.allowPacketUpUpload()
++	streamOne := r.Method != http.MethodGet && sessionId == "" && seqStr == "" && h.allowStreamOne()
++	if download || streamUpUpload || packetUpUpload || streamOne {
++		// Bound concurrent handlers before any request body is read.
++		if !h.admission.tryAcquireRequest() {
++			http.Error(w, "too many requests", http.StatusServiceUnavailable)
++			return
++		}
++		defer h.admission.releaseRequest()
++	}
+ 	var currentSession *httpSession
+ 
+ 	// stream-up upload: POST /path/{session}
+-	if r.Method != http.MethodGet && sessionId != "" && seqStr == "" && h.allowStreamUpUpload() {
++	if streamUpUpload {
+ 		currentSession = h.upsertSession(sessionId, false)
+ 		if currentSession == nil {
+ 			http.Error(w, "session unavailable", http.StatusServiceUnavailable)
+@@ -380,58 +422,111 @@
+ 	}
+ 
+ 	// packet-up upload: POST/GET /path/{session}/{seq}
+-	if (r.Method == http.MethodPost || r.Method == http.MethodGet || r.Method == http.MethodOptions) && sessionId != "" && seqStr != "" && h.allowPacketUpUpload() {
+-		scMaxEachPostBytes := h.scMaxEachPostBytes.Max
++	if packetUpUpload {
++		seq, err := strconv.ParseUint(seqStr, 10, 64)
++		if err != nil {
++			http.Error(w, "invalid xhttp seq", http.StatusBadRequest)
++			return
++		}
++
++		maxPayload := h.scMaxEachPostBytes.Max
++		logicalMax := int64(maxPayload)
+ 		dataPlacement := h.config.GetServerUplinkDataPlacement()
+-		var headerPayload []byte
+-		var err error
++		payloadCookie, _ := r.Cookie(h.config.GetNormalizedUplinkDataKey(PlacementCookie) + "_0")
++		// A known body-only upload needs no maximum-sized decode reservation.
++		// Still enforce that exact size while reading: Content-Length is untrusted.
++		if r.ContentLength >= 0 && r.ContentLength < logicalMax &&
++			(dataPlacement == PlacementBody || (dataPlacement == PlacementAuto &&
++				r.Header.Get(h.config.GetNormalizedUplinkDataKey(PlacementHeader)+"-0") == "" &&
++				payloadCookie == nil)) {
++			logicalMax = r.ContentLength
++		}
++		if !h.admission.tryReservePayload(logicalMax) {
++			http.Error(w, "payload budget exhausted", http.StatusServiceUnavailable)
++			return
++		}
++		reserved := true
++		retainedBytes := logicalMax
++		release := func() { h.admission.releasePayload(retainedBytes) }
++		defer func() {
++			if reserved {
++				release()
++			}
++		}()
++
++		maxEncoded := encodedPayloadLimit(maxPayload)
++		decodeChunks := func(next func(int) (string, bool), invalid string) ([]byte, bool) {
++			var encoded strings.Builder
++			var total int64
++			for i := 0; ; i++ {
++				chunk, ok := next(i)
++				if !ok {
++					break
++				}
++				if !appendEncodedChunk(&encoded, &total, chunk, maxEncoded) {
++					http.Error(w, "encoded payload too large", http.StatusRequestEntityTooLarge)
++					return nil, false
++				}
++			}
++			payload, err := base64.RawURLEncoding.DecodeString(encoded.String())
++			if err != nil {
++				http.Error(w, invalid, http.StatusBadRequest)
++				return nil, false
++			}
++			return payload, true
++		}
++
++		var headerPayload, cookiePayload, bodyPayload []byte
+ 		if dataPlacement == PlacementAuto || dataPlacement == PlacementHeader {
+ 			uplinkDataKey := h.config.GetNormalizedUplinkDataKey(PlacementHeader)
+-			var headerPayloadChunks []string
+-			for i := 0; true; i++ {
++			var ok bool
++			headerPayload, ok = decodeChunks(func(i int) (string, bool) {
+ 				chunk := r.Header.Get(fmt.Sprintf("%s-%d", uplinkDataKey, i))
+-				if chunk == "" {
+-					break
+-				}
+-				headerPayloadChunks = append(headerPayloadChunks, chunk)
+-			}
+-			headerPayloadEncoded := strings.Join(headerPayloadChunks, "")
+-			headerPayload, err = base64.RawURLEncoding.DecodeString(headerPayloadEncoded)
+-			if err != nil {
+-				http.Error(w, "invalid base64 in header's payload", http.StatusBadRequest)
++				return chunk, chunk != ""
++			}, "invalid base64 in header's payload")
++			if !ok {
+ 				return
+ 			}
+ 		}
+ 
+-		var cookiePayload []byte
+ 		if dataPlacement == PlacementAuto || dataPlacement == PlacementCookie {
+ 			uplinkDataKey := h.config.GetNormalizedUplinkDataKey(PlacementCookie)
+-			var cookiePayloadChunks []string
+-			for i := 0; true; i++ {
+-				cookieName := fmt.Sprintf("%s_%d", uplinkDataKey, i)
+-				if c, _ := r.Cookie(cookieName); c != nil {
+-					cookiePayloadChunks = append(cookiePayloadChunks, c.Value)
+-				} else {
+-					break
++			var ok bool
++			cookiePayload, ok = decodeChunks(func(i int) (string, bool) {
++				c, _ := r.Cookie(fmt.Sprintf("%s_%d", uplinkDataKey, i))
++				if c == nil {
++					return "", false
+ 				}
+-			}
+-			cookiePayloadEncoded := strings.Join(cookiePayloadChunks, "")
+-			cookiePayload, err = base64.RawURLEncoding.DecodeString(cookiePayloadEncoded)
+-			if err != nil {
+-				http.Error(w, "invalid base64 in cookies' payload", http.StatusBadRequest)
++				return c.Value, true
++			}, "invalid base64 in cookies' payload")
++			if !ok {
+ 				return
+ 			}
+ 		}
+ 
+-		var bodyPayload []byte
++		remaining := logicalMax
++		if int64(len(headerPayload)) > remaining {
++			http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
++			return
++		}
++		remaining -= int64(len(headerPayload))
++		if int64(len(cookiePayload)) > remaining {
++			http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
++			return
++		}
++		remaining -= int64(len(cookiePayload))
+ 		if (dataPlacement == PlacementAuto || dataPlacement == PlacementBody) && r.Body != nil {
+-			if r.ContentLength > int64(scMaxEachPostBytes) {
++			if r.ContentLength > remaining {
+ 				http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
+ 				return
+ 			}
+-			bodyPayload, err = io.ReadAll(io.LimitReader(r.Body, int64(scMaxEachPostBytes)+1))
++			bodyPayload, err = io.ReadAll(io.LimitReader(r.Body, readLimit(int(remaining))))
+ 			if err != nil {
+ 				http.Error(w, "failed to read body", http.StatusBadRequest)
++				return
++			}
++			if int64(len(bodyPayload)) > remaining {
++				http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
+ 				return
+ 			}
+ 		}
+@@ -445,19 +540,14 @@
+ 		case PlacementBody:
+ 			payload = bodyPayload
+ 		case PlacementAuto:
+-			payload = headerPayload
++			payload = make([]byte, 0, len(headerPayload)+len(cookiePayload)+len(bodyPayload))
++			payload = append(payload, headerPayload...)
+ 			payload = append(payload, cookiePayload...)
+ 			payload = append(payload, bodyPayload...)
+ 		}
+ 
+-		if len(payload) > h.scMaxEachPostBytes.Max {
++		if len(payload) > maxPayload {
+ 			http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
+-			return
+-		}
+-
+-		seq, err := strconv.ParseUint(seqStr, 10, 64)
+-		if err != nil {
+-			http.Error(w, "invalid xhttp seq", http.StatusBadRequest)
+ 			return
+ 		}
+ 
+@@ -466,9 +556,22 @@
+ 			http.Error(w, "session unavailable", http.StatusServiceUnavailable)
+ 			return
+ 		}
++		// Decoding is complete: retain only the payload backing allocation,
++		// not the configured maximum, while the queue owns this packet.
++		if cap(payload) > len(payload) {
++			owned := make([]byte, len(payload))
++			copy(owned, payload)
++			payload = owned
++		}
++		retainedBytes = int64(len(payload))
++		if retainedBytes < logicalMax {
++			h.admission.releasePayload(logicalMax - retainedBytes)
++		}
++		reserved = false
+ 		err = currentSession.uploadQueue.PushContext(r.Context(), Packet{
+ 			Seq:     seq,
+ 			Payload: payload,
++			release: release,
+ 		})
+ 		if err != nil {
+ 			http.Error(w, err.Error(), http.StatusInternalServerError)
+@@ -529,7 +632,7 @@
+ 	}
+ 
+ 	// stream-one: POST /path
+-	if r.Method != http.MethodGet && sessionId == "" && seqStr == "" && h.allowStreamOne() {
++	if streamOne {
+ 		w.Header().Set("X-Accel-Buffering", "no")
+ 		w.Header().Set("Cache-Control", "no-store")
+ 		w.WriteHeader(http.StatusOK)
+diff --git a/transport/xhttp/upload_queue.go b/transport/xhttp/upload_queue.go
+--- a/transport/xhttp/upload_queue.go
++++ b/transport/xhttp/upload_queue.go
+@@ -13,6 +13,30 @@
+ 	Seq     uint64
+ 	Payload []byte // UploadQueue will hold Payload, so never reuse it after UploadQueue.Push
+ 	Reader  io.ReadCloser
++
++	// release is private queue bookkeeping: it returns the payload's logical
++	// reservation exactly once when the payload is consumed, discarded or
++	// aborted. It must not capture the request or its body.
++	release func()
++}
++
++type packetRelease struct {
++	once sync.Once
++	fn   func()
++}
++
++func newPacketRelease(fn func()) *packetRelease {
++	if fn == nil {
++		return nil
++	}
++	return &packetRelease{fn: fn}
++}
++
++func (r *packetRelease) release() {
++	if r == nil {
++		return
++	}
++	r.once.Do(r.fn)
+ }
+ 
+ type UploadQueue struct {
+@@ -20,8 +44,10 @@
+ 	condPushed sync.Cond
+ 	popped     chan struct{}
+ 	packets    map[uint64][]byte
++	releases   map[uint64]*packetRelease
+ 	nextSeq    uint64
+ 	buf        []byte
++	bufRelease *packetRelease
+ 	closed     bool
+ 	maxPackets int
+ 	reader     io.ReadCloser
+@@ -32,6 +58,7 @@
+ func NewUploadQueue(maxPackets int) *UploadQueue {
+ 	q := &UploadQueue{
+ 		packets:    make(map[uint64][]byte, maxPackets),
++		releases:   make(map[uint64]*packetRelease),
+ 		maxPackets: maxPackets,
+ 		popped:     make(chan struct{}),
+ 	}
+@@ -44,6 +71,15 @@
+ }
+ 
+ func (q *UploadQueue) PushContext(ctx context.Context, p Packet) error {
++	release := newPacketRelease(p.release)
++	accepted := false
++	// Every path that does not retain the payload returns its reservation.
++	defer func() {
++		if !accepted {
++			release.release()
++		}
++	}()
++
+ 	q.mu.Lock()
+ 	defer q.mu.Unlock()
+ 
+@@ -59,6 +95,7 @@
+ 		}
+ 		if p.Reader != nil {
+ 			q.reader = p.Reader
++			accepted = true
+ 			q.condPushed.Broadcast()
+ 			q.signalPopped()
+ 			return nil
+@@ -69,6 +106,10 @@
+ 		// Reserve space for the packet required to advance the queue.
+ 		if p.Seq == q.nextSeq || len(q.packets) <= q.maxPackets {
+ 			q.packets[p.Seq] = p.Payload
++			if release != nil {
++				q.releases[p.Seq] = release
++			}
++			accepted = true
+ 			q.condPushed.Broadcast()
+ 			return nil
+ 		}
+@@ -88,7 +129,14 @@
+ }
+ 
+ func (q *UploadQueue) Read(b []byte) (int, error) {
++	var releases []*packetRelease
+ 	q.mu.Lock()
++	defer func() {
++		q.mu.Unlock()
++		for _, release := range releases {
++			release.release()
++		}
++	}()
+ 
+ 	for {
+ 		if len(q.buf) > 0 {
+@@ -96,31 +144,42 @@
+ 			q.buf = q.buf[n:]
+ 			if len(q.buf) == 0 {
+ 				q.buf = nil
++				releases = append(releases, q.bufRelease)
++				q.bufRelease = nil
+ 			}
+-			q.mu.Unlock()
+ 			return n, nil
+ 		}
+ 
+ 		if payload, ok := q.packets[q.nextSeq]; ok {
+ 			delete(q.packets, q.nextSeq)
++			release := q.releases[q.nextSeq]
++			delete(q.releases, q.nextSeq)
+ 			q.nextSeq++
++			q.signalPopped()
++			if len(payload) == 0 {
++				// A zero-length payload is fully consumed on dequeue.
++				q.mu.Unlock()
++				release.release()
++				q.mu.Lock()
++				continue
++			}
+ 			q.buf = payload
+-			q.signalPopped()
++			q.bufRelease = release
+ 			continue
+ 		}
+ 
+ 		if reader := q.reader; reader != nil {
+ 			q.mu.Unlock() // unlock before calling q.reader.Read
+-			return reader.Read(b)
++			n, err := reader.Read(b)
++			q.mu.Lock()
++			return n, err
+ 		}
+ 
+ 		if q.closed {
+-			q.mu.Unlock()
+ 			return 0, io.EOF
+ 		}
+ 
+ 		if len(q.packets) > q.maxPackets {
+-			q.mu.Unlock()
+ 			// the "reassembly buffer" is too large, and we want to constrain memory usage somehow.
+ 			// let's tear down the connection and hope the application retries.
+ 			return 0, ErrQueueTooLarge
+@@ -139,9 +198,9 @@
+ 	err := q.close(true)
+ 	// A preceding graceful Close must not prevent terminal cleanup.
+ 	q.mu.Lock()
+-	q.packets = nil
+-	q.buf = nil
++	releases := q.discardPendingLocked()
+ 	q.mu.Unlock()
++	releaseAll(releases)
+ 	return err
+ }
+ 
+@@ -151,9 +210,9 @@
+ 		reader := q.reader
+ 		q.reader = nil
+ 		q.closed = true
++		var releases []*packetRelease
+ 		if discard {
+-			q.packets = nil
+-			q.buf = nil
++			releases = q.discardPendingLocked()
+ 		}
+ 		q.condPushed.Broadcast()
+ 		q.signalPopped()
+@@ -161,6 +220,32 @@
+ 		if reader != nil {
+ 			q.closeErr = reader.Close()
+ 		}
++		releaseAll(releases)
+ 	})
+ 	return q.closeErr
+ }
++
++// discardPendingLocked drops queued and partially read payloads and returns
++// their reservations. q.mu must be held.
++func (q *UploadQueue) discardPendingLocked() []*packetRelease {
++	releases := make([]*packetRelease, 0, len(q.releases)+1)
++	for _, release := range q.releases {
++		if release != nil {
++			releases = append(releases, release)
++		}
++	}
++	if q.bufRelease != nil {
++		releases = append(releases, q.bufRelease)
++	}
++	q.packets = nil
++	q.releases = nil
++	q.buf = nil
++	q.bufRelease = nil
++	return releases
++}
++
++func releaseAll(releases []*packetRelease) {
++	for _, release := range releases {
++		release.release()
++	}
++}
+diff --git a/transport/xhttp/admission_budget.go b/transport/xhttp/admission_budget.go
+new file mode 100644
+--- /dev/null
++++ b/transport/xhttp/admission_budget.go
+@@ -0,0 +1,113 @@
++package xhttp
++
++import (
++	"math"
++	"strings"
++	"sync"
++)
++
++const (
++	defaultMaxBufferedBytes int64 = 64 << 20
++	defaultMaxRequests            = 4096
++)
++
++// admissionBudget bounds the resources one server handler admits. Counts are
++// per handler: a payload reservation is held while the payload is buffered by
++// an upload queue, and a request slot is held for the lifetime of a request.
++type admissionBudget struct {
++	mu sync.Mutex
++
++	maxBytes int64
++	buffered int64
++
++	maxRequests int
++	requests    int
++}
++
++func newAdmissionBudget(maxBytes int64, maxRequests int) *admissionBudget {
++	return &admissionBudget{
++		maxBytes:    maxBytes,
++		maxRequests: maxRequests,
++	}
++}
++
++// tryReservePayload reserves bytes without waiting. A caller that fails must
++// fail its request instead of blocking behind a full budget: a missing
++// sequence cannot arrive while every reservation waits for queue space.
++func (b *admissionBudget) tryReservePayload(bytes int64) bool {
++	if bytes < 0 {
++		return false
++	}
++	if bytes == 0 {
++		return true
++	}
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	if bytes > b.maxBytes-b.buffered {
++		return false
++	}
++	b.buffered += bytes
++	return true
++}
++
++func (b *admissionBudget) releasePayload(bytes int64) {
++	if bytes <= 0 {
++		return
++	}
++	b.mu.Lock()
++	b.buffered -= bytes
++	b.mu.Unlock()
++}
++
++func (b *admissionBudget) tryAcquireRequest() bool {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	if b.requests >= b.maxRequests {
++		return false
++	}
++	b.requests++
++	return true
++}
++
++func (b *admissionBudget) releaseRequest() {
++	b.mu.Lock()
++	if b.requests > 0 {
++		b.requests--
++	}
++	b.mu.Unlock()
++}
++
++// encodedPayloadLimit is base64.RawURLEncoding.EncodedLen(decoded), saturated
++// at math.MaxInt64 so a large configured payload cannot overflow an int.
++func encodedPayloadLimit(decoded int) int64 {
++	if decoded <= 0 {
++		return 0
++	}
++	n := int64(decoded)
++	groups := n / 3
++	tail := (n%3*8 + 5) / 6
++	if groups > (math.MaxInt64-tail)/4 {
++		return math.MaxInt64
++	}
++	return groups*4 + tail
++}
++
++// readLimit returns max+1, or math.MaxInt64 when max is already at the limit.
++func readLimit(max int) int64 {
++	n := int64(max)
++	if n < math.MaxInt64 {
++		return n + 1
++	}
++	return math.MaxInt64
++}
++
++// appendEncodedChunk appends a base64 chunk while keeping the accumulated
++// encoded bytes at or below limit. It reports false before exceeding limit.
++func appendEncodedChunk(b *strings.Builder, total *int64, chunk string, limit int64) bool {
++	if int64(len(chunk)) > limit-*total {
++		return false
++	}
++	*total += int64(len(chunk))
++	b.WriteString(chunk)
++	return true
++}
+diff --git a/transport/xhttp/admission_budget_test.go b/transport/xhttp/admission_budget_test.go
+new file mode 100644
+--- /dev/null
++++ b/transport/xhttp/admission_budget_test.go
+@@ -0,0 +1,552 @@
++package xhttp
++
++import (
++	"context"
++	"encoding/base64"
++	"io"
++	"math"
++	"net"
++	"strconv"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"github.com/metacubex/http"
++	"github.com/metacubex/http/httptest"
++	"github.com/stretchr/testify/require"
++)
++
++type countedBody struct {
++	reader *strings.Reader
++	reads  atomic.Int32
++}
++
++func (b *countedBody) Read(p []byte) (int, error) {
++	b.reads.Add(1)
++	return b.reader.Read(p)
++}
++
++func (b *countedBody) Close() error { return nil }
++
++func newBudgetTestHandler(t *testing.T, opt ServerOption) *requestHandler {
++	t.Helper()
++	if opt.ConnHandler == nil {
++		opt.ConnHandler = func(conn net.Conn) { _ = conn.Close() }
++	}
++	if opt.Config.XPaddingBytes == "" {
++		opt.Config.XPaddingBytes = "1"
++	}
++	handler, err := NewServerHandler(opt)
++	require.NoError(t, err)
++	return handler.(*requestHandler)
++}
++
++func newBudgetTestRequest(method, target, body string) *http.Request {
++	req := httptest.NewRequest(method, target, strings.NewReader(body))
++	req.Header.Set("Referer", "http://example.test/?x_padding=X")
++	return req
++}
++
++func waitRequestSlots(t *testing.T, h *requestHandler, want int) {
++	t.Helper()
++	require.Eventually(t, func() bool {
++		h.admission.mu.Lock()
++		defer h.admission.mu.Unlock()
++		return h.admission.requests == want
++	}, 5*time.Second, time.Millisecond)
++}
++
++func TestAdmissionBudgetConcurrentReservations(t *testing.T) {
++	budget := newAdmissionBudget(100, 8)
++	const payload = 10
++	var active, maxActive, reserved atomic.Int32
++	var wg sync.WaitGroup
++	start := make(chan struct{})
++	for range 64 {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			<-start
++			if !budget.tryReservePayload(payload) {
++				return
++			}
++			reserved.Add(1)
++			n := active.Add(1)
++			for {
++				observed := maxActive.Load()
++				if n <= observed || maxActive.CompareAndSwap(observed, n) {
++					break
++				}
++			}
++			time.Sleep(time.Millisecond)
++			active.Add(-1)
++			budget.releasePayload(payload)
++		}()
++	}
++	close(start)
++	wg.Wait()
++
++	require.Positive(t, reserved.Load())
++	require.LessOrEqual(t, int(maxActive.Load()), 10)
++	budget.mu.Lock()
++	require.Zero(t, budget.buffered)
++	budget.mu.Unlock()
++
++	var requestActive, requestMax atomic.Int32
++	for range 32 {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			if !budget.tryAcquireRequest() {
++				return
++			}
++			n := requestActive.Add(1)
++			for {
++				observed := requestMax.Load()
++				if n <= observed || requestMax.CompareAndSwap(observed, n) {
++					break
++				}
++			}
++			time.Sleep(time.Millisecond)
++			requestActive.Add(-1)
++			budget.releaseRequest()
++		}()
++	}
++	wg.Wait()
++	require.LessOrEqual(t, int(requestMax.Load()), 8)
++	budget.mu.Lock()
++	require.Zero(t, budget.requests)
++	budget.mu.Unlock()
++}
++
++func TestAdmissionBudgetReservationAndSlotLimits(t *testing.T) {
++	budget := newAdmissionBudget(100, 2)
++	require.True(t, budget.tryReservePayload(60))
++	require.True(t, budget.tryReservePayload(40))
++	require.False(t, budget.tryReservePayload(1))
++	require.False(t, budget.tryReservePayload(-1))
++	budget.releasePayload(60)
++	require.True(t, budget.tryReservePayload(1))
++
++	require.True(t, budget.tryAcquireRequest())
++	require.True(t, budget.tryAcquireRequest())
++	require.False(t, budget.tryAcquireRequest())
++	budget.releaseRequest()
++	require.True(t, budget.tryAcquireRequest())
++	budget.releaseRequest()
++	budget.releaseRequest()
++	budget.releaseRequest() // extra release must not underflow
++	require.True(t, budget.tryAcquireRequest())
++	budget.releaseRequest()
++}
++
++func TestServerHandlerAdmissionOptions(t *testing.T) {
++	if _, err := NewServerHandler(ServerOption{MaxBufferedBytes: -1}); err == nil {
++		t.Fatal("negative max buffered bytes accepted")
++	}
++	if _, err := NewServerHandler(ServerOption{MaxRequests: -1}); err == nil {
++		t.Fatal("negative max requests accepted")
++	}
++	if _, err := NewServerHandler(ServerOption{
++		MaxBufferedBytes: 4,
++		Config:           Config{ScMaxEachPostBytes: "5"},
++	}); err == nil {
++		t.Fatal("single packet larger than the budget accepted")
++	}
++
++	h := newBudgetTestHandler(t, ServerOption{})
++	require.Equal(t, defaultMaxBufferedBytes, h.admission.maxBytes)
++	require.Equal(t, defaultMaxRequests, h.admission.maxRequests)
++
++	// A huge configured budget and packet must not overflow int conversions.
++	large := strconv.Itoa(math.MaxInt)
++	h = newBudgetTestHandler(t, ServerOption{
++		MaxBufferedBytes: math.MaxInt64,
++		Config:           Config{ScMaxEachPostBytes: large},
++	})
++	require.Positive(t, encodedPayloadLimit(math.MaxInt))
++	require.GreaterOrEqual(t, encodedPayloadLimit(math.MaxInt), int64(math.MaxInt))
++	require.Positive(t, h.admission.maxBytes)
++}
++
++func TestUploadQueueReleasesPayloadReservation(t *testing.T) {
++	t.Run("consumption", func(t *testing.T) {
++		q := NewUploadQueue(1)
++		defer q.Close()
++		var released atomic.Int32
++		require.NoError(t, q.Push(Packet{Seq: 0, Payload: []byte("abcdef"), release: func() { released.Add(1) }}))
++		buf := make([]byte, 2)
++		n, err := q.Read(buf)
++		require.NoError(t, err)
++		require.Equal(t, 2, n)
++		require.Zero(t, released.Load(), "partial read must keep the reservation")
++		n, err = q.Read(make([]byte, 8))
++		require.NoError(t, err)
++		require.Equal(t, 4, n)
++		require.Equal(t, int32(1), released.Load())
++		require.NoError(t, q.Close())
++		_, err = q.Read(buf)
++		require.ErrorIs(t, err, io.EOF)
++		require.Equal(t, int32(1), released.Load(), "release must happen exactly once")
++	})
++
++	t.Run("graceful close", func(t *testing.T) {
++		q := NewUploadQueue(1)
++		var released atomic.Int32
++		require.NoError(t, q.Push(Packet{Seq: 0, Payload: []byte("grace"), release: func() { released.Add(1) }}))
++		require.NoError(t, q.Close())
++		require.Zero(t, released.Load(), "graceful close retains accepted payloads")
++		data, err := io.ReadAll(q)
++		require.NoError(t, err)
++		require.Equal(t, "grace", string(data))
++		require.Equal(t, int32(1), released.Load())
++	})
++
++	t.Run("abort pending and partial", func(t *testing.T) {
++		q := NewUploadQueue(2)
++		var first, second atomic.Int32
++		require.NoError(t, q.Push(Packet{Seq: 0, Payload: []byte("first"), release: func() { first.Add(1) }}))
++		require.NoError(t, q.Push(Packet{Seq: 1, Payload: []byte("second"), release: func() { second.Add(1) }}))
++		_, err := q.Read([]byte("x"))
++		require.NoError(t, err)
++		require.Zero(t, first.Load())
++		require.NoError(t, q.Abort())
++		require.Equal(t, int32(1), first.Load())
++		require.Equal(t, int32(1), second.Load())
++		require.Empty(t, q.packets)
++		require.Nil(t, q.buf)
++		require.NoError(t, q.Abort())
++		require.Equal(t, int32(1), first.Load())
++		require.Equal(t, int32(1), second.Load())
++	})
++
++	t.Run("abort after graceful close", func(t *testing.T) {
++		q := NewUploadQueue(2)
++		var first, second atomic.Int32
++		require.NoError(t, q.Push(Packet{Seq: 0, Payload: []byte("ab"), release: func() { first.Add(1) }}))
++		require.NoError(t, q.Push(Packet{Seq: 1, Payload: []byte("cd"), release: func() { second.Add(1) }}))
++		_, err := q.Read([]byte("x"))
++		require.NoError(t, err)
++		require.NoError(t, q.Close())
++		require.Zero(t, first.Load())
++		require.Zero(t, second.Load())
++		require.NoError(t, q.Abort())
++		require.Equal(t, int32(1), first.Load())
++		require.Equal(t, int32(1), second.Load())
++	})
++
++	t.Run("replay and duplicate", func(t *testing.T) {
++		q := NewUploadQueue(1)
++		defer q.Close()
++		var original, duplicate, replay atomic.Int32
++		require.NoError(t, q.Push(Packet{Seq: 0, Payload: []byte("a"), release: func() { original.Add(1) }}))
++		require.NoError(t, q.Push(Packet{Seq: 0, Payload: []byte("b"), release: func() { duplicate.Add(1) }}))
++		require.Equal(t, int32(1), duplicate.Load())
++		_, err := q.Read([]byte("x"))
++		require.NoError(t, err)
++		require.Equal(t, int32(1), original.Load())
++		require.NoError(t, q.Push(Packet{Seq: 0, Payload: []byte("c"), release: func() { replay.Add(1) }}))
++		require.Equal(t, int32(1), replay.Load())
++	})
++
++	t.Run("zero length", func(t *testing.T) {
++		q := NewUploadQueue(1)
++		defer q.Close()
++		var released atomic.Int32
++		require.NoError(t, q.Push(Packet{Seq: 0, Payload: nil, release: func() { released.Add(1) }}))
++		require.NoError(t, q.Push(Packet{Seq: 1, Payload: []byte("x")}))
++		buf := make([]byte, 1)
++		n, err := q.Read(buf)
++		require.NoError(t, err)
++		require.Equal(t, 1, n)
++		require.Equal(t, int32(1), released.Load())
++	})
++}
++
++func TestUploadQueueReleasesCancelledAndAbortedPushes(t *testing.T) {
++	t.Run("cancel while blocked", func(t *testing.T) {
++		synctest.Test(t, func(t *testing.T) {
++			q := NewUploadQueue(1)
++			require.NoError(t, q.Push(Packet{Seq: 1, Payload: []byte("b")}))
++			require.NoError(t, q.Push(Packet{Seq: 2, Payload: []byte("c")}))
++			var released atomic.Int32
++			ctx, cancel := context.WithCancel(context.Background())
++			result := make(chan error, 1)
++			go func() {
++				result <- q.PushContext(ctx, Packet{
++					Seq: 3, Payload: []byte("d"),
++					release: func() { released.Add(1) },
++				})
++			}()
++			synctest.Wait()
++			select {
++			case err := <-result:
++				t.Fatalf("queue must stay full: %v", err)
++			default:
++			}
++			require.Zero(t, released.Load())
++			cancel()
++			require.ErrorIs(t, <-result, context.Canceled)
++			require.Equal(t, int32(1), released.Load())
++			require.NoError(t, q.Close())
++		})
++	})
++
++	t.Run("abort while blocked", func(t *testing.T) {
++		synctest.Test(t, func(t *testing.T) {
++			q := NewUploadQueue(1)
++			require.NoError(t, q.Push(Packet{Seq: 1, Payload: []byte("b")}))
++			require.NoError(t, q.Push(Packet{Seq: 2, Payload: []byte("c")}))
++			var released atomic.Int32
++			result := make(chan error, 1)
++			go func() {
++				result <- q.PushContext(context.Background(), Packet{
++					Seq: 3, Payload: []byte("d"),
++					release: func() { released.Add(1) },
++				})
++			}()
++			synctest.Wait()
++			require.NoError(t, q.Abort())
++			require.ErrorIs(t, <-result, io.ErrClosedPipe)
++			require.Equal(t, int32(1), released.Load())
++		})
++	})
++}
++
++func TestPacketUpOversizedEncodedPayload(t *testing.T) {
++	for _, tc := range []struct {
++		name      string
++		placement string
++		add       func(*http.Request)
++	}{
++		{
++			name: "header", placement: PlacementHeader,
++			add: func(req *http.Request) {
++				req.Header.Set("X-Data-0", "!!!!!!!!!") // 9 > EncodedLen(4)=8, invalid base64
++			},
++		},
++		{
++			name: "cookie", placement: PlacementCookie,
++			add: func(req *http.Request) {
++				req.AddCookie(&http.Cookie{Name: "x_data_0", Value: "!!!!!!!!!"})
++			},
++		},
++		{
++			name: "header decoded bound", placement: PlacementHeader,
++			add: func(req *http.Request) {
++				req.Header.Set("X-Data-0", "AAAAAAAA") // 8 encoded bytes decode to 6 > 4
++			},
++		},
++		{
++			name: "cookie decoded bound", placement: PlacementCookie,
++			add: func(req *http.Request) {
++				req.AddCookie(&http.Cookie{Name: "x_data_0", Value: "AAAAAAAA"})
++			},
++		},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			h := newBudgetTestHandler(t, ServerOption{Config: Config{
++				Path: "/a", Mode: "packet-up", ScMaxEachPostBytes: "4",
++				UplinkDataPlacement: tc.placement,
++			}})
++			req := newBudgetTestRequest(http.MethodPost, "http://example.test/a/session/0", "")
++			tc.add(req)
++			rec := httptest.NewRecorder()
++			h.ServeHTTP(rec, req)
++			require.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
++			require.Empty(t, h.sessions)
++		})
++	}
++}
++
++func TestPacketUpAutoPlacementCombinedDecodedBound(t *testing.T) {
++	h := newBudgetTestHandler(t, ServerOption{Config: Config{
++		Path: "/a", Mode: "packet-up", ScMaxEachPostBytes: "4",
++		UplinkDataPlacement: PlacementAuto,
++	}})
++	req := newBudgetTestRequest(http.MethodPost, "http://example.test/a/session/0", "")
++	req.Header.Set("X-Data-0", "AAAA") // 3 decoded bytes
++	req.AddCookie(&http.Cookie{Name: "x_data_0", Value: "AAAA"})
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, req)
++	require.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
++	require.Empty(t, h.sessions)
++}
++
++func TestPacketUpPayloadBudgetRejectsBeforeBodyRead(t *testing.T) {
++	config := Config{Path: "/a", Mode: "packet-up", ScMaxEachPostBytes: "100"}
++	h := newBudgetTestHandler(t, ServerOption{Config: config, MaxBufferedBytes: 100})
++
++	first := newBudgetTestRequest(http.MethodPost, "http://example.test/a/session/0", strings.Repeat("x", 100))
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, first)
++	require.Equal(t, http.StatusOK, rec.Code)
++
++	body := &countedBody{reader: strings.NewReader("y")}
++	second := newBudgetTestRequest(http.MethodPost, "http://example.test/a/session/1", "")
++	second.Body = body
++	second.ContentLength = 1
++	rec = httptest.NewRecorder()
++	h.ServeHTTP(rec, second)
++	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
++	require.Zero(t, body.reads.Load(), "over-budget request read its body")
++
++	// A different handler has its own budget.
++	other := newBudgetTestHandler(t, ServerOption{Config: config, MaxBufferedBytes: 100})
++	rec = httptest.NewRecorder()
++	other.ServeHTTP(rec, newBudgetTestRequest(http.MethodPost, "http://example.test/a/session/0", "z"))
++	require.Equal(t, http.StatusOK, rec.Code)
++
++	// Consumption releases the reservation, so the missing packet no longer
++	// starves behind a full handler budget.
++	session := h.getSession("session")
++	require.NotNil(t, session)
++	n, err := session.uploadQueue.Read(make([]byte, 16))
++	require.NoError(t, err)
++	require.Equal(t, 16, n)
++	h.admission.mu.Lock()
++	require.EqualValues(t, 100, h.admission.buffered, "partial reads retain the backing allocation")
++	h.admission.mu.Unlock()
++	n, err = session.uploadQueue.Read(make([]byte, 100))
++	require.NoError(t, err)
++	require.Equal(t, 84, n)
++	h.admission.mu.Lock()
++	require.Zero(t, h.admission.buffered)
++	h.admission.mu.Unlock()
++
++	rec = httptest.NewRecorder()
++	h.ServeHTTP(rec, newBudgetTestRequest(http.MethodPost, "http://example.test/a/session/1", "retry"))
++	require.Equal(t, http.StatusOK, rec.Code)
++}
++
++func TestPacketUpSmallPayloadShrinksReservation(t *testing.T) {
++	h := newBudgetTestHandler(t, ServerOption{
++		Config:           Config{Path: "/a", Mode: "packet-up", ScMaxEachPostBytes: "100"},
++		MaxBufferedBytes: 200,
++	})
++	for i := range 5 {
++		rec := httptest.NewRecorder()
++		h.ServeHTTP(rec, newBudgetTestRequest(http.MethodPost,
++			"http://example.test/a/session/"+strconv.Itoa(i), "x"))
++		require.Equal(t, http.StatusOK, rec.Code)
++		h.admission.mu.Lock()
++		buffered := h.admission.buffered
++		h.admission.mu.Unlock()
++		require.EqualValues(t, i+1, buffered)
++	}
++	session := h.getSession("session")
++	require.NotNil(t, session)
++	require.NoError(t, session.uploadQueue.Abort())
++	h.admission.mu.Lock()
++	buffered := h.admission.buffered
++	h.admission.mu.Unlock()
++	require.Zero(t, buffered)
++}
++
++func TestPacketUpDeclaredLengthIsEnforced(t *testing.T) {
++	for _, length := range []int64{0, 1, -1} {
++		t.Run(strconv.FormatInt(length, 10), func(t *testing.T) {
++			h := newBudgetTestHandler(t, ServerOption{
++				Config:           Config{Path: "/a", Mode: "packet-up", ScMaxEachPostBytes: "100"},
++				MaxBufferedBytes: 100,
++			})
++			req := newBudgetTestRequest(http.MethodPost, "http://example.test/a/session/0", "")
++			req.Body = &countedBody{reader: strings.NewReader(strings.Repeat("x", 101))}
++			req.ContentLength = length
++			rec := httptest.NewRecorder()
++			h.ServeHTTP(rec, req)
++			require.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
++			require.Empty(t, h.sessions)
++			h.admission.mu.Lock()
++			buffered := h.admission.buffered
++			h.admission.mu.Unlock()
++			require.Zero(t, buffered)
++		})
++	}
++}
++
++func TestRequestSaturationRejectsBeforeBodyRead(t *testing.T) {
++	h := newBudgetTestHandler(t, ServerOption{
++		Config:      Config{Path: "/a", Mode: "packet-up", ScMaxEachPostBytes: "100"},
++		MaxRequests: 1,
++	})
++	require.True(t, h.admission.tryAcquireRequest())
++	defer h.admission.releaseRequest()
++
++	body := &countedBody{reader: strings.NewReader("x")}
++	req := newBudgetTestRequest(http.MethodPost, "http://example.test/a/session/0", "")
++	req.Body = body
++	req.ContentLength = 1
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, req)
++	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
++	require.Zero(t, body.reads.Load(), "saturated request read its body")
++	require.Empty(t, h.sessions)
++}
++
++func TestRequestSlotsReleasedForAllModes(t *testing.T) {
++	cases := []struct {
++		name, mode, method, target, secondTarget string
++		blocking                                 bool
++	}{
++		{"packet-up", "packet-up", http.MethodPost, "http://example.test/a/session/0", "", false},
++		{"stream-up", "stream-up", http.MethodPost, "http://example.test/a/session", "http://example.test/a/session2", true},
++		{"stream-one", "stream-one", http.MethodPost, "http://example.test/a/", "http://example.test/a/", true},
++		{"download", "packet-up", http.MethodGet, "http://example.test/a/session", "http://example.test/a/session2", true},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			h := newBudgetTestHandler(t, ServerOption{
++				Config:      Config{Path: "/a", Mode: tc.mode, ScMaxEachPostBytes: "100"},
++				MaxRequests: 1,
++				ConnHandler: func(net.Conn) {},
++			})
++			if !tc.blocking {
++				rec := httptest.NewRecorder()
++				h.ServeHTTP(rec, newBudgetTestRequest(tc.method, tc.target, "x"))
++				require.Equal(t, http.StatusOK, rec.Code)
++				waitRequestSlots(t, h, 0)
++				return
++			}
++
++			ctx, cancel := context.WithCancel(context.Background())
++			req := newBudgetTestRequest(tc.method, tc.target, "").WithContext(ctx)
++			rec := httptest.NewRecorder()
++			done := make(chan struct{})
++			go func() {
++				h.ServeHTTP(rec, req)
++				close(done)
++			}()
++			waitRequestSlots(t, h, 1)
++			cancel()
++			select {
++			case <-done:
++			case <-time.After(5 * time.Second):
++				t.Fatal("request did not return after cancellation")
++			}
++			waitRequestSlots(t, h, 0)
++
++			// The same handler admits a request again after release.
++			ctx, cancel = context.WithCancel(context.Background())
++			req = newBudgetTestRequest(tc.method, tc.secondTarget, "").WithContext(ctx)
++			done = make(chan struct{})
++			go func() {
++				h.ServeHTTP(rec, req)
++				close(done)
++			}()
++			waitRequestSlots(t, h, 1)
++			cancel()
++			<-done
++			waitRequestSlots(t, h, 0)
++		})
++	}
++}
++
++func TestEncodedPayloadLimitMatchesRawBase64(t *testing.T) {
++	for n := 0; n < 100; n++ {
++		require.Equal(t, int64(base64.RawURLEncoding.EncodedLen(n)), encodedPayloadLimit(n))
++	}
++}

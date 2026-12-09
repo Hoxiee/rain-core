@@ -336,17 +336,17 @@ index 0000000..b6e3a15
 +// A vless link as the Remnawave backend writes it: fm with the full Xray
 +// finalmask, pqv, vcn, and the server description after the remark.
 +func TestConvertsV2RayRemnawaveVless(t *testing.T) {
-+	description := base64.StdEncoding.EncodeToString([]byte("Игры, YouTube"))
++	description := base64.StdEncoding.EncodeToString([]byte("Games, YouTube"))
 +	pqv := base64.RawURLEncoding.EncodeToString(make([]byte, 1952)) // an ML-DSA-65 key is 1952 bytes
-+	link := "vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.com:443?encryption=none&flow=xtls-rprx-vision&type=tcp&security=reality&sni=example.com&fp=chrome&pbk=ppQ9FwLrLIa0AOrp1WvcyiaQ37vg2WSy_CD4bIdiTUw&sid=6ba85179&pqv=" + pqv + "&vcn=real.example.com&spx=%2F&fm=" + url.QueryEscape(remnawaveFM) + "#" + url.PathEscape("Эстония 🇪🇪") + "?serverDescription=" + description
++	link := "vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.com:443?encryption=none&flow=xtls-rprx-vision&type=tcp&security=reality&sni=example.com&fp=chrome&pbk=ppQ9FwLrLIa0AOrp1WvcyiaQ37vg2WSy_CD4bIdiTUw&sid=6ba85179&pqv=" + pqv + "&vcn=real.example.com&spx=%2F&fm=" + url.QueryEscape(remnawaveFM) + "#" + url.PathEscape("Estonia 🇪🇪") + "?serverDescription=" + description
 +
 +	for _, input := range []string{link, base64.StdEncoding.EncodeToString([]byte(link + "\n"))} {
 +		proxies, err := ConvertsV2Ray([]byte(input))
 +		require.NoError(t, err)
 +		require.Len(t, proxies, 1)
 +		p := proxies[0]
-+		assert.Equal(t, "Эстония 🇪🇪", p["name"])
-+		assert.Equal(t, "Игры, YouTube", p["serverDescription"])
++		assert.Equal(t, "Estonia 🇪🇪", p["name"])
++		assert.Equal(t, "Games, YouTube", p["serverDescription"])
 +		assert.Equal(t, "real.example.com", p["name-cert-verify"])
 +		assert.Equal(t, map[string]any{"public-key": "ppQ9FwLrLIa0AOrp1WvcyiaQ37vg2WSy_CD4bIdiTUw", "short-id": "6ba85179", "mldsa65-verify": pqv}, p["reality-opts"])
 +		fm, ok := p["finalmask"].(map[string]any)
@@ -357,7 +357,7 @@ index 0000000..b6e3a15
 +
 +		proxy, err := adapter.ParseProxy(p)
 +		require.NoError(t, err)
-+		assert.Equal(t, "Эстония 🇪🇪", proxy.Name())
++		assert.Equal(t, "Estonia 🇪🇪", proxy.Name())
 +	}
 +}
 +

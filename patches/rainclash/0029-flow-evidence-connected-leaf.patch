@@ -1,0 +1,190 @@
+Report the connected leaf in flow evidence
+
+Source: Rain Core routing evidence fix (GPL-3.0).
+
+diff --git a/tunnel/evidence.go b/tunnel/evidence.go
+index 6eec5ff..27dcb5d 100644
+--- a/tunnel/evidence.go
++++ b/tunnel/evidence.go
+@@ -44,7 +44,7 @@ type FlowEvidenceNotify func(event FlowEvidence)
+ 
+ var DefaultFlowEvidenceNotify FlowEvidenceNotify
+ 
+-func notifyFlowEvidence(stage FlowEvidenceStage, metadata *C.Metadata, rule C.Rule, proxy C.ProxyAdapter, err error, duration time.Duration) {
++func notifyFlowEvidence(stage FlowEvidenceStage, metadata *C.Metadata, rule C.Rule, proxy C.ProxyAdapter, conn C.Connection, err error, duration time.Duration) {
+ 	notify := DefaultFlowEvidenceNotify
+ 	if notify == nil || metadata == nil {
+ 		return
+@@ -67,14 +67,12 @@ func notifyFlowEvidence(stage FlowEvidenceStage, metadata *C.Metadata, rule C.Ru
+ 	if rule != nil {
+ 		event.RuleType = rule.RuleType().String()
+ 	}
+-	if proxy != nil {
+-		// The subscription reporter keys per-node stats on this name and matches
+-		// it against leaf-proxy labels, so record the dialed leaf, not the group.
+-		leaf := proxy
+-		for inner := leaf.Unwrap(metadata, false); inner != nil; inner = leaf.Unwrap(metadata, false) {
+-			leaf = inner
+-		}
+-		event.Outbound = leaf.Name()
++	if conn != nil && err == nil {
++		event.Outbound = conn.Chains().Last()
++	}
++	if event.Outbound == "" && proxy != nil {
++		// Without an established connection, only the rule target is known, not the selected node.
++		event.Outbound = proxy.Name()
+ 	}
+ 	notify(event)
+ }
+diff --git a/tunnel/evidence_test.go b/tunnel/evidence_test.go
+index 7f5b23a..ebffc9b 100644
+--- a/tunnel/evidence_test.go
++++ b/tunnel/evidence_test.go
+@@ -31,7 +31,7 @@ func TestNotifyFlowEvidenceCopiesMetadata(t *testing.T) {
+ 		Uid:     10042,
+ 	}
+ 
+-	notifyFlowEvidence(FlowEvidenceIngress, metadata, nil, nil, nil, time.Second)
++	notifyFlowEvidence(FlowEvidenceIngress, metadata, nil, nil, nil, nil, time.Second)
+ 	metadata.Host = "changed.test"
+ 	metadata.SrcPort = 1
+ 
+@@ -66,3 +66,40 @@ func TestFlowErrorClass(t *testing.T) {
+ 		})
+ 	}
+ }
++
++type evidenceProxy struct {
++	C.ProxyAdapter
++	name string
++}
++
++func (p evidenceProxy) Name() string { return p.name }
++
++func (p evidenceProxy) Unwrap(*C.Metadata, bool) C.Proxy {
++	panic("repeated node selection")
++}
++
++type evidenceConn struct {
++	C.Connection
++	chain C.Chain
++}
++
++func (c evidenceConn) Chains() C.Chain { return c.chain }
++
++func TestFlowEvidenceUsesDialedLeafAndNeverPredictsAnotherNode(t *testing.T) {
++	previous := DefaultFlowEvidenceNotify
++	t.Cleanup(func() { DefaultFlowEvidenceNotify = previous })
++	var got FlowEvidence
++	DefaultFlowEvidenceNotify = func(event FlowEvidence) { got = event }
++	group := evidenceProxy{name: "round-robin"}
++	for _, network := range []C.NetWork{C.TCP, C.UDP} {
++		metadata := &C.Metadata{NetWork: network}
++		notifyFlowEvidence(FlowEvidenceDialFinished, metadata, nil, group, evidenceConn{chain: C.Chain{"dialed", "nested", "round-robin"}}, nil, time.Second)
++		if got.Outbound != "dialed" || got.Network != network {
++			t.Fatalf("want the connected node: %+v", got)
++		}
++		notifyFlowEvidence(FlowEvidenceDialFinished, metadata, nil, group, nil, syscall.ECONNREFUSED, time.Second)
++		if got.Outbound != "round-robin" || got.ErrorClass != "refused" {
++			t.Fatalf("want the group name on failure: %+v", got)
++		}
++	}
++}
+diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
+index e073a3f..6bfd02d 100644
+--- a/tunnel/tunnel.go
++++ b/tunnel/tunnel.go
+@@ -79,7 +79,7 @@ var _ P.Tunnel = Tunnel
+ var _ proxydialer.Tunnel = Tunnel
+ 
+ func (t tunnel) HandleTCPConn(conn net.Conn, metadata *C.Metadata) {
+-	notifyFlowEvidence(FlowEvidenceIngress, metadata, nil, nil, nil, 0)
++	notifyFlowEvidence(FlowEvidenceIngress, metadata, nil, nil, nil, nil, 0)
+ 	connCtx := icontext.NewConnContext(conn, metadata)
+ 	handleTCPConn(connCtx)
+ }
+@@ -99,7 +99,7 @@ func initUDP() {
+ }
+ 
+ func (t tunnel) HandleUDPPacket(packet C.UDPPacket, metadata *C.Metadata) {
+-	notifyFlowEvidence(FlowEvidenceIngress, metadata, nil, nil, nil, 0)
++	notifyFlowEvidence(FlowEvidenceIngress, metadata, nil, nil, nil, nil, 0)
+ 	udpInit.Do(initUDP)
+ 
+ 	packetAdapter := C.NewPacketAdapter(packet, metadata)
+@@ -469,7 +469,7 @@ func handleUDPConn(packet C.PacketAdapter) {
+ 	if err := preHandleMetadata(metadata.Clone()); err != nil { // precheck without modify metadata
+ 		packet.Drop()
+ 		log.Debugln("[Metadata PreHandle] error: %s", err)
+-		notifyFlowEvidence(FlowEvidencePreHandleFailed, metadata, nil, nil, err, 0)
++		notifyFlowEvidence(FlowEvidencePreHandleFailed, metadata, nil, nil, nil, err, 0)
+ 		return
+ 	}
+ 
+@@ -496,22 +496,22 @@ func handleUDPConn(packet C.PacketAdapter) {
+ 			proxy, rule, err := resolveMetadata(metadata)
+ 			if err != nil {
+ 				log.Warnln("[UDP] Parse metadata failed: %s", err.Error())
+-				notifyFlowEvidence(FlowEvidenceRouteFailed, metadata, rule, proxy, err, 0)
++				notifyFlowEvidence(FlowEvidenceRouteFailed, metadata, rule, proxy, nil, err, 0)
+ 				return nil, nil, err
+ 			}
+-			notifyFlowEvidence(FlowEvidenceRouteResolved, metadata, rule, proxy, nil, 0)
++			notifyFlowEvidence(FlowEvidenceRouteResolved, metadata, rule, proxy, nil, nil, 0)
+ 
+ 			dialMetadata := metadata.Pure()
+ 			ctx, cancel := context.WithTimeout(context.Background(), C.DefaultUDPTimeout)
+ 			defer cancel()
+ 			dialStarted := time.Now()
+-			notifyFlowEvidence(FlowEvidenceDialStarted, metadata, rule, proxy, nil, 0)
++			notifyFlowEvidence(FlowEvidenceDialStarted, metadata, rule, proxy, nil, nil, 0)
+ 			rawPc, err := retry(ctx, func(ctx context.Context) (C.PacketConn, error) {
+ 				return proxy.ListenPacketContext(ctx, dialMetadata)
+ 			}, func(err error) {
+ 				logMetadataErr(metadata, rule, proxy, err)
+ 			})
+-			notifyFlowEvidence(FlowEvidenceDialFinished, metadata, rule, proxy, err, time.Since(dialStarted))
++			notifyFlowEvidence(FlowEvidenceDialFinished, metadata, rule, proxy, rawPc, err, time.Since(dialStarted))
+ 			if err != nil {
+ 				notifyDialFailure(metadata, rule, proxy, err)
+ 				return nil, nil, err
+@@ -580,7 +580,7 @@ func handleTCPConn(connCtx C.ConnContext) {
+ 		err := errors.New("metadata pre-handle failed")
+ 		log.Debugln("[Metadata PreHandle] failed to sniff a domain for connection %s --> %s, give up",
+ 			metadata.SourceDetail(), metadata.RemoteAddress())
+-		notifyFlowEvidence(FlowEvidencePreHandleFailed, metadata, nil, nil, err, 0)
++		notifyFlowEvidence(FlowEvidencePreHandleFailed, metadata, nil, nil, nil, err, 0)
+ 		return
+ 	}
+ 
+@@ -598,10 +598,10 @@ func handleTCPConn(connCtx C.ConnContext) {
+ 	proxy, rule, err := resolveMetadata(metadata)
+ 	if err != nil {
+ 		log.Warnln("[Metadata] parse failed: %s", err.Error())
+-		notifyFlowEvidence(FlowEvidenceRouteFailed, metadata, rule, proxy, err, 0)
++		notifyFlowEvidence(FlowEvidenceRouteFailed, metadata, rule, proxy, nil, err, 0)
+ 		return
+ 	}
+-	notifyFlowEvidence(FlowEvidenceRouteResolved, metadata, rule, proxy, nil, 0)
++	notifyFlowEvidence(FlowEvidenceRouteResolved, metadata, rule, proxy, nil, nil, 0)
+ 
+ 	dialMetadata := metadata
+ 	if len(metadata.Host) > 0 {
+@@ -620,7 +620,7 @@ func handleTCPConn(connCtx C.ConnContext) {
+ 	ctx, cancel := tcpConnectContext(context.Background())
+ 	defer cancel()
+ 	dialStarted := time.Now()
+-	notifyFlowEvidence(FlowEvidenceDialStarted, metadata, rule, proxy, nil, 0)
++	notifyFlowEvidence(FlowEvidenceDialStarted, metadata, rule, proxy, nil, nil, 0)
+ 	remoteConn, err := retry(ctx, func(ctx context.Context) (remoteConn C.Conn, err error) {
+ 		remoteConn, err = proxy.DialContext(ctx, dialMetadata)
+ 		if err != nil {
+@@ -655,7 +655,7 @@ func handleTCPConn(connCtx C.ConnContext) {
+ 	}, func(err error) {
+ 		logMetadataErr(metadata, rule, proxy, err)
+ 	})
+-	notifyFlowEvidence(FlowEvidenceDialFinished, metadata, rule, proxy, err, time.Since(dialStarted))
++	notifyFlowEvidence(FlowEvidenceDialFinished, metadata, rule, proxy, remoteConn, err, time.Since(dialStarted))
+ 	if err != nil {
+ 		notifyDialFailure(metadata, rule, proxy, err)
+ 		return

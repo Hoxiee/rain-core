@@ -1,0 +1,101 @@
+Bound the adaptive REALITY ML-KEM memo
+
+Source: Rain Core cache lifecycle fix (GPL-3.0).
+
+diff --git a/component/tls/reality.go b/component/tls/reality.go
+index 42e1c6a..08f9f9e 100644
+--- a/component/tls/reality.go
++++ b/component/tls/reality.go
+@@ -17,6 +17,7 @@ import (
+ 	"sync/atomic"
+ 	"time"
+ 
++	"github.com/metacubex/mihomo/common/lru"
+ 	"github.com/metacubex/mihomo/log"
+ 	"github.com/metacubex/mihomo/ntp"
+ 
+@@ -164,10 +165,12 @@ func realityNetworkFailure(err error, ctxErr error) bool {
+ // survives before the other key share is tried again (servers do get upgraded).
+ const realityMemoFlipAfter = 3
+ 
++const realityMemoMaxEntries = 4096
++
+ var realityMemo = struct {
+ 	sync.Mutex
+-	entries map[string]*realityMemoEntry
+-}{entries: map[string]*realityMemoEntry{}}
++	entries *lru.LruCache[string, *realityMemoEntry]
++}{entries: lru.New(lru.WithSize[string, *realityMemoEntry](realityMemoMaxEntries))}
+ 
+ func realityMemoKey(conn net.Conn, config *RealityConfig) string {
+ 	key := string(config.PublicKey.Bytes())
+@@ -191,7 +194,7 @@ func realityChooseMLKEM(key string, config *RealityConfig) (mlkem bool, adaptive
+ 	}
+ 	realityMemo.Lock()
+ 	defer realityMemo.Unlock()
+-	if entry, ok := realityMemo.entries[key]; ok {
++	if entry, ok := realityMemo.entries.Get(key); ok {
+ 		if entry.silent >= realityMemoFlipAfter {
+ 			// One probe of the other key share (core patch 0027); its failure
+ 			// is stale and leaves the entry as it is.
+@@ -218,11 +221,9 @@ func realityReportOutcome(key string, mlkem bool, outcome realityOutcome, remote
+ 	}
+ 	realityMemo.Lock()
+ 	defer realityMemo.Unlock()
+-	entry := realityMemo.entries[key]
+-	if entry == nil {
+-		entry = &realityMemoEntry{mlkem: mlkem}
+-		realityMemo.entries[key] = entry
+-	}
++	entry, _ := realityMemo.entries.GetOrStore(key, func() *realityMemoEntry {
++		return &realityMemoEntry{mlkem: mlkem}
++	})
+ 	if outcome == realityOutcomeOK {
+ 		if !entry.pinned || entry.mlkem != mlkem {
+ 			log.Infoln("REALITY %v: X25519MLKEM768=%v confirmed", remote, mlkem)
+@@ -264,7 +265,7 @@ func realityHasMLKEMShare(uConn *utls.UConn) bool {
+ func ResetRealityMLKEMMemo() {
+ 	realityMemo.Lock()
+ 	defer realityMemo.Unlock()
+-	realityMemo.entries = map[string]*realityMemoEntry{}
++	realityMemo.entries.Clear()
+ }
+ 
+ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHelloID, serverName string, realityConfig *RealityConfig) (net.Conn, error) {
+diff --git a/component/tls/reality_mlkem_outcome_test.go b/component/tls/reality_mlkem_outcome_test.go
+index 2b35c82..133f3ec 100644
+--- a/component/tls/reality_mlkem_outcome_test.go
++++ b/component/tls/reality_mlkem_outcome_test.go
+@@ -79,7 +79,7 @@ func outcomeMemoKey(t *testing.T, config *RealityConfig) string {
+ func outcomeMemoEntry(key string) (realityMemoEntry, bool) {
+ 	realityMemo.Lock()
+ 	defer realityMemo.Unlock()
+-	entry, ok := realityMemo.entries[key]
++	entry, ok := realityMemo.entries.Get(key)
+ 	if !ok {
+ 		return realityMemoEntry{}, false
+ 	}
+@@ -550,3 +550,23 @@ func TestOutcomeRealityMLKEMMemoSilentCountResets(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestRealityMemoEvictsLeastRecentlyUsed(t *testing.T) {
++	outcomeReset(t)
++	config := outcomeMemoConfig(t, false)
++	for i := 0; i < realityMemoMaxEntries; i++ {
++		realityReportOutcome(fmt.Sprint(i), true, realityOutcomeSilent, nil)
++	}
++	if !outcomeChoose(t, "0", config) {
++		t.Fatal("active memo entry lost before reaching capacity")
++	}
++	realityReportOutcome("new", true, realityOutcomeSilent, nil)
++	if outcomeChoose(t, "1", config) {
++		t.Fatal("least-recently-used entry was not evicted")
++	}
++	for _, key := range []string{"0", "new"} {
++		if !outcomeChoose(t, key, config) {
++			t.Fatalf("memo entry %q lost", key)
++		}
++	}
++}

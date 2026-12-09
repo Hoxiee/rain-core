@@ -1,0 +1,94 @@
+Interrupt a stalled XHTTP response before joining its writer
+
+Source: Rain Core XHTTP server lifecycle fix (GPL-3.0).
+
+diff --git a/transport/xhttp/server.go b/transport/xhttp/server.go
+index 2af475f..06d5abd 100644
+--- a/transport/xhttp/server.go
++++ b/transport/xhttp/server.go
+@@ -3,6 +3,7 @@ package xhttp
+ import (
+ 	"bytes"
+ 	"encoding/base64"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"net"
+@@ -72,6 +73,16 @@ func (c *httpServerConn) Close() error {
+ 	return c.reader.Close()
+ }
+ 
++func (c *httpServerConn) Abort(cause error) error {
++	// The deadline must interrupt the write before Close acquires its mutex.
++	rc := http.NewResponseController(c.w)
++	now := time.Now()
++	writeErr := rc.SetWriteDeadline(now)
++	readErr := rc.SetReadDeadline(now)
++	closeErr := c.Close()
++	return errors.Join(cause, writeErr, readErr, closeErr)
++}
++
+ func (c *httpServerConn) Wait() <-chan struct{} {
+ 	return c.done
+ }
+diff --git a/transport/xhttp/server_abort_test.go b/transport/xhttp/server_abort_test.go
+new file mode 100644
+index 0000000..0432038
+--- /dev/null
++++ b/transport/xhttp/server_abort_test.go
+@@ -0,0 +1,55 @@
++package xhttp
++
++import (
++	"errors"
++	"io"
++	"os"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/metacubex/http"
++	"github.com/stretchr/testify/require"
++)
++
++type backpressuredResponse struct {
++	started  chan struct{}
++	unblock  chan struct{}
++	stopOnce sync.Once
++}
++
++func (*backpressuredResponse) Header() http.Header { return make(http.Header) }
++func (*backpressuredResponse) WriteHeader(int)     {}
++func (w *backpressuredResponse) Write([]byte) (int, error) {
++	close(w.started)
++	<-w.unblock
++	return 0, os.ErrDeadlineExceeded
++}
++func (w *backpressuredResponse) SetWriteDeadline(at time.Time) error {
++	if !at.After(time.Now()) {
++		w.stopOnce.Do(func() { close(w.unblock) })
++	}
++	return nil
++}
++
++func TestServerConnCloseInterruptsBackpressuredResponse(t *testing.T) {
++	w := &backpressuredResponse{started: make(chan struct{}), unblock: make(chan struct{})}
++	sc := newHTTPServerConn(w, io.NopCloser(strings.NewReader("")))
++	conn := &Conn{writer: sc, reader: sc}
++	_, err := conn.Write([]byte("response"))
++	require.NoError(t, err)
++	<-w.started
++	closed := make(chan error, 1)
++	go func() { closed <- conn.Close() }()
++	select {
++	case err := <-closed:
++		if !errors.Is(err, os.ErrDeadlineExceeded) {
++			t.Errorf("close: %v, want deadline exceeded", err)
++		}
++	case <-time.After(2 * uploadGracePeriod):
++		w.stopOnce.Do(func() { close(w.unblock) })
++		<-closed
++		t.Error("Close did not interrupt the response write")
++	}
++}

@@ -1,0 +1,209 @@
+Drain accepted XDRIVE bytes independently of the write deadline
+
+Source: Rain Core XDRIVE lifecycle fix (GPL-3.0; derived files retain MPL-2.0 notices).
+
+diff --git a/transport/xdrive/conn.go b/transport/xdrive/conn.go
+index ef3d2c5..72b99f5 100644
+--- a/transport/xdrive/conn.go
++++ b/transport/xdrive/conn.go
+@@ -40,6 +40,11 @@ func (c *Conn) Read(b []byte) (int, error) {
+ 	if len(b) == 0 {
+ 		return 0, nil
+ 	}
++	select {
++	case <-c.done:
++		return 0, net.ErrClosed
++	default:
++	}
+ 	if len(c.readBuf) == 0 {
+ 		select {
+ 		case <-c.done:
+@@ -48,7 +53,12 @@ func (c *Conn) Read(b []byte) (int, error) {
+ 			return 0, os.ErrDeadlineExceeded
+ 		case data, ok := <-c.reader.ch:
+ 			if !ok {
+-				return 0, c.reader.Err()
++				select {
++				case <-c.done:
++					return 0, net.ErrClosed
++				default:
++					return 0, c.reader.Err()
++				}
+ 			}
+ 			c.readBuf = data
+ 		}
+diff --git a/transport/xdrive/lifecycle_test.go b/transport/xdrive/lifecycle_test.go
+index 2930963..0aa6584 100644
+--- a/transport/xdrive/lifecycle_test.go
++++ b/transport/xdrive/lifecycle_test.go
+@@ -8,7 +8,10 @@ import (
+ 	"net"
+ 	"os"
+ 	"testing"
++	"testing/synctest"
+ 	"time"
++
++	"github.com/metacubex/mihomo/common/net/deadline"
+ )
+ 
+ func TestDeadlineInterruptsPendingRead(t *testing.T) {
+@@ -164,3 +167,64 @@ func TestConnCloseJoinsReaderAndDiscardWorkers(t *testing.T) {
+ 		t.Fatal("writer timer still running")
+ 	}
+ }
++
++type gatedDrainStorage struct {
++	Storage
++	release chan struct{}
++	writes  []string
++}
++
++func (s *gatedDrainStorage) Put(ctx context.Context, name string, _ []byte) error {
++	if name == objectName("up", 0, segSuffix) {
++		select {
++		case <-s.release:
++		case <-ctx.Done():
++			return ctx.Err()
++		}
++	}
++	s.writes = append(s.writes, name)
++	return nil
++}
++
++func TestCloseFlushesAcceptedBytesAfterWriteDeadline(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		d := deadline.MakePipeDeadline()
++		store := &gatedDrainStorage{release: make(chan struct{})}
++		w := newWALWriter(context.Background(), store, "up", params{segmentBytes: 4, flushInterval: time.Hour, concurrency: 1}, &d)
++		if n, err := w.Write([]byte("123456789")); n != 9 || err != nil {
++			t.Fatalf("wrote %d bytes: %v", n, err)
++		}
++		d.Set(time.Now().Add(-time.Second))
++		result := make(chan error, 1)
++		go func() { result <- w.Close() }()
++		synctest.Wait()
++		close(store.release)
++		if err := <-result; err != nil {
++			t.Fatal(err)
++		}
++		want := []string{objectName("up", 0, segSuffix), objectName("up", 1, segSuffix), objectName("up", 2, segSuffix), objectName("up", 3, endSuffix)}
++		if len(store.writes) != len(want) {
++			t.Fatalf("objects: %v, want %v", store.writes, want)
++		}
++		for i, name := range want {
++			if store.writes[i] != name {
++				t.Fatalf("objects: %v, want %v", store.writes, want)
++			}
++		}
++	})
++}
++
++func TestReadAfterLocalCloseDoesNotDrainBufferedBytes(t *testing.T) {
++	c, peer, cleanup := pair(t)
++	defer cleanup()
++	if _, err := peer.Write([]byte("xy")); err != nil {
++		t.Fatal(err)
++	}
++	expectRead(t, c, "x")
++	if err := c.Close(); err != nil {
++		t.Fatal(err)
++	}
++	if n, err := c.Read(make([]byte, 1)); n != 0 || !errors.Is(err, net.ErrClosed) {
++		t.Fatalf("Read after local Close: %d, %v", n, err)
++	}
++}
+diff --git a/transport/xdrive/writer.go b/transport/xdrive/writer.go
+index fb1de83..9d60c8f 100644
+--- a/transport/xdrive/writer.go
++++ b/transport/xdrive/writer.go
+@@ -80,14 +80,14 @@ func (w *walWriter) Write(p []byte) (int, error) {
+ 		p = p[n:]
+ 		total += n
+ 		if len(w.buf) == w.segmentBytes {
+-			if err := w.flushLocked(); err != nil {
++			if err := w.flushLocked(w.deadline.Wait()); err != nil {
+ 				return total, err
+ 			}
+ 		}
+ 	}
+ 	return total, nil
+ }
+-func (w *walWriter) flushLocked() error {
++func (w *walWriter) flushLocked(timeout <-chan struct{}) error {
+ 	if len(w.buf) == 0 {
+ 		return nil
+ 	}
+@@ -100,7 +100,7 @@ func (w *walWriter) flushLocked() error {
+ 		return net.ErrClosed
+ 	case <-w.failed:
+ 		return w.Err()
+-	case <-w.deadline.Wait():
++	case <-timeout:
+ 		return os.ErrDeadlineExceeded
+ 	}
+ }
+@@ -117,7 +117,7 @@ func (w *walWriter) flushLoop() {
+ 		case <-ticker.C:
+ 			w.mu.Lock()
+ 			if !w.closed {
+-				_ = w.flushLocked()
++				_ = w.flushLocked(w.deadline.Wait())
+ 			}
+ 			w.mu.Unlock()
+ 		}
+@@ -149,7 +149,8 @@ func (w *walWriter) Close() error {
+ 	}
+ 	w.closed = true
+ 	close(w.stop)
+-	err := w.flushLocked()
++	// The Write deadline does not discard accepted bytes during graceful close.
++	err := w.flushLocked(nil)
+ 	close(w.queue)
+ 	seq := w.seq
+ 	w.mu.Unlock()
+diff --git a/transport/xdrive/close_grace_test.go b/transport/xdrive/close_grace_test.go
+new file mode 100644
+--- /dev/null
++++ b/transport/xdrive/close_grace_test.go
+@@ -0,0 +1,41 @@
++package xdrive
++
++import (
++	"context"
++	"errors"
++	"os"
++	"testing"
++	"testing/synctest"
++	"time"
++)
++
++func TestConnCloseCancelsStalledStorageAfterGrace(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		base, err := newLocalStorage(t.TempDir())
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer base.Close()
++		storage := &stalledStorage{Storage: base, started: make(chan struct{}, 1)}
++		conn := newConn(context.Background(), storage, "up", "down", paramsFromConfig(&Config{SegmentBytes: 4, Concurrency: 1}), nil)
++		if n, err := conn.Write([]byte("data")); n != 4 || err != nil {
++			t.Fatalf("Write: %d %v", n, err)
++		}
++		<-storage.started
++		before := time.Now()
++		if err := conn.Close(); !errors.Is(err, os.ErrDeadlineExceeded) {
++			t.Fatalf("Close: %v", err)
++		}
++		if elapsed := time.Since(before); elapsed != 5*time.Second {
++			t.Fatalf("close grace: %v", elapsed)
++		}
++		select {
++		case <-conn.writer.flushDone:
++		default:
++			t.Fatal("flush worker survived Close")
++		}
++		if err := conn.Close(); !errors.Is(err, os.ErrDeadlineExceeded) {
++			t.Fatalf("repeated Close: %v", err)
++		}
++	})
++}

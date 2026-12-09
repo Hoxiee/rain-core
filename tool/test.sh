@@ -80,6 +80,10 @@ go test -tags with_gvisor -count=1 -timeout 600s "${selected_packages[@]}"
 load_packages "$ROOT/tool/race-packages.txt"
 go test -race -tags with_gvisor -count=2 -timeout 600s "${selected_packages[@]}"
 go test -race -tags with_gvisor -count=20 -timeout 600s ./transport/muxcool/
+# Nested modules are excluded from ./...; run their ownership gate explicitly.
+(cd third_party/smux && go test -race -count=100 -timeout 60s ./...)
+# These composition races are not exercised by transport-only package tests.
+go test -race -tags with_gvisor -run '^TestInboundVless_XHTTP$' -count=3 -timeout 600s ./listener/inbound/
 if [ "$build" -eq 1 ]; then
   go build -tags with_gvisor ./...
 fi

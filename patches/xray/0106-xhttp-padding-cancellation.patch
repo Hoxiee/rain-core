@@ -1,0 +1,73 @@
+Stop stream-up padding waits when the XHTTP session closes
+
+Source: Rain Core lifecycle fix for imported XHTTP server (GPL-3.0).
+
+diff --git a/transport/xhttp/server.go b/transport/xhttp/server.go
+--- a/transport/xhttp/server.go
++++ b/transport/xhttp/server.go
+@@ -340,7 +340,9 @@
+ 					if err != nil {
+ 						break
+ 					}
+-					time.Sleep(time.Duration(h.scStreamUpServerSecs.Rand()) * time.Second)
++					if !waitStreamUpPadding(time.Duration(h.scStreamUpServerSecs.Rand())*time.Second, httpSC.Wait(), r.Context().Done()) {
++						return
++					}
+ 				}
+ 			}()
+ 		}
+@@ -550,3 +552,17 @@
+ 
+ 	return a == b
+ }
++
++// Stopping a session must interrupt the padding worker pause.
++func waitStreamUpPadding(delay time.Duration, closed, canceled <-chan struct{}) bool {
++	timer := time.NewTimer(delay)
++	defer timer.Stop()
++	select {
++	case <-timer.C:
++		return true
++	case <-closed:
++		return false
++	case <-canceled:
++		return false
++	}
++}
+diff --git a/transport/xhttp/padding_lifecycle_test.go b/transport/xhttp/padding_lifecycle_test.go
+new file mode 100644
+--- /dev/null
++++ b/transport/xhttp/padding_lifecycle_test.go
+@@ -0,0 +1,32 @@
++package xhttp
++
++import (
++	"testing"
++	"time"
++)
++
++func TestStreamUpPaddingWaitStopsWithSession(t *testing.T) {
++	for _, kind := range []string{"close", "cancel"} {
++		t.Run(kind, func(t *testing.T) {
++			closed, canceled := make(chan struct{}), make(chan struct{})
++			done := make(chan bool, 1)
++			go func() { done <- waitStreamUpPadding(time.Hour, closed, canceled) }()
++			if kind == "close" {
++				close(closed)
++			} else {
++				close(canceled)
++			}
++			select {
++			case elapsed := <-done:
++				if elapsed {
++					t.Fatal("canceled pause reported timer expiration")
++				}
++			case <-time.After(time.Second):
++				t.Fatal("padding worker did not exit after the session stopped")
++			}
++		})
++	}
++	if !waitStreamUpPadding(time.Millisecond, make(chan struct{}), make(chan struct{})) {
++		t.Fatal("normal pause did not expire")
++	}
++}

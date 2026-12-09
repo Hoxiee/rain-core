@@ -1,0 +1,137 @@
+Prevent XHTTP reuse manager and handles from reopening after Close
+
+Source: Rain Core fix for inherited mihomo XHTTP lifecycle (GPL-3.0).
+
+diff --git a/transport/xhttp/reuse.go b/transport/xhttp/reuse.go
+--- a/transport/xhttp/reuse.go
++++ b/transport/xhttp/reuse.go
+@@ -1,6 +1,7 @@
+ package xhttp
+ 
+ import (
++	"net"
+ 	"sync"
+ 	"sync/atomic"
+ 	"time"
+@@ -39,6 +40,9 @@
+ }
+ 
+ func (rt *ReuseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
++	if rt.removed.Load() || rt.entry.isClosed() {
++		return nil, net.ErrClosed
++	}
+ 	return rt.entry.transport.RoundTrip(req)
+ }
+ 
+@@ -61,6 +65,7 @@
+ 	maker            TransportMaker
+ 	mu               sync.Mutex
+ 	entries          []*reuseEntry
++	closed           bool
+ }
+ 
+ func NewReuseManager(cfg *ReuseConfig, makeTransport TransportMaker) (*ReuseManager, error) {
+@@ -93,6 +98,7 @@
+ 	m.mu.Lock()
+ 	defer m.mu.Unlock()
+ 
++	m.closed = true
+ 	for _, entry := range m.entries {
+ 		entry.close()
+ 	}
+@@ -196,6 +202,9 @@
+ 	m.mu.Lock()
+ 	defer m.mu.Unlock()
+ 
++	if m.closed {
++		return closedReuseTransport{}
++	}
+ 	m.cleanupLocked(now)
+ 
+ 	var entry *reuseEntry
+@@ -220,3 +229,11 @@
+ 
+ 	return &ReuseTransport{entry: entry}
+ }
++
++// A closed manager must not allocate resources for a late Dial.
++type closedReuseTransport struct{}
++
++func (closedReuseTransport) RoundTrip(*http.Request) (*http.Response, error) {
++	return nil, net.ErrClosed
++}
++func (closedReuseTransport) Close() error { return nil }
+diff --git a/transport/xhttp/reuse_close_test.go b/transport/xhttp/reuse_close_test.go
+new file mode 100644
+--- /dev/null
++++ b/transport/xhttp/reuse_close_test.go
+@@ -0,0 +1,69 @@
++package xhttp
++
++import (
++	"errors"
++	"net"
++	"sync"
++	"sync/atomic"
++	"testing"
++
++	"github.com/metacubex/http"
++)
++
++func TestReuseManagerClosePreventsNewTransports(t *testing.T) {
++	var made atomic.Int32
++	m, err := NewReuseManager(&ReuseConfig{}, func() http.RoundTripper {
++		made.Add(1)
++		return auditRoundTripper(func(*http.Request) (*http.Response, error) { return nil, nil })
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	active := m.GetTransport()
++	if closer, ok := active.(interface{ Close() error }); ok {
++		_ = closer.Close()
++	}
++	if err := m.Close(); err != nil {
++		t.Fatal(err)
++	}
++	var wg sync.WaitGroup
++	for i := 0; i < 32; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			tr := m.GetTransport()
++			_, err := tr.RoundTrip(nil)
++			if !errors.Is(err, net.ErrClosed) {
++				t.Errorf("after Close: %v", err)
++			}
++		}()
++	}
++	wg.Wait()
++	if n := made.Load(); n != 1 {
++		t.Fatalf("factory calls after Close: %d", n)
++	}
++}
++
++func TestReuseHandleRejectsRequestsAfterClose(t *testing.T) {
++	for _, closeManager := range []bool{false, true} {
++		var requests atomic.Int32
++		m, err := NewReuseManager(&ReuseConfig{}, func() http.RoundTripper {
++			return auditRoundTripper(func(*http.Request) (*http.Response, error) { requests.Add(1); return nil, nil })
++		})
++		if err != nil {
++			t.Fatal(err)
++		}
++		tr := m.GetTransport().(*ReuseTransport)
++		if closeManager {
++			_ = m.Close()
++		} else {
++			_ = tr.Close()
++		}
++		_, err = tr.RoundTrip(nil)
++		if !errors.Is(err, net.ErrClosed) || requests.Load() != 0 {
++			t.Fatalf("closeManager=%v requests=%d err=%v", closeManager, requests.Load(), err)
++		}
++		_ = tr.Close()
++		_ = m.Close()
++	}
++}

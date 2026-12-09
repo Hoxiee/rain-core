@@ -91,6 +91,6 @@ MIHOMO_XRAY_BIN="$xray_bin" go test -tags with_gvisor -count=1 -timeout 600s \
   -run TestXrayInterop ./adapter/outbound/
 
 export XRAY_BIN="$xray_bin"
-go test -race -tags with_gvisor -run '^TestXrayFinalMask(TCP|UDP|Mismatch|UDPHopLive)$' -count=1 -timeout 300s ./adapter/
+go test -race -tags with_gvisor -run '^(TestXrayFinalMask(TCP|UDP|Mismatch|UDPHopLive)|TestXrayXHTTPModes)$' -count=1 -timeout 300s ./adapter/
 # Xray 26.11.9 panics on REALITY with custom/fragment/XMC server masks.
 go test -race -tags with_gvisor -run '^TestXrayFinalMaskReality/(vless-vision-nomask|vless-vision-sudoku|mismatch)$' -count=1 -timeout 120s ./adapter/

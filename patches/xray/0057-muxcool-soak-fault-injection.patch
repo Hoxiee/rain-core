@@ -46,11 +46,13 @@ new file mode 100644
 index 0000000..10fdb9d
 --- /dev/null
 +++ b/transport/muxcool/fault_carrier_test.go
-@@ -0,0 +1,250 @@
+@@ -0,0 +1,277 @@
 +package muxcool
 +
 +import (
 +	"context"
++	"errors"
++	"io"
 +	"math/rand/v2"
 +	"net"
 +	"sync"
@@ -131,6 +133,12 @@ index 0000000..10fdb9d
 +	writes      atomic.Int64
 +	readBucket  *tokenBucket
 +	writeBucket *tokenBucket
++	// killed records that the test harness deliberately took down this
++	// carrier's peer. It is scoped to one physical conn: a read that ends
++	// because that peer was closed reports errIntentionalCarrierKill instead
++	// of the EOF the codec would otherwise turn into an anonymous midframe
++	// truncation.
++	killed atomic.Bool
 +}
 +
 +func newFaultConn(conn net.Conn, spec faultSpec) *faultConn {
@@ -170,7 +178,15 @@ index 0000000..10fdb9d
 +	if c.readBucket != nil {
 +		c.readBucket.wait(len(p))
 +	}
-+	return c.Conn.Read(p)
++	n, err := c.Conn.Read(p)
++	if err != nil && errors.Is(err, io.EOF) && c.killed.Load() {
++		// The peer socket was closed by killOldest, so the truncation has
++		// provenance. Deliberately do not wrap io.EOF: the codec replaces an
++		// EOF with io.ErrUnexpectedEOF for a midframe read, which would erase
++		// the only evidence that this carrier was killed on purpose.
++		return n, errIntentionalCarrierKill
++	}
++	return n, err
 +}
 +
 +func (c *faultConn) Write(p []byte) (int, error) {
@@ -271,7 +287,17 @@ index 0000000..10fdb9d
 +		n = len(d.servers)
 +	}
 +	victims := append([]net.Conn(nil), d.servers[:n]...)
++	doomed := append([]net.Conn(nil), d.clients[:n]...)
 +	d.servers = d.servers[n:]
++	d.clients = d.clients[n:]
++	// Mark the exact carrier pair before closing the peer socket: a reader
++	// blocked on that socket must never observe the EOF without the flag
++	// that says the test caused it.
++	for _, conn := range doomed {
++		if faulty, ok := conn.(*faultConn); ok {
++			faulty.killed.Store(true)
++		}
++	}
 +	d.mu.Unlock()
 +	for _, victim := range victims {
 +		_ = victim.Close()
@@ -283,6 +309,7 @@ index 0000000..10fdb9d
 +	d.mu.Lock()
 +	servers := d.servers
 +	d.servers = nil
++	d.clients = nil
 +	d.mu.Unlock()
 +	for _, server := range servers {
 +		_ = server.Close()
@@ -297,9 +324,6 @@ index 0000000..10fdb9d
 +		IdleTimeout:         time.Hour,
 +	}
 +}
-diff --git a/transport/muxcool/fault_injection_test.go b/transport/muxcool/fault_injection_test.go
-new file mode 100644
-index 0000000..2136cd3
 --- /dev/null
 +++ b/transport/muxcool/fault_injection_test.go
 @@ -0,0 +1,565 @@
@@ -1021,7 +1045,7 @@ new file mode 100644
 index 0000000..45ca905
 --- /dev/null
 +++ b/transport/muxcool/soak_test.go
-@@ -0,0 +1,342 @@
+@@ -0,0 +1,426 @@
 +package muxcool
 +
 +import (
@@ -1032,6 +1056,7 @@ index 0000000..45ca905
 +	"io"
 +	"net"
 +	"os"
++	"runtime"
 +	"strconv"
 +	"strings"
 +	"sync"
@@ -1085,12 +1110,19 @@ index 0000000..45ca905
 +	}
 +}
 +
++// errIntentionalCarrierKill is produced only by a faultConn whose peer was
++// closed by faultDialer.killOldest. It is the soak oracle's proof that a
++// truncated frame belongs to a carrier the harness deliberately killed;
++// io.ErrUnexpectedEOF without this marker is still an unexplained failure.
++var errIntentionalCarrierKill = errors.New("carrier intentionally killed by the fault harness")
++
 +var soakAllowedErrors = []error{
 +	ErrSessionOverflow,
 +	ErrCarrierWriteTimeout,
 +	ErrPoolClosed,
 +	ErrPacketTooLarge,
 +	errWorkerUnavailable,
++	errIntentionalCarrierKill,
 +	net.ErrClosed,
 +	io.EOF,
 +	io.ErrClosedPipe,
@@ -1329,15 +1361,27 @@ index 0000000..45ca905
 +
 +	tcpStats := tcpPool.Stats()
 +	udpStats := udpPool.Stats()
-+	if err := tcpPool.Close(); err != nil {
-+		t.Fatalf("TCP pool close: %v", err)
-+	}
-+	if err := udpPool.Close(); err != nil {
-+		t.Fatalf("UDP pool close: %v", err)
-+	}
++	tcpCloseErr := tcpPool.Close()
++	udpCloseErr := udpPool.Close()
++	unexpectedMu.Lock()
++	problems := append([]string(nil), unexpected...)
++	unexpectedMu.Unlock()
 +
++	// Emit the whole run's accounting before any assertion can fail, and only
++	// after every worker and the kill ticker have joined: a failed oracle must
++	// still say what the run actually did.
++	t.Logf("soak %v: workers=%d iterations=%d echoes=%d sessionOverflows=%d tcpOverflowEvents=%d udpDrops=%d carrierKills=%d unexpected=%d goroutines=%d",
++		duration, workers, iterations.Load(), echoes.Load(), overflows.Load(),
++		tcpStats.SessionOverflows, udpStats.DroppedDatagrams, kills.Load(), len(problems), runtime.NumGoroutine())
++
++	if tcpCloseErr != nil {
++		t.Errorf("TCP pool close: %v", tcpCloseErr)
++	}
++	if udpCloseErr != nil {
++		t.Errorf("UDP pool close: %v", udpCloseErr)
++	}
 +	if echoes.Load() == 0 {
-+		t.Fatal("no session completed an echo")
++		t.Error("no session completed an echo")
 +	}
 +	if tcpStats.SessionOverflows == 0 {
 +		t.Errorf("no TCP session overflow: stats %+v", tcpStats)
@@ -1351,21 +1395,83 @@ index 0000000..45ca905
 +	if kills.Load() == 0 {
 +		t.Error("no carrier was killed")
 +	}
-+
-+	unexpectedMu.Lock()
-+	problems := append([]string(nil), unexpected...)
-+	unexpectedMu.Unlock()
-+	if len(problems) > 0 {
-+		t.Fatalf("unexpected session errors:\n%s", strings.Join(problems, "\n"))
-+	}
-+
 +	after := waitForGoroutines(t, baseline+8, 20*time.Second)
-+	t.Logf("soak %v: workers=%d iterations=%d echoes=%d sessionOverflows=%d tcpOverflowEvents=%d udpDrops=%d carrierKills=%d goroutines %d -> %d",
-+		duration, workers, iterations.Load(), echoes.Load(), overflows.Load(),
-+		tcpStats.SessionOverflows, udpStats.DroppedDatagrams, kills.Load(), baseline, after)
++	t.Logf("soak goroutines: baseline %d, after %d", baseline, after)
++	if len(problems) > 0 {
++		t.Errorf("unexpected session errors:\n%s", strings.Join(problems, "\n"))
++	}
 +}
-diff --git a/transport/muxcool/worker.go b/transport/muxcool/worker.go
-index 338c9fd..40da0e0 100644
++
++// TestSoakOracleCarrierKillProvenance pins the oracle's provenance rule: a
++// midframe truncation on a carrier that killOldest deliberately took down is
++// expected, while the identical truncation from an unexplained peer close is
++// still rejected. The carrier is driven through the real frame decoder, so
++// the test proves the codec wraps the provenance marker rather than the
++// oracle special-casing io.ErrUnexpectedEOF.
++func TestSoakOracleCarrierKillProvenance(t *testing.T) {
++	// Metadata length 8, then only 2 of the 8 metadata bytes before death.
++	prefix := []byte{0, 8, 1, 2}
++	cases := []struct {
++		name        string
++		kill        bool
++		wantAllowed bool
++	}{
++		{name: "intentional-midframe-kill", kill: true, wantAllowed: true},
++		{name: "unexplained-midframe-truncation", kill: false, wantAllowed: false},
++	}
++	for _, testCase := range cases {
++		t.Run(testCase.name, func(t *testing.T) {
++			client, server := net.Pipe()
++			faulty := newFaultConn(client, faultSpec{})
++			t.Cleanup(func() { _ = faulty.Close() })
++			t.Cleanup(func() { _ = server.Close() })
++			dialer := &faultDialer{mode: faultEchoTCP}
++			dialer.servers = []net.Conn{server}
++			dialer.clients = []net.Conn{faulty}
++
++			written := make(chan struct{})
++			go func() {
++				_, _ = server.Write(prefix)
++				close(written)
++			}()
++
++			decoded := make(chan error, 1)
++			go func() {
++				_, err := decodeFramePooled(faulty, make([]byte, MaxMetadataSize))
++				decoded <- err
++			}()
++
++			<-written // The decoder consumed the prefix and is midframe.
++			if testCase.kill {
++				if killed := dialer.killOldest(1); killed != 1 {
++					t.Fatalf("killOldest = %d carriers, want 1", killed)
++				}
++			} else {
++				_ = server.Close()
++			}
++
++			err := <-decoded
++			if err == nil {
++				t.Fatal("truncated frame decoded without error")
++			}
++			if got := soakErrorAllowed(err); got != testCase.wantAllowed {
++				t.Fatalf("soakErrorAllowed(%v) = %v, want %v", err, got, testCase.wantAllowed)
++			}
++			if testCase.kill {
++				if !errors.Is(err, errIntentionalCarrierKill) {
++					t.Fatalf("killed midframe error %v does not carry kill provenance", err)
++				}
++			} else {
++				if !errors.Is(err, io.ErrUnexpectedEOF) {
++					t.Fatalf("truncated midframe error = %v, want io.ErrUnexpectedEOF", err)
++				}
++				if errors.Is(err, errIntentionalCarrierKill) {
++					t.Fatalf("unexplained truncation was tagged with kill provenance: %v", err)
++				}
++			}
++		})
++	}
++}
 --- a/transport/muxcool/worker.go
 +++ b/transport/muxcool/worker.go
 @@ -44,10 +44,15 @@ type carrierWorker struct {

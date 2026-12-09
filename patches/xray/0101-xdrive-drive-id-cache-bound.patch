@@ -1,0 +1,103 @@
+Bound the Google Drive object ID cache with LRU eviction
+
+Source: Rain Core imported XDRIVE resource-bound fix (MPL-2.0).
+
+diff --git a/transport/xdrive/drive.go b/transport/xdrive/drive.go
+--- a/transport/xdrive/drive.go
++++ b/transport/xdrive/drive.go
+@@ -11,6 +11,7 @@
+ 	"encoding/json"
+ 	"fmt"
+ 	"github.com/metacubex/http"
++	"github.com/metacubex/mihomo/common/lru"
+ 	"io"
+ 	"math"
+ 	"math/rand/v2"
+@@ -25,6 +26,7 @@
+ 
+ 	driveBoundary    = "xdrive-boundary"
+ 	drivePageSize    = 1000
++	driveIDCacheSize = 4096
+ 	driveMaxAttempts = 8
+ 	driveMaxInflight = 32
+ 	driveInlineLimit = 12000
+@@ -58,8 +60,7 @@
+ 
+ 	inflight chan struct{}
+ 
+-	idMu sync.Mutex
+-	ids  map[string]string
++	ids *lru.LruCache[string, string]
+ }
+ 
+ func newDriveStorage(client *http.Client, config *Config) (*driveStorage, error) {
+@@ -86,7 +87,7 @@
+ 		uploadURL:    driveUploadURL,
+ 		backoff:      driveInitialBackoff,
+ 		inflight:     make(chan struct{}, driveMaxInflight),
+-		ids:          make(map[string]string),
++		ids:          lru.New[string, string](lru.WithSize[string, string](driveIDCacheSize)),
+ 	}, nil
+ }
+ 
+@@ -311,22 +312,15 @@
+ }
+ 
+ func (s *driveStorage) rememberID(name, id string) {
+-	s.idMu.Lock()
+-	s.ids[name] = id
+-	s.idMu.Unlock()
++	s.ids.Set(name, id)
+ }
+ 
+ func (s *driveStorage) forgetID(name string) {
+-	s.idMu.Lock()
+-	delete(s.ids, name)
+-	s.idMu.Unlock()
++	s.ids.Delete(name)
+ }
+ 
+ func (s *driveStorage) cachedID(name string) (string, bool) {
+-	s.idMu.Lock()
+-	defer s.idMu.Unlock()
+-	id, ok := s.ids[name]
+-	return id, ok
++	return s.ids.Get(name)
+ }
+ 
+ type driveFile struct {
+diff --git a/transport/xdrive/drive_cache_test.go b/transport/xdrive/drive_cache_test.go
+new file mode 100644
+--- /dev/null
++++ b/transport/xdrive/drive_cache_test.go
+@@ -0,0 +1,30 @@
++package xdrive
++
++import (
++	"fmt"
++	"testing"
++)
++
++func TestDriveIDCacheEvictsLeastRecentlyUsed(t *testing.T) {
++	s, err := newDriveStorage(nil, driveSettings())
++	if err != nil {
++		t.Fatal(err)
++	}
++	for i := 0; i < driveIDCacheSize; i++ {
++		s.rememberID(fmt.Sprint(i), fmt.Sprint(i))
++	}
++	if _, ok := s.cachedID("0"); !ok {
++		t.Fatal("new entry not found")
++	}
++	s.rememberID("extra", "extra-id")
++	if _, ok := s.cachedID("1"); ok {
++		t.Fatal("cache did not evict the oldest entry")
++	}
++	if id, ok := s.cachedID("0"); !ok || id != "0" {
++		t.Fatal("recently used entry was lost")
++	}
++	s.forgetID("0")
++	if _, ok := s.cachedID("0"); ok {
++		t.Fatal("deleted entry remained cached")
++	}
++}

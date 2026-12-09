@@ -21,6 +21,7 @@
 ./adapter/provider/
 ./config/
 ./hub/route/
+./hub/executor/
 ./listener/
 ./listener/sing_tun/
 ./rules/...
@@ -33,3 +34,4 @@
 ./transport/vless/muxcool/
 ./transport/vmess/
 ./transport/vless/vision/
+./transport/tlsmirror/

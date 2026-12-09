@@ -361,18 +361,16 @@ parse/apply/listener path. A node passes only when TCP returns
 SINGBOX_BIN=/path/to/sing-box python3 tool/rain_lab/run.py all
 ```
 
-Last run: 26 live nodes (VLESS tcp/tls/REALITY/ML-DSA/Vision/ws/wss/grpc/xhttp/
-httpupgrade, VMess, Trojan, Shadowsocks 2022, Hysteria2, TUIC, AnyTLS, ECH,
-Xray JSON and sing-box JSON), 5 adversarial links rejected with the correct
-security flag, and 3 format paths. `tool/rain_lab/RESULTS.md` records the
-matrix, the defects it closed, and the peer constraints (REALITY ML-DSA needs a
-cover certificate larger than 3500 bytes of DER; ECH public names need a dot;
-Xray 26.11.9 has no hysteria2 inbound).
+The corrected 26-node importer/live matrix is historical evidence from
+2026-12-05, not a rerun of the current patch series. Each node also needs a
+blocked-peer control that stops both transports. Historical external peer
+observations relied on temporary fixtures that were not retained.
 
-The separate real-peer audit also covered XHTTP h2/h3 modes, download-settings,
-`h2-flow`, fragment-opts, `xudp-proxy-udp443` policies, MASQUE, WireGuard and
-the protocol rules; those configs and raw logs are described in
-`tool/rain_lab/RESULTS.md`.
+Current engine checks and open limits are summarized in [AUDIT.md](AUDIT.md);
+`tool/rain_lab/RESULTS.md` separates them from historical importer results.
+`tool/test.sh --profile NAME --build` includes transport race checks, nested
+smux ownership regressions and the complete XHTTP inbound race matrix. Native
+runtime and unresolved TLSMirror enrollment are not implied by green builds.
 
 ## Consuming from RainClash
 
@@ -388,7 +386,12 @@ RainClash keeps the two source trees beside the application module:
 
 ```
 replace github.com/metacubex/mihomo => ./mihomo
+replace github.com/metacubex/smux => ./mihomo/third_party/smux
 ```
+
+The smux replacement retains the pinned dependency's queued-write ownership
+repair. Go ignores dependency-module replacements, so every consuming main
+module must add it explicitly, adapting the relative path to its engine tree.
 
 Do not apply the series to `upstream/mihomo`; the submodule stays clean, and the
 build tool owns `core/mihomo`. The application module, not the submodule, carries

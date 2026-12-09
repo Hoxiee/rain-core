@@ -1,0 +1,264 @@
+Anchor local XDRIVE operations to an open filesystem root
+
+Source: Rain Core imported XDRIVE filesystem isolation fix (MPL-2.0).
+
+diff --git a/transport/xdrive/local.go b/transport/xdrive/local.go
+--- a/transport/xdrive/local.go
++++ b/transport/xdrive/local.go
+@@ -1,3 +1,5 @@
++//go:build go1.25
++
+ // Adapted from XTLS/Xray-core transport/internet/xdrive at 92ccc939aaf4.
+ // Copyright Xray-core contributors. Licensed under MPL-2.0.
+ // SPDX-License-Identifier: MPL-2.0
+@@ -6,6 +8,8 @@
+ 
+ import (
+ 	"context"
++	"crypto/rand"
++	"encoding/hex"
+ 	"errors"
+ 	"io"
+ 	"os"
+@@ -20,7 +24,7 @@
+ const tempPrefix = ".xdrive-tmp-"
+ 
+ type localStorage struct {
+-	root string
++	root *os.Root
+ }
+ 
+ func newLocalStorage(root string) (*localStorage, error) {
+@@ -30,7 +34,11 @@
+ 	if err := os.MkdirAll(root, 0o700); err != nil {
+ 		return nil, newError("failed to create remote folder").Base(err)
+ 	}
+-	return &localStorage{root: root}, nil
++	handle, err := os.OpenRoot(root)
++	if err != nil {
++		return nil, err
++	}
++	return &localStorage{root: handle}, nil
+ }
+ 
+ func (s *localStorage) resolve(name string) (string, error) {
+@@ -44,25 +52,37 @@
+ 	if strings.HasPrefix(path.Base(clean), tempPrefix) {
+ 		return "", newError("reserved object name: ", name)
+ 	}
+-	return filepath.Join(s.root, filepath.FromSlash(clean[1:])), nil
++	return filepath.FromSlash(clean[1:]), nil
+ }
+ 
+ func (s *localStorage) Put(ctx context.Context, name string, data []byte) error {
++	if err := ctx.Err(); err != nil {
++		return err
++	}
+ 	full, err := s.resolve(name)
+ 	if err != nil {
+ 		return err
+ 	}
+ 	dir := filepath.Dir(full)
+-	if err := os.MkdirAll(dir, 0o700); err != nil {
++	if err := s.root.MkdirAll(dir, 0o700); err != nil {
+ 		return newError("failed to create folder ", dir).Base(err)
+ 	}
+ 
+-	tmp, err := os.CreateTemp(dir, tempPrefix+"*")
++	parent, err := s.root.OpenRoot(dir)
+ 	if err != nil {
+-		return newError("failed to create temp file in ", dir).Base(err)
++		return err
+ 	}
+-	tmpName := tmp.Name()
+-	defer os.Remove(tmpName)
++	defer parent.Close()
++	var random [16]byte
++	if _, err := rand.Read(random[:]); err != nil {
++		return err
++	}
++	tmpName := tempPrefix + hex.EncodeToString(random[:])
++	tmp, err := parent.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
++	if err != nil {
++		return newError("failed to create temp file").Base(err)
++	}
++	defer parent.Remove(tmpName)
+ 
+ 	if _, err := tmp.Write(data); err != nil {
+ 		tmp.Close()
+@@ -74,8 +94,8 @@
+ 	// Publishing an immutable segment as a hard link avoids opening the final
+ 	// name for rename on Windows while the other process tries to read it.
+ 	// Filesystems without hard links retain the atomic-rename fallback.
+-	if err := os.Link(tmpName, full); err != nil {
+-		if err := os.Rename(tmpName, full); err != nil {
++	if err := parent.Link(tmpName, filepath.Base(full)); err != nil {
++		if err := parent.Rename(tmpName, filepath.Base(full)); err != nil {
+ 			return newError("failed to commit ", name).Base(err)
+ 		}
+ 	}
+@@ -83,13 +103,16 @@
+ }
+ 
+ func (s *localStorage) Get(ctx context.Context, name string) ([]byte, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
+ 	full, err := s.resolve(name)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 	var data []byte
+ 	for attempt := 0; ; attempt++ {
+-		data, err = readLocalObject(full)
++		data, err = s.readLocalObject(full)
+ 		sharing := runtime.GOOS == "windows" && (errors.Is(err, syscall.Errno(32)) || errors.Is(err, syscall.Errno(33)))
+ 		if !sharing || attempt >= 10 {
+ 			break
+@@ -110,22 +133,36 @@
+ }
+ 
+ func (s *localStorage) Delete(ctx context.Context, name string) error {
++	if err := ctx.Err(); err != nil {
++		return err
++	}
+ 	full, err := s.resolve(name)
+ 	if err != nil {
+ 		return err
+ 	}
+-	if err := os.RemoveAll(full); err != nil {
++	if err := s.root.RemoveAll(full); err != nil {
+ 		return newError("failed to delete ", name).Base(err)
+ 	}
+ 	return nil
+ }
+ 
+ func (s *localStorage) List(ctx context.Context, prefix string) ([]Entry, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
+ 	full, err := s.resolve(prefix)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	entries, err := os.ReadDir(full)
++	directory, err := s.root.Open(full)
++	if err != nil {
++		if os.IsNotExist(err) {
++			return nil, nil
++		}
++		return nil, err
++	}
++	defer directory.Close()
++	entries, err := directory.ReadDir(-1)
+ 	if err != nil {
+ 		if os.IsNotExist(err) {
+ 			return nil, nil
+@@ -143,12 +180,12 @@
+ }
+ 
+ func (s *localStorage) Close() error {
+-	return nil
++	return s.root.Close()
+ }
+ 
+ // Apply the limit while reading, before allocating memory for the entire file.
+-func readLocalObject(name string) ([]byte, error) {
+-	file, err := os.Open(name)
++func (s *localStorage) readLocalObject(name string) ([]byte, error) {
++	file, err := s.root.Open(name)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/transport/xdrive/local_legacy.go b/transport/xdrive/local_legacy.go
+new file mode 100644
+--- /dev/null
++++ b/transport/xdrive/local_legacy.go
+@@ -0,0 +1,12 @@
++//go:build !go1.25
++
++// SPDX-License-Identifier: MPL-2.0
++package xdrive
++
++// Older toolchains lack portable descriptor-relative filesystem operations.
++// Do not replace isolation with a path check vulnerable to TOCTOU.
++type localStorage struct{ disabledLocalStorage }
++
++func newLocalStorage(string) (*localStorage, error) {
++	return nil, newError("xdrive local storage requires Go 1.25 or newer for filesystem isolation")
++}
+diff --git a/transport/xdrive/local_root_test.go b/transport/xdrive/local_root_test.go
+new file mode 100644
+--- /dev/null
++++ b/transport/xdrive/local_root_test.go
+@@ -0,0 +1,70 @@
++//go:build go1.25
++
++package xdrive
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestLocalStorageCannotEscapeThroughSymlink(t *testing.T) {
++	root, outside := t.TempDir(), t.TempDir()
++	store, err := newLocalStorage(root)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer store.Close()
++	if err := os.WriteFile(filepath.Join(outside, "secret"), []byte("outside"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Symlink(outside, filepath.Join(root, "escape")); err != nil {
++		t.Skipf("symlink unavailable: %v", err)
++	}
++	ctx := context.Background()
++	if data, err := store.Get(ctx, "escape/secret"); err == nil {
++		t.Fatalf("read data outside the root: %q", data)
++	}
++	if err := store.Put(ctx, "escape/new", []byte("unexpected")); err == nil {
++		t.Fatal("write outside the root")
++	}
++	if _, err := store.List(ctx, "escape"); err == nil {
++		t.Fatal("listing outside the root")
++	}
++	if err := store.Delete(ctx, "escape/secret"); err == nil {
++		t.Fatal("deletion outside the root")
++	}
++	if data, err := os.ReadFile(filepath.Join(outside, "secret")); err != nil || string(data) != "outside" {
++		t.Fatalf("external file changed: %q %v", data, err)
++	}
++	if _, err := os.Stat(filepath.Join(outside, "new")); !os.IsNotExist(err) {
++		t.Fatalf("external file created: %v", err)
++	}
++}
++
++func TestLocalStorageRemainsAnchoredAfterRootRename(t *testing.T) {
++	parent := t.TempDir()
++	root := filepath.Join(parent, "root")
++	moved := filepath.Join(parent, "moved")
++	store, err := newLocalStorage(root)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer store.Close()
++	if err := os.Rename(root, moved); err != nil {
++		t.Skipf("renaming an open root unavailable: %v", err)
++	}
++	if err := os.Mkdir(root, 0o700); err != nil {
++		t.Fatal(err)
++	}
++	if err := store.Put(context.Background(), "segment", []byte("pinned")); err != nil {
++		t.Fatal(err)
++	}
++	if data, err := os.ReadFile(filepath.Join(moved, "segment")); err != nil || string(data) != "pinned" {
++		t.Fatalf("directory handle anchoring lost: %q %v", data, err)
++	}
++	if _, err := os.Stat(filepath.Join(root, "segment")); !os.IsNotExist(err) {
++		t.Fatalf("write reached the replaced root: %v", err)
++	}
++}

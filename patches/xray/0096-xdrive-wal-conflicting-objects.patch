@@ -1,0 +1,52 @@
+Reject ambiguous XDRIVE WAL objects instead of trusting listing order
+
+Source: Rain Core imported XDRIVE integrity fix (MPL-2.0).
+
+diff --git a/transport/xdrive/wal.go b/transport/xdrive/wal.go
+--- a/transport/xdrive/wal.go
++++ b/transport/xdrive/wal.go
+@@ -148,6 +148,9 @@
+ 		if !ok {
+ 			continue
+ 		}
++		if previous, exists := pending[seq]; exists && previous.Name != entry.Name {
++			return false, false, newError("conflicting objects for segment ", seq)
++		}
+ 		pending[seq] = entry
+ 		if seq > r.seq {
+ 			ahead = true
+diff --git a/transport/xdrive/wal_conflict_test.go b/transport/xdrive/wal_conflict_test.go
+new file mode 100644
+--- /dev/null
++++ b/transport/xdrive/wal_conflict_test.go
+@@ -0,0 +1,30 @@
++package xdrive
++
++import (
++	"context"
++	"strings"
++	"testing"
++)
++
++type conflictListingStorage struct {
++	Storage
++	entries []Entry
++}
++
++func (s conflictListingStorage) List(context.Context, string) ([]Entry, error) { return s.entries, nil }
++
++func TestWALRejectsConflictingSequenceObjects(t *testing.T) {
++	for _, suffix := range []string{endSuffix, errSuffix} {
++		for _, reverse := range []bool{false, true} {
++			entries := []Entry{{Name: "000000000.seg", Inline: []byte("accepted data")}, {Name: "000000000" + suffix}}
++			if reverse {
++				entries[0], entries[1] = entries[1], entries[0]
++			}
++			r := &walReader{ctx: context.Background(), storage: conflictListingStorage{entries: entries}, params: paramsFromConfig(&Config{}), ch: make(chan []byte, 2), discards: make(chan string, 2)}
++			advanced, eof, err := r.poll()
++			if err == nil || !strings.Contains(err.Error(), "conflicting objects") || advanced || eof || len(r.ch) != 0 {
++				t.Fatalf("suffix=%s reverse=%v: advanced=%v eof=%v err=%v", suffix, reverse, advanced, eof, err)
++			}
++		}
++	}
++}
