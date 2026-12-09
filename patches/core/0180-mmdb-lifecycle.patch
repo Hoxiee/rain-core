@@ -1,0 +1,441 @@
+MMDB reader lifetime across GEO updates
+
+Source: ported from getmikan/Citrus 42cf7881, 62fdea86 and 40f695db (GPL-3.0).
+
+diff --git a/component/mmdb/mmdb.go b/component/mmdb/mmdb.go
+index 81644b0..19f249b 100644
+--- a/component/mmdb/mmdb.go
++++ b/component/mmdb/mmdb.go
+@@ -1,6 +1,7 @@
+ package mmdb
+ 
+ import (
++	"net"
+ 	"sync"
+ 
+ 	mihomoOnce "github.com/metacubex/mihomo/common/once"
+@@ -23,9 +24,16 @@ var (
+ 	asnReader ASNReader
+ 	ipOnce    sync.Once
+ 	asnOnce   sync.Once
++
++	// Loading and lookups hold these shared; ReplaceIP and ReplaceASN hold
++	// them exclusively so a reader is never closed under a live lookup.
++	ipMu  sync.RWMutex
++	asnMu sync.RWMutex
+ )
+ 
+ func LoadFromBytes(buffer []byte) {
++	ipMu.RLock()
++	defer ipMu.RUnlock()
+ 	ipOnce.Do(func() {
+ 		mmdb, err := maxminddb.FromBytes(buffer)
+ 		if err != nil {
+@@ -52,6 +60,20 @@ func Verify(path string) bool {
+ }
+ 
+ func IPInstance() IPReader {
++	ipMu.RLock()
++	defer ipMu.RUnlock()
++	return ipInstance()
++}
++
++// LookupCode looks ip up in the database loaded under the same read lock.
++func LookupCode(ip net.IP) []string {
++	ipMu.RLock()
++	defer ipMu.RUnlock()
++	return ipInstance().lookupCode(ip)
++}
++
++// ipInstance loads the database once; the caller holds ipMu shared.
++func ipInstance() IPReader {
+ 	ipOnce.Do(func() {
+ 		mmdbPath := C.Path.MMDB()
+ 		log.Infoln("Load MMDB file: %s", mmdbPath)
+@@ -74,6 +96,20 @@ func IPInstance() IPReader {
+ }
+ 
+ func ASNInstance() ASNReader {
++	asnMu.RLock()
++	defer asnMu.RUnlock()
++	return asnInstance()
++}
++
++// LookupASN is LookupCode for the ASN database.
++func LookupASN(ip net.IP) (string, string) {
++	asnMu.RLock()
++	defer asnMu.RUnlock()
++	return asnInstance().lookupASN(ip)
++}
++
++// asnInstance loads the database once; the caller holds asnMu shared.
++func asnInstance() ASNReader {
+ 	asnOnce.Do(func() {
+ 		ASNPath := C.Path.ASN()
+ 		log.Infoln("Load ASN file: %s", ASNPath)
+@@ -88,9 +124,36 @@ func ASNInstance() ASNReader {
+ }
+ 
+ func ReloadIP() {
++	ipMu.Lock()
++	defer ipMu.Unlock()
+ 	mihomoOnce.Reset(&ipOnce)
+ }
+ 
+ func ReloadASN() {
++	asnMu.Lock()
++	defer asnMu.Unlock()
+ 	mihomoOnce.Reset(&asnOnce)
+ }
++
++// ReplaceIP closes the loaded reader, runs write to replace the file, and
++// makes the next lookup load it. A lookup that races the replacement waits.
++func ReplaceIP(write func() error) error {
++	ipMu.Lock()
++	defer ipMu.Unlock()
++	if mihomoOnce.Done(&ipOnce) && ipReader.Reader != nil {
++		_ = ipReader.Reader.Close()
++	}
++	defer mihomoOnce.Reset(&ipOnce)
++	return write()
++}
++
++// ReplaceASN is ReplaceIP for the ASN database.
++func ReplaceASN(write func() error) error {
++	asnMu.Lock()
++	defer asnMu.Unlock()
++	if mihomoOnce.Done(&asnOnce) && asnReader.Reader != nil {
++		_ = asnReader.Reader.Close()
++	}
++	defer mihomoOnce.Reset(&asnOnce)
++	return write()
++}
+diff --git a/component/mmdb/mmdb_test.go b/component/mmdb/mmdb_test.go
+new file mode 100644
+index 0000000..54ffaa7
+--- /dev/null
++++ b/component/mmdb/mmdb_test.go
+@@ -0,0 +1,85 @@
++package mmdb
++
++import (
++	"net"
++	"os"
++	"path/filepath"
++	"sync"
++	"sync/atomic"
++	"testing"
++
++	mihomoOnce "github.com/metacubex/mihomo/common/once"
++	C "github.com/metacubex/mihomo/constant"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// TestReplaceIPWithLookupsInFlight loads the database from a file, so the
++// reader is memory-mapped as in production: a lookup that ran while
++// ReplaceIP closed the reader could read an unmapped buffer and fault. That
++// fault depends on timing; the misses check (a lookup reaching the closed
++// reader) fails deterministically, and -race catches unlocked access.
++func TestReplaceIPWithLookupsInFlight(t *testing.T) {
++	oldHome := C.Path.HomeDir()
++	dir := t.TempDir()
++	C.SetHomeDir(dir)
++	path := filepath.Join(dir, "geoip.metadb")
++	require.NoError(t, os.WriteFile(path, buildTestMMDBBytes("sing-geoip", mmdbString("cn")), 0o644))
++	mihomoOnce.Reset(&ipOnce)
++	t.Cleanup(func() {
++		if mihomoOnce.Done(&ipOnce) && ipReader.Reader != nil {
++			_ = ipReader.Reader.Close()
++		}
++		mihomoOnce.Reset(&ipOnce)
++		C.SetHomeDir(oldHome)
++	})
++
++	ip := net.ParseIP("200.1.1.1")
++	snapshot := IPInstance()
++	require.Equal(t, []string{"cn"}, snapshot.LookupCode(ip))
++
++	stop := make(chan struct{})
++	var wg sync.WaitGroup
++	var misses atomic.Int32
++	for i := 0; i < 4; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for {
++				select {
++				case <-stop:
++					return
++				default:
++				}
++				// A lookup on a reader closed under it must not fault.
++				snapshot.LookupCode(ip)
++				// The package-level lookup always sees a loaded database:
++				// the old one or the new one, never the closed one.
++				if codes := LookupCode(ip); len(codes) != 1 || (codes[0] != "cn" && codes[0] != "us") {
++					misses.Add(1)
++				}
++			}
++		}()
++	}
++
++	// Replace repeatedly to widen the window between loading the reader
++	// and looking it up.
++	for i := 0; i < 100; i++ {
++		code := []string{"us", "cn"}[i%2]
++		wrote := false
++		err := ReplaceIP(func() error {
++			wrote = true
++			// The file is written only once no lookup can read the reader.
++			assert.Error(t, snapshot.Lookup(ip, new(string)))
++			return os.WriteFile(path, buildTestMMDBBytes("sing-geoip", mmdbString(code)), 0o644)
++		})
++		require.NoError(t, err)
++		require.True(t, wrote)
++		require.Equal(t, []string{code}, LookupCode(ip), "the next lookup must load the new file")
++	}
++	close(stop)
++	wg.Wait()
++	assert.Zero(t, misses.Load(), "a lookup racing ReplaceIP reported no match")
++	assert.Empty(t, snapshot.LookupCode(ip))
++}
+diff --git a/component/mmdb/reader.go b/component/mmdb/reader.go
+index 42e500c..20f88bb 100644
+--- a/component/mmdb/reader.go
++++ b/component/mmdb/reader.go
+@@ -35,6 +35,12 @@ type IPInfo struct {
+ }
+ 
+ func (r IPReader) LookupCode(ipAddress net.IP) []string {
++	ipMu.RLock()
++	defer ipMu.RUnlock()
++	return r.lookupCode(ipAddress)
++}
++
++func (r IPReader) lookupCode(ipAddress net.IP) []string {
+ 	switch r.databaseType {
+ 	case typeMaxmind:
+ 		var country geoip2Country
+@@ -61,7 +67,9 @@ func (r IPReader) LookupCode(ipAddress net.IP) []string {
+ 		case []any: // lookup returned type of slice is []any
+ 			result := make([]string, 0, len(record))
+ 			for _, item := range record {
+-				result = append(result, item.(string))
++				if code, ok := item.(string); ok {
++					result = append(result, code)
++				}
+ 			}
+ 			return result
+ 		}
+@@ -73,6 +81,12 @@ func (r IPReader) LookupCode(ipAddress net.IP) []string {
+ }
+ 
+ func (r ASNReader) LookupASN(ip net.IP) (string, string) {
++	asnMu.RLock()
++	defer asnMu.RUnlock()
++	return r.lookupASN(ip)
++}
++
++func (r ASNReader) lookupASN(ip net.IP) (string, string) {
+ 	switch r.Metadata.DatabaseType {
+ 	case "GeoLite2-ASN", "DBIP-ASN-Lite (compat=GeoLite2-ASN)":
+ 		var result GeoLite2
+@@ -80,8 +94,10 @@ func (r ASNReader) LookupASN(ip net.IP) (string, string) {
+ 		return fmt.Sprint(result.AutonomousSystemNumber), result.AutonomousSystemOrganization
+ 	case "ipinfo generic_asn_free.mmdb":
+ 		var result IPInfo
+-		_ = r.Lookup(ip, &result)
+-		return result.ASN[2:], result.Name
++		if err := r.Lookup(ip, &result); err != nil || result.ASN == "" {
++			return "", ""
++		}
++		return strings.TrimPrefix(result.ASN, "AS"), result.Name
+ 	default:
+ 		log.Warnln("Unsupported ASN type: %s", r.Metadata.DatabaseType)
+ 	}
+diff --git a/component/mmdb/reader_test.go b/component/mmdb/reader_test.go
+new file mode 100644
+index 0000000..a3e03f2
+--- /dev/null
++++ b/component/mmdb/reader_test.go
+@@ -0,0 +1,95 @@
++package mmdb
++
++import (
++	"bytes"
++	"net"
++	"testing"
++
++	"github.com/oschwald/maxminddb-golang"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// mmdbString encodes a short (< 29 bytes) UTF-8 string in the MaxMind DB data format.
++func mmdbString(s string) []byte {
++	return append([]byte{0x40 | byte(len(s))}, s...)
++}
++
++// buildTestMMDB builds a minimal IPv4 database with a single search-tree node:
++// 0.0.0.0/1 has no record, 128.0.0.0/1 points at the given data (a pre-encoded value).
++func buildTestMMDB(t *testing.T, databaseType string, data []byte) *maxminddb.Reader {
++	t.Helper()
++	reader, err := maxminddb.FromBytes(buildTestMMDBBytes(databaseType, data))
++	require.NoError(t, err)
++	return reader
++}
++
++func buildTestMMDBBytes(databaseType string, data []byte) []byte {
++	var b bytes.Buffer
++	// search tree: node_count = 1, record_size = 24
++	b.Write([]byte{0x00, 0x00, 0x01}) // left: == node_count, no data
++	b.Write([]byte{0x00, 0x00, 0x11}) // right: node_count + 16 + offset 0
++	b.Write(make([]byte, 16))         // data section separator
++	b.Write(data)
++	b.WriteString("\xAB\xCD\xEFMaxMind.com")
++	b.WriteByte(0xE0 | 6) // map with 6 entries
++	b.Write(mmdbString("node_count"))
++	b.Write([]byte{0xC1, 0x01})
++	b.Write(mmdbString("record_size"))
++	b.Write([]byte{0xA1, 24})
++	b.Write(mmdbString("ip_version"))
++	b.Write([]byte{0xA1, 4})
++	b.Write(mmdbString("database_type"))
++	b.Write(mmdbString(databaseType))
++	b.Write(mmdbString("binary_format_major_version"))
++	b.Write([]byte{0xA1, 2})
++	b.Write(mmdbString("binary_format_minor_version"))
++	b.Write([]byte{0xA0})
++	return b.Bytes()
++}
++
++func TestLookupASNIPInfo(t *testing.T) {
++	var data []byte
++	data = append(data, 0xE0|2)
++	data = append(data, mmdbString("asn")...)
++	data = append(data, mmdbString("AS13335")...)
++	data = append(data, mmdbString("name")...)
++	data = append(data, mmdbString("Cloudflare")...)
++	r := ASNReader{Reader: buildTestMMDB(t, "ipinfo generic_asn_free.mmdb", data)}
++
++	asn, name := r.LookupASN(net.ParseIP("200.1.1.1"))
++	assert.Equal(t, "13335", asn)
++	assert.Equal(t, "Cloudflare", name)
++
++	// an IP with no record in the database is "not found", not a panic
++	assert.NotPanics(t, func() {
++		asn, name = r.LookupASN(net.ParseIP("1.1.1.1"))
++	})
++	assert.Equal(t, "", asn)
++	assert.Equal(t, "", name)
++}
++
++func TestLookupASNGeoLite2Missing(t *testing.T) {
++	var data []byte
++	data = append(data, 0xE0|1)
++	data = append(data, mmdbString("autonomous_system_number")...)
++	data = append(data, 0xC2, 0x34, 0x17) // uint32 13335
++	r := ASNReader{Reader: buildTestMMDB(t, "GeoLite2-ASN", data)}
++
++	asn, _ := r.LookupASN(net.ParseIP("200.1.1.1"))
++	assert.Equal(t, "13335", asn)
++	assert.NotPanics(t, func() { r.LookupASN(net.ParseIP("1.1.1.1")) })
++}
++
++func TestLookupCodeMetaV0(t *testing.T) {
++	var data []byte
++	data = append(data, 0x02, 0x04) // array (extended type 11) of 2 entries
++	data = append(data, mmdbString("cn")...)
++	data = append(data, 0xA1, 0x07) // a non-string item is skipped
++	r := IPReader{Reader: buildTestMMDB(t, "Meta-geoip0", data), databaseType: typeMetaV0}
++
++	var codes []string
++	assert.NotPanics(t, func() { codes = r.LookupCode(net.ParseIP("200.1.1.1")) })
++	assert.Equal(t, []string{"cn"}, codes)
++	assert.Empty(t, r.LookupCode(net.ParseIP("1.1.1.1")))
++}
+diff --git a/component/updater/update_geo.go b/component/updater/update_geo.go
+index 717ccb5..5b5323e 100644
+--- a/component/updater/update_geo.go
++++ b/component/updater/update_geo.go
+@@ -79,9 +79,7 @@ func UpdateMMDB() (err error) {
+ 	}
+ 	_ = instance.Close()
+ 
+-	defer mmdb.ReloadIP()
+-	mmdb.IPInstance().Reader.Close() //  mmdb is loaded with mmap, so it needs to be closed before overwriting the file
+-	if err = vehicle.Write(data); err != nil {
++	if err = mmdb.ReplaceIP(func() error { return vehicle.Write(data) }); err != nil {
+ 		return fmt.Errorf("can't save MMDB database file: %w", err)
+ 	}
+ 	return nil
+@@ -121,9 +119,7 @@ func UpdateASN() (err error) {
+ 	}
+ 	_ = instance.Close()
+ 
+-	defer mmdb.ReloadASN()
+-	mmdb.ASNInstance().Reader.Close() //  mmdb is loaded with mmap, so it needs to be closed before overwriting the file
+-	if err = vehicle.Write(data); err != nil {
++	if err = mmdb.ReplaceASN(func() error { return vehicle.Write(data) }); err != nil {
+ 		return fmt.Errorf("can't save ASN database file: %w", err)
+ 	}
+ 	return nil
+@@ -240,11 +236,9 @@ var ErrGetDatabaseUpdateSkip = errors.New("GEO database is updating, skip")
+ func UpdateGeoDatabases() error {
+ 	log.Infoln("[GEO] Start updating GEO database")
+ 
+-	if updatingGeo.Load() {
++	if !updatingGeo.CompareAndSwap(false, true) {
+ 		return ErrGetDatabaseUpdateSkip
+ 	}
+-
+-	updatingGeo.Store(true)
+ 	defer updatingGeo.Store(false)
+ 
+ 	log.Infoln("[GEO] Updating GEO database")
+diff --git a/rules/common/geoip.go b/rules/common/geoip.go
+index 4eacfd7..518f47b 100644
+--- a/rules/common/geoip.go
++++ b/rules/common/geoip.go
+@@ -83,7 +83,7 @@ func (g *GEOIP) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool, str
+ 			return slices.Contains(metadata.DstGeoIP, g.country), g.adapter
+ 		}
+ 	}
+-	codes := mmdb.IPInstance().LookupCode(ip.AsSlice())
++	codes := mmdb.LookupCode(ip.AsSlice())
+ 	if g.isSourceIP {
+ 		metadata.SrcGeoIP = codes
+ 	} else {
+@@ -113,7 +113,7 @@ func (g *GEOIP) MatchIp(ip netip.Addr) bool {
+ 		return matcher.Match(ip)
+ 	}
+ 
+-	codes := mmdb.IPInstance().LookupCode(ip.AsSlice())
++	codes := mmdb.LookupCode(ip.AsSlice())
+ 	return slices.Contains(codes, g.country)
+ }
+ 
+@@ -139,7 +139,7 @@ func (g dnsFallbackFilter) MatchIp(ip netip.Addr) bool {
+ 		return !matcher.Match(ip)
+ 	}
+ 
+-	codes := mmdb.IPInstance().LookupCode(ip.AsSlice())
++	codes := mmdb.LookupCode(ip.AsSlice())
+ 	return !slices.Contains(codes, g.country)
+ }
+ 
+diff --git a/rules/common/ipasn.go b/rules/common/ipasn.go
+index 651cb7c..0884a44 100644
+--- a/rules/common/ipasn.go
++++ b/rules/common/ipasn.go
+@@ -28,7 +28,7 @@ func (a *ASN) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool, strin
+ 		return false, ""
+ 	}
+ 
+-	asn, aso := mmdb.ASNInstance().LookupASN(ip.AsSlice())
++	asn, aso := mmdb.LookupASN(ip.AsSlice())
+ 	if a.isSourceIP {
+ 		metadata.SrcIPASN = asn + " " + aso
+ 	} else {

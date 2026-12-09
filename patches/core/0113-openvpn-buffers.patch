@@ -1,0 +1,63 @@
+OpenVPN datagram reads reuse their scratch buffer
+
+Source: ported from getmikan/Citrus a2d9dd22 (GPL-3.0).
+
+diff --git a/transport/openvpn/packetio.go b/transport/openvpn/packetio.go
+index c9b8b2e..f47b984 100644
+--- a/transport/openvpn/packetio.go
++++ b/transport/openvpn/packetio.go
+@@ -56,6 +56,7 @@ type streamPacketIO struct {
+ type datagramPacketIO struct {
+ 	conn           connIO
+ 	recoverableUDP bool
++	scratch        []byte // ReadPacket's, which has a single caller (PacketMux.Run)
+ }
+ 
+ func NewDatagramPacketIO(conn connIO) PacketIO {
+@@ -63,10 +64,20 @@ func NewDatagramPacketIO(conn connIO) PacketIO {
+ 	return &datagramPacketIO{conn: conn, recoverableUDP: recoverableUDP}
+ }
+ 
++// ReadPacket reads into a reused buffer and returns a copy of the packet:
++// the packet is queued and must stay valid, while a 64 KiB slice per small
++// queued datagram would be retained by the mux.
+ func (d *datagramPacketIO) ReadPacket() ([]byte, error) {
+-	buf := make([]byte, 64*1024)
+-	n, err := d.conn.Read(buf)
+-	return buf[:n], err
++	if d.scratch == nil {
++		d.scratch = make([]byte, 64*1024)
++	}
++	n, err := d.conn.Read(d.scratch)
++	if n <= 0 {
++		return nil, err
++	}
++	packet := make([]byte, n)
++	copy(packet, d.scratch)
++	return packet, err
+ }
+ 
+ func (d *datagramPacketIO) WritePacket(packet []byte) error {
+diff --git a/transport/openvpn/packetio_test.go b/transport/openvpn/packetio_test.go
+index 50a23c9..1505dcb 100644
+--- a/transport/openvpn/packetio_test.go
++++ b/transport/openvpn/packetio_test.go
+@@ -784,3 +784,18 @@ func TestDroppedDataPacketDoesNotMarkSendActivity(t *testing.T) {
+ 		t.Fatalf("dropped data packet updated send activity to %d", got)
+ 	}
+ }
++
++func TestDatagramReadPacketReturnsPacketSizedCopy(t *testing.T) {
++	conn := &readResultConn{packet: []byte("small")}
++	packetIO := NewDatagramPacketIO(conn)
++	packet, err := packetIO.ReadPacket()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !bytes.Equal(packet, conn.packet) {
++		t.Fatalf("packet = %q, want %q", packet, conn.packet)
++	}
++	if cap(packet) != len(packet) {
++		t.Fatalf("packet capacity = %d for %d bytes; a queued packet retains the read buffer", cap(packet), len(packet))
++	}
++}

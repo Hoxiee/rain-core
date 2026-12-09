@@ -16,6 +16,7 @@ core/0100-dns.patch
 core/0110-masque.patch
 core/0111-freedom.patch
 core/0112-openvpn.patch
+core/0113-openvpn-buffers.patch
 core/0120-share-links.patch
 core/0130-sniffer.patch
 core/0131-protocol-rules.patch
@@ -25,3 +26,7 @@ core/0150-security-baseline.patch
 core/0151-runtime-policy.patch
 core/0152-tlsmirror.patch
 core/0160-diagnostics.patch
+core/0170-adaptive-relay.patch
+core/0180-mmdb-lifecycle.patch
+core/0190-fakeip-state.patch
+core/0191-engine-lifecycle.patch

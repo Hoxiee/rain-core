@@ -7,7 +7,11 @@ and `0116` for enrollment control-body bounds; the series that followed had 152
 and is archived at tag `series-152`.
 Patch ids below name the historical series that was current when each pass ran;
 `consolidation.json` maps every historical patch to the 37-patch component
-series that replaced it, and the consolidated trees are byte-identical.
+series that replaced it, and the consolidated trees are byte-identical. The
+active series adds `core/0113` (OpenVPN datagram buffers), `core/0170`
+(adaptive relay buffers), `core/0180` (MMDB reader lifetime), `core/0190`
+(FakeIP pool state) and `core/0191` (engine lifecycle), so it has 42 patches;
+those components are outside the historical consolidation.
 The broad matrix below tested 139 patches; focused `0116` acceptance is
 recorded separately below. An independent pass against `fce67462` reported
 RC-019..RC-028, and a later pass against the then-current `main` (still
@@ -287,10 +291,16 @@ checksum `b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82`.
 ## Consolidation to component patches
 
 The 152-patch development series was regrouped into 37 component patches
-(26 core, 2 flclash, 9 rainclash) without changing a source byte. The
+(26 core, 2 flclash, 9 rainclash) without changing a source byte; the active
+series adds `core/0113` for OpenVPN buffers, `core/0170` for adaptive relay,
+`core/0180` for MMDB lifecycle, `core/0190` for FakeIP pool state and
+`core/0191` for engine lifecycle. The
 historical series is the annotated tag `series-152`; `consolidation.json`
 records every component patch with the hashes, files and source claims of the
 historical patches that formed it.
+
+The table below compares the 37-patch consolidation only, before `core/0113`,
+`core/0170`, `core/0180`, `core/0190` and `core/0191`.
 
 | Profile | Historical tree | Consolidated tree |
 |---|---|---|

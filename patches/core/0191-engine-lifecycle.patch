@@ -1,0 +1,191 @@
+Engine lifecycle fixes for TUN, providers, TUIC and Hysteria2 Realm
+
+Source: ported from getmikan/Citrus 4a70b143, 60ff8ba9, 14469de5, f6dbe324 and f290ad2e (GPL-3.0).
+
+diff --git a/component/resource/fetcher.go b/component/resource/fetcher.go
+index 44cff41..dc7ddbc 100644
+--- a/component/resource/fetcher.go
++++ b/component/resource/fetcher.go
+@@ -2,6 +2,7 @@ package resource
+ 
+ import (
+ 	"context"
++	"fmt"
+ 	"io"
+ 	"io/fs"
+ 	"os"
+@@ -169,7 +170,7 @@ func (f *Fetcher[V]) loadBuf(buf []byte, hash utils.HashType, updateFile bool) (
+ 		return lo.Empty[V](), true, nil
+ 	}
+ 
+-	contents, err := f.parser(buf)
++	contents, err := f.parse(buf)
+ 	if err != nil {
+ 		f.backoff.AddAttempt() // add a failed attempt to backoff
+ 		return lo.Empty[V](), false, err
+@@ -191,6 +192,18 @@ func (f *Fetcher[V]) loadBuf(buf []byte, hash utils.HashType, updateFile bool) (
+ 	return contents, false, nil
+ }
+ 
++// parse runs the parser and turns a panic into an error. The buffer is remote
++// or user-supplied, so a parser bug on malformed input must fail this load
++// instead of taking down the process.
++func (f *Fetcher[V]) parse(buf []byte) (contents V, err error) {
++	defer func() {
++		if r := recover(); r != nil {
++			contents, err = lo.Empty[V](), fmt.Errorf("parse %s: %v", f.name, r)
++		}
++	}()
++	return f.parser(buf)
++}
++
+ func (f *Fetcher[V]) Close() error {
+ 	f.ctxCancel()
+ 	if f.watcher != nil {
+diff --git a/component/resource/fetcher_test.go b/component/resource/fetcher_test.go
+new file mode 100644
+index 0000000..48f1918
+--- /dev/null
++++ b/component/resource/fetcher_test.go
+@@ -0,0 +1,21 @@
++package resource
++
++import (
++	"strings"
++	"testing"
++
++	"github.com/metacubex/mihomo/common/utils"
++)
++
++func TestFetcherParserPanicBecomesLoadError(t *testing.T) {
++	fetcher := &Fetcher[string]{
++		name:   "panicking-provider",
++		parser: func([]byte) (string, error) { panic("malformed input") },
++	}
++
++	buf := []byte("payload")
++	_, _, err := fetcher.loadBuf(buf, utils.MakeHash(buf), false)
++	if err == nil || !strings.Contains(err.Error(), "parse panicking-provider") {
++		t.Fatalf("loadBuf error = %v, want a parse error", err)
++	}
++}
+diff --git a/listener/hysteria2_realm/server.go b/listener/hysteria2_realm/server.go
+index 50b3c9e..595660e 100644
+--- a/listener/hysteria2_realm/server.go
++++ b/listener/hysteria2_realm/server.go
+@@ -105,6 +105,9 @@ func New(config LC.Hysteria2RealmServer, lc C.InboundListenConfig, tunnel C.Tunn
+ 		srv := &http.Server{
+ 			Handler:           s.routes(),
+ 			ReadHeaderTimeout: 10 * time.Second,
++			// The wait between keep-alive requests; without it an idle
++			// connection is kept forever (no ReadTimeout, /events is long-lived).
++			IdleTimeout: 30 * time.Second,
+ 		}
+ 
+ 		go srv.Serve(l)
+diff --git a/listener/sing_tun/server.go b/listener/sing_tun/server.go
+index 9b5d5c4..5f6a0d7 100644
+--- a/listener/sing_tun/server.go
++++ b/listener/sing_tun/server.go
+@@ -509,11 +509,10 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
+ 		return
+ 	}
+ 
+-	err = tunStack.Start()
++	err = l.startStack(tunStack)
+ 	if err != nil {
+ 		return
+ 	}
+-	l.tunStack = tunStack
+ 
+ 	if l.autoRedirect != nil {
+ 		if len(l.options.RouteAddressSet) > 0 && len(l.routeAddressSet) == 0 {
+@@ -550,6 +549,13 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
+ 	return
+ }
+ 
++// startStack records tunStack before starting it, so the deferred Close in New
++// also tears down a stack whose Start failed halfway.
++func (l *Listener) startStack(tunStack tun.Stack) error {
++	l.tunStack = tunStack
++	return tunStack.Start()
++}
++
+ func (l *Listener) ruleUpdateCallback(ruleProvider P.RuleProvider) {
+ 	name := ruleProvider.Name()
+ 	if slices.Contains(l.options.RouteAddressSet, name) {
+diff --git a/transport/tuic/v5/client.go b/transport/tuic/v5/client.go
+index 402dba6..7bfa709 100644
+--- a/transport/tuic/v5/client.go
++++ b/transport/tuic/v5/client.go
+@@ -61,6 +61,9 @@ func (t *clientImpl) SetLastVisited(last time.Time) {
+ }
+ 
+ func (t *clientImpl) getQuicConn(ctx context.Context) (*quic.Conn, error) {
++	if t.closed.Load() {
++		return nil, types.ClientClosed
++	}
+ 	t.connMutex.Lock()
+ 	defer t.connMutex.Unlock()
+ 	if t.quicConn != nil {
+@@ -84,8 +87,9 @@ func (t *clientImpl) getQuicConn(ctx context.Context) (*quic.Conn, error) {
+ 		_ = t.handleMessage(quicConn) // always handleMessage because tuicV5 using datagram to send the Heartbeat
+ 	}()
+ 
++	// openStreams spans the client's connections: streams of the connection
++	// this one replaces still run their deferred decrements.
+ 	t.quicConn = quicConn
+-	t.openStreams.Store(0)
+ 	return quicConn, nil
+ }
+ 
+@@ -299,7 +303,7 @@ func (t *clientImpl) DialContext(ctx context.Context, metadata *C.Metadata) (net
+ 				time.AfterFunc(C.DefaultTCPTimeout, func() {
+ 					openStreams := t.openStreams.Add(-1)
+ 					if openStreams == 0 && t.closed.Load() {
+-						t.forceClose(quicConn, types.ClientClosed)
++						t.forceClose(nil, types.ClientClosed)
+ 					}
+ 				})
+ 			},
+@@ -350,7 +354,7 @@ func (t *clientImpl) ListenPacket(ctx context.Context, metadata *C.Metadata) (ne
+ 			time.AfterFunc(C.DefaultUDPTimeout, func() {
+ 				openStreams := t.openStreams.Add(-1)
+ 				if openStreams == 0 && t.closed.Load() {
+-					t.forceClose(quicConn, types.ClientClosed)
++					t.forceClose(nil, types.ClientClosed) // the current connection: one this conn outlived is closed already
+ 				}
+ 			})
+ 		},
+diff --git a/transport/tuic/v5/client_test.go b/transport/tuic/v5/client_test.go
+new file mode 100644
+index 0000000..2a66758
+--- /dev/null
++++ b/transport/tuic/v5/client_test.go
+@@ -0,0 +1,26 @@
++package v5
++
++import (
++	"context"
++	"errors"
++	"testing"
++
++	"github.com/metacubex/mihomo/transport/tuic/types"
++
++	"github.com/metacubex/quic-go"
++)
++
++func TestGetQuicConnRejectsClosedClient(t *testing.T) {
++	client := &clientImpl{
++		ClientOption: &ClientOption{},
++		dialFn: func(context.Context) (*quic.Conn, error) {
++			t.Fatal("closed client dialed a new QUIC connection")
++			return nil, nil
++		},
++	}
++	client.closed.Store(true)
++
++	if _, err := client.getQuicConn(context.Background()); !errors.Is(err, types.ClientClosed) {
++		t.Fatalf("getQuicConn error = %v, want %v", err, types.ClientClosed)
++	}
++}

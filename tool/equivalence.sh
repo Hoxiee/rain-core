@@ -14,6 +14,16 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 tag=${MIHOMO_HISTORICAL_TAG:-series-152}
 profiles=()
 
+# Components added after series-152. They are outside the consolidation, so
+# reverse them before comparing the active tree with the historical one.
+additive=(
+  core/0113-openvpn-buffers.patch
+  core/0170-adaptive-relay.patch
+  core/0180-mmdb-lifecycle.patch
+  core/0190-fakeip-state.patch
+  core/0191-engine-lifecycle.patch
+)
+
 usage() {
   sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
   exit 2
@@ -54,6 +64,12 @@ for profile in "${profiles[@]}"; do
   historical=$(git -C "$target" add -A && git -C "$target" write-tree)
   git -C "$target" reset -q --hard HEAD && git -C "$target" clean -qfd
   "$ROOT/tool/patch.sh" apply "$target" --profile "$profile" >/dev/null
+  for ((i = ${#additive[@]} - 1; i >= 0; i--)); do
+    patch=${additive[i]}
+    if "$ROOT/tool/patch.sh" list --profile "$profile" | grep -qxF "$patch"; then
+      git -C "$target" apply -R "$ROOT/patches/$patch"
+    fi
+  done
   current=$(git -C "$target" add -A && git -C "$target" write-tree)
   if [ "$historical" != "$current" ]; then
     printf '%s: %s != %s\n' "$profile" "$historical" "$current" >&2

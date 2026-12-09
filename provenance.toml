@@ -204,6 +204,16 @@ own_fixes = []
 consolidated_from = ["xray/0010-openvpn-server-identity.patch", "xray/0068-openvpn-subject-exact.patch"]
 
 [[patch]]
+path = "core/0113-openvpn-buffers.patch"
+sha256 = "8273cc1862b06baeb42c2ce1e5e6e6dc5c310f06b53cfa774b187ba12eb19939"
+source_claim = "ported from getmikan/Citrus a2d9dd22 (GPL-3.0)."
+files = ["transport/openvpn/packetio.go", "transport/openvpn/packetio_test.go"]
+imported_patch_revision = ""
+imported_patch_sha256 = ""
+own_fixes = []
+consolidated_from = []
+
+[[patch]]
 path = "core/0120-share-links.patch"
 sha256 = "6c1b2de0d7dac50c06e4de699976d8b8816b791fa4bb619113df88cbbb7f126c"
 source_claim = "consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json."
@@ -292,6 +302,46 @@ imported_patch_revision = ""
 imported_patch_sha256 = ""
 own_fixes = []
 consolidated_from = ["diagnostics/0001-probe-error-details.patch", "diagnostics/0002-proxy-transfer-test.patch", "diagnostics/0003-proxy-transfer-export.patch"]
+
+[[patch]]
+path = "core/0170-adaptive-relay.patch"
+sha256 = "5efbcb699ef9f0d32c8c6f935cd5ab1da1a14e17a6e2d710ca6a3499044a0720"
+source_claim = "ported from getmikan/Citrus common/net/relay_copy.go and relay_yield.go (GPL-3.0), via Rerowros/veles (GPL-3.0), without relay batching."
+files = ["common/net/relay_copy.go", "common/net/relay_copy_test.go", "common/net/relay_yield.go", "common/net/sing.go"]
+imported_patch_revision = ""
+imported_patch_sha256 = ""
+own_fixes = []
+consolidated_from = []
+
+[[patch]]
+path = "core/0180-mmdb-lifecycle.patch"
+sha256 = "be092a604e29bab8675f7882df0d9b7071495dc018d274395009b32c94fb6a87"
+source_claim = "ported from getmikan/Citrus 42cf7881, 62fdea86 and 40f695db (GPL-3.0)."
+files = ["component/mmdb/mmdb.go", "component/mmdb/mmdb_test.go", "component/mmdb/reader.go", "component/mmdb/reader_test.go", "component/updater/update_geo.go", "rules/common/geoip.go", "rules/common/ipasn.go"]
+imported_patch_revision = ""
+imported_patch_sha256 = ""
+own_fixes = []
+consolidated_from = []
+
+[[patch]]
+path = "core/0190-fakeip-state.patch"
+sha256 = "6c213a1ab1fceaf4b5d212055e03e59c5598fdc9b53ce05f601d5d74579c6041"
+source_claim = "ported from getmikan/Citrus 316d8026 (GPL-3.0)."
+files = ["component/fakeip/pool.go", "component/fakeip/pool_test.go"]
+imported_patch_revision = ""
+imported_patch_sha256 = ""
+own_fixes = []
+consolidated_from = []
+
+[[patch]]
+path = "core/0191-engine-lifecycle.patch"
+sha256 = "0619ae1fd010f63a66b9f98287990d4e05f9bac4a840b77d97cc7032cb6ce2ba"
+source_claim = "ported from getmikan/Citrus 4a70b143, 60ff8ba9, 14469de5, f6dbe324 and f290ad2e (GPL-3.0)."
+files = ["component/resource/fetcher.go", "component/resource/fetcher_test.go", "listener/hysteria2_realm/server.go", "listener/sing_tun/server.go", "transport/tuic/v5/client.go", "transport/tuic/v5/client_test.go"]
+imported_patch_revision = ""
+imported_patch_sha256 = ""
+own_fixes = []
+consolidated_from = []
 
 [[patch]]
 path = "flclash/0010-host.patch"

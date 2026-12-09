@@ -6,8 +6,12 @@ client for Android, Windows, macOS and Linux. It is a reviewable patch series th
 mihomo checkout into the proxy engine the application ships, adding client-side Xray compatibility
 (VLESS REALITY, Vision, XHTTP, mux.cool), diagnostics and RainClash host integration. The upstream
 tree stays unmodified and every behaviour is a component patch that can be rebased or deleted on
-its own. The active series is 37 patches consolidated from the historical 152-patch development
-series (tag `series-152`); `consolidation.json` maps each component back to its sources.
+its own. The active series is 42 patches: 37 consolidated from the historical 152-patch
+development series (tag `series-152`), plus `core/0113` for OpenVPN datagram buffers,
+`core/0170` for adaptive relay buffers, `core/0180` for MMDB reader lifetime,
+`core/0190` for FakeIP pool state and `core/0191` for TUN, provider, TUIC and
+Hysteria2 Realm lifecycle; `consolidation.json` maps the 37 consolidated components
+back to their sources.
 
 | | |
 |---|---|
@@ -321,6 +325,16 @@ The former `feat: support ReClash` commit is grouped by product area:
 - **finalmask** — Xray masks on VLESS and Trojan (`fragment`, `header-custom`, `sudoku`, `xmc`,
   `noise`, `udphop`, `xdns`, `xicmp`), plus the compact xdns spelling.
 - **fragment** — `fragment-opts` on any proxy, including `dialer-proxy` hops.
+- **relay buffers** — the bidirectional relay reads into a small (2 KiB) buffer while a
+  connection is idle and grows to full pool buffers once data flows, so a TLS or REALITY
+  connection waiting for its peer holds kilobytes instead of a 32 KiB pool buffer; low-memory
+  builds keep the read-waiter path.
+- **GEO database updates** — replacing the MMDB or ASN database closes the memory-mapped
+  reader under an exclusive lock, so rule lookups wait for the new file instead of reading an
+  unmapped buffer; concurrent GEO updates are skipped with `CompareAndSwap`.
+- **engine lifecycle** — a TUN stack whose start fails is torn down by the same close path,
+  provider parser panics become load errors, TUIC stream accounting spans reconnects, and
+  Hysteria2 Realm idle keep-alive connections close after 30 seconds.
 - **quality/security** — OpenVPN server identity, QUIC MTU discovery switch, TCP connect timeout,
   sniffer skip threshold, DNS serve-expired, gRPC frame reader hardening, share-link redaction,
   Snell `unsafe-raw` warning, graceful handling of unusable proxy options.

@@ -1,0 +1,92 @@
+FakeIP pool state under the pool lock
+
+Source: ported from getmikan/Citrus 316d8026 (GPL-3.0).
+
+diff --git a/component/fakeip/pool.go b/component/fakeip/pool.go
+index 5392869..ad58e56 100644
+--- a/component/fakeip/pool.go
++++ b/component/fakeip/pool.go
+@@ -119,6 +119,14 @@ func (p *Pool) get(host string) netip.Addr {
+ }
+ 
+ func (p *Pool) FlushFakeIP() error {
++	p.mux.Lock()
++	defer p.mux.Unlock()
++
++	return p.flushFakeIP()
++}
++
++// flushFakeIP must be called with p.mux held, or before the pool is shared.
++func (p *Pool) flushFakeIP() error {
+ 	err := p.store.FlushFakeIP()
+ 	if err == nil {
+ 		p.cycle = false
+@@ -128,6 +136,9 @@ func (p *Pool) FlushFakeIP() error {
+ }
+ 
+ func (p *Pool) StoreState() {
++	p.mux.Lock()
++	defer p.mux.Unlock()
++
+ 	if s, ok := p.store.(*cachefileStore); ok {
+ 		s.PutByHost(offsetKey, p.offset)
+ 		if p.cycle {
+@@ -146,10 +157,10 @@ func (p *Pool) restoreState() {
+ 			if p.ipnet.Contains(offset) {
+ 				p.offset = offset
+ 			} else {
+-				_ = p.FlushFakeIP()
++				_ = p.flushFakeIP()
+ 			}
+ 		} else if s.Exist(p.first) {
+-			_ = p.FlushFakeIP()
++			_ = p.flushFakeIP()
+ 		}
+ 	}
+ }
+diff --git a/component/fakeip/pool_test.go b/component/fakeip/pool_test.go
+index fe478e4..974cf2a 100644
+--- a/component/fakeip/pool_test.go
++++ b/component/fakeip/pool_test.go
+@@ -4,6 +4,7 @@ import (
+ 	"fmt"
+ 	"net/netip"
+ 	"os"
++	"sync"
+ 	"testing"
+ 	"time"
+ 
+@@ -308,3 +309,33 @@ func TestPool_FlushMemoryCache(t *testing.T) {
+ 	assert.NotEqual(t, bar, next)
+ 	assert.Equal(t, baz, nero)
+ }
++
++func TestPool_StateOperationsAreSerialized(t *testing.T) {
++	ipnet := netip.MustParsePrefix("192.168.0.1/28")
++	pool, tempfile, err := createCachefileStore(Options{IPNet: ipnet})
++	assert.NoError(t, err)
++	defer os.Remove(tempfile)
++
++	stop := make(chan struct{})
++	var wg sync.WaitGroup
++	for i := 0; i < 4; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for {
++				select {
++				case <-stop:
++					return
++				default:
++					pool.Lookup("racing.example")
++				}
++			}
++		}()
++	}
++	for i := 0; i < 100; i++ {
++		assert.NoError(t, pool.FlushFakeIP())
++		pool.StoreState()
++	}
++	close(stop)
++	wg.Wait()
++}
