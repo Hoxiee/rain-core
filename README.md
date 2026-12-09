@@ -6,12 +6,12 @@ client for Android, Windows, macOS and Linux. It is a reviewable patch series th
 mihomo checkout into the proxy engine the application ships, adding client-side Xray compatibility
 (VLESS REALITY, Vision, XHTTP, mux.cool), diagnostics and RainClash host integration. The upstream
 tree stays unmodified and every behaviour is a component patch that can be rebased or deleted on
-its own. The active series is 42 patches: 37 consolidated from the historical 152-patch
+its own. The active series is 43 patches: 37 consolidated from the historical 152-patch
 development series (tag `series-152`), plus `core/0113` for OpenVPN datagram buffers,
 `core/0170` for adaptive relay buffers, `core/0180` for MMDB reader lifetime,
-`core/0190` for FakeIP pool state and `core/0191` for TUN, provider, TUIC and
-Hysteria2 Realm lifecycle; `consolidation.json` maps the 37 consolidated components
-back to their sources.
+`core/0190` for FakeIP pool state, `core/0191` for TUN, provider, TUIC and
+Hysteria2 Realm lifecycle and `core/0192` for low-memory QUIC windows;
+`consolidation.json` maps the 37 consolidated components back to their sources.
 
 | | |
 |---|---|
@@ -335,6 +335,9 @@ The former `feat: support ReClash` commit is grouped by product area:
 - **engine lifecycle** — a TUN stack whose start fails is torn down by the same close path,
   provider parser panics become load errors, TUIC stream accounting spans reconnects, and
   Hysteria2 Realm idle keep-alive connections close after 30 seconds.
+- **low-memory builds** — with `-tags with_low_memory`, QUIC receive windows for Hysteria,
+  Hysteria2, TUIC and ShadowQUIC are capped at 2 MiB per stream and 4 MiB per connection,
+  the pool uses 16 KiB relay and 8 KiB UDP buffers, and the relay keeps its read-waiter path.
 - **quality/security** — OpenVPN server identity, QUIC MTU discovery switch, TCP connect timeout,
   sniffer skip threshold, DNS serve-expired, gRPC frame reader hardening, share-link redaction,
   Snell `unsafe-raw` warning, graceful handling of unusable proxy options.

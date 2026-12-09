@@ -344,6 +344,16 @@ own_fixes = []
 consolidated_from = []
 
 [[patch]]
+path = "core/0192-low-memory-quic.patch"
+sha256 = "f3d726ca6f3cbcc68f8bf70431971a5172a90b7a73d504e5d1f32b567b4ea539"
+source_claim = "ported from Rerowros/veles adapter/outbound/quic_window.go and its tests (GPL-3.0)."
+files = ["adapter/outbound/hysteria.go", "adapter/outbound/hysteria2.go", "adapter/outbound/quic_window.go", "adapter/outbound/quic_window_lowmem_test.go", "adapter/outbound/quic_window_standard_test.go", "adapter/outbound/quic_window_test.go", "adapter/outbound/shadowquic.go", "adapter/outbound/tuic.go"]
+imported_patch_revision = ""
+imported_patch_sha256 = ""
+own_fixes = []
+consolidated_from = []
+
+[[patch]]
 path = "flclash/0010-host.patch"
 sha256 = "533f54c8b39d05eb8fbe92b65fadd0542a9406983dd4225bb0c88c7f5533bec0"
 source_claim = "consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json."

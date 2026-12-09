@@ -1,0 +1,236 @@
+Low-memory QUIC receive windows
+
+Source: ported from Rerowros/veles adapter/outbound/quic_window.go and its tests (GPL-3.0).
+
+diff --git a/adapter/outbound/hysteria.go b/adapter/outbound/hysteria.go
+index fdf1644..27eb346 100644
+--- a/adapter/outbound/hysteria.go
++++ b/adapter/outbound/hysteria.go
+@@ -209,6 +209,7 @@ func NewHysteria(option HysteriaOption) (*Hysteria, error) {
+ 		quicConfig.InitialConnectionReceiveWindow = DefaultConnectionReceiveWindow / 10
+ 		quicConfig.MaxConnectionReceiveWindow = DefaultConnectionReceiveWindow
+ 	}
++	capQUICReceiveWindows(quicConfig)
+ 	if !quicConfig.DisablePathMTUDiscovery && pmtud_fix.DisablePathMTUDiscovery {
+ 		log.Infoln("hysteria: Path MTU Discovery is not yet supported on this platform")
+ 	}
+diff --git a/adapter/outbound/hysteria2.go b/adapter/outbound/hysteria2.go
+index 559f2d0..002baf0 100644
+--- a/adapter/outbound/hysteria2.go
++++ b/adapter/outbound/hysteria2.go
+@@ -206,6 +206,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
+ 		InitialConnectionReceiveWindow: option.InitialConnectionReceiveWindow,
+ 		MaxConnectionReceiveWindow:     option.MaxConnectionReceiveWindow,
+ 	}
++	capQUICReceiveWindows(quicConfig)
+ 
+ 	clientOptions := hysteria2.ClientOptions{
+ 		Context:            context.TODO(),
+diff --git a/adapter/outbound/quic_window.go b/adapter/outbound/quic_window.go
+new file mode 100644
+index 0000000..91e10a3
+--- /dev/null
++++ b/adapter/outbound/quic_window.go
+@@ -0,0 +1,62 @@
++package outbound
++
++import (
++	"github.com/metacubex/mihomo/constant/features"
++
++	"github.com/metacubex/quic-go"
++)
++
++// P26: in with_low_memory builds (the iOS Network Extension, killed by the
++// system at ~50 MB) the QUIC receive windows get a ceiling. The protocol
++// defaults let one connection buffer up to 20 MB (hysteria2) or 64 MB
++// (hysteria) of data the app has not read yet. 2 MB per stream and 4 MB per
++// connection still carry ~160 / ~330 Mbit/s at 100 ms RTT.
++const (
++	lowMemoryStreamReceiveWindow     = 2 << 20
++	lowMemoryConnectionReceiveWindow = 4 << 20
++)
++
++// capQUICReceiveWindows applies the ceiling when the build is low-memory. A
++// window left at 0 (the protocol default fills it later) gets the ceiling as
++// its maximum and a quarter of it as its starting size.
++func capQUICReceiveWindows(cfg *quic.Config) {
++	capQUICReceiveWindowFields(&cfg.InitialStreamReceiveWindow, &cfg.MaxStreamReceiveWindow,
++		&cfg.InitialConnectionReceiveWindow, &cfg.MaxConnectionReceiveWindow)
++}
++
++// capQUICReceiveWindowFields is capQUICReceiveWindows for any QUIC fork's
++// config (shadowquic uses jls-quic-go).
++func capQUICReceiveWindowFields(initStream, maxStream, initConn, maxConn *uint64) {
++	if features.WithLowMemory {
++		capWindowsTo(initStream, maxStream, initConn, maxConn, lowMemoryStreamReceiveWindow, lowMemoryConnectionReceiveWindow)
++	}
++}
++
++func capQUICReceiveWindowsTo(cfg *quic.Config, stream, conn uint64) {
++	capWindowsTo(&cfg.InitialStreamReceiveWindow, &cfg.MaxStreamReceiveWindow,
++		&cfg.InitialConnectionReceiveWindow, &cfg.MaxConnectionReceiveWindow, stream, conn)
++}
++
++func capWindowsTo(initStream, maxStream, initConn, maxConn *uint64, stream, conn uint64) {
++	*maxStream = ceilWindow(*maxStream, stream)
++	*initStream = startWindow(*initStream, *maxStream)
++	*maxConn = ceilWindow(*maxConn, conn)
++	*initConn = startWindow(*initConn, *maxConn)
++}
++
++func ceilWindow(v, ceiling uint64) uint64 {
++	if v == 0 || v > ceiling {
++		return ceiling
++	}
++	return v
++}
++
++func startWindow(v, max uint64) uint64 {
++	if v == 0 {
++		return max / 4
++	}
++	if v > max {
++		return max
++	}
++	return v
++}
+diff --git a/adapter/outbound/quic_window_lowmem_test.go b/adapter/outbound/quic_window_lowmem_test.go
+new file mode 100644
+index 0000000..0a47092
+--- /dev/null
++++ b/adapter/outbound/quic_window_lowmem_test.go
+@@ -0,0 +1,29 @@
++//go:build with_low_memory
++
++package outbound
++
++import (
++	"testing"
++
++	"github.com/metacubex/quic-go"
++)
++
++// P26: with the with_low_memory tag the adapters' hook really caps.
++func TestQUICWindowCeilingLowMemoryBuild(t *testing.T) {
++	cfg := quic.Config{MaxStreamReceiveWindow: 8 << 20, MaxConnectionReceiveWindow: 20 << 20}
++	capQUICReceiveWindows(&cfg)
++	if cfg.MaxStreamReceiveWindow != lowMemoryStreamReceiveWindow || cfg.MaxConnectionReceiveWindow != lowMemoryConnectionReceiveWindow {
++		t.Fatalf("got %d/%d, want the low-memory ceiling", cfg.MaxStreamReceiveWindow, cfg.MaxConnectionReceiveWindow)
++	}
++}
++
++// P26: the tuic adapter calls the hook (its defaults are 15 / 64 MB).
++func TestQUICWindowCeilingTuicWired(t *testing.T) {
++	p, err := NewTuic(TuicOption{Name: "t", Server: "127.0.0.1", Port: 443, UUID: "00000000-0000-0000-0000-000000000001", Password: "p"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if p.quicConfig.MaxStreamReceiveWindow != lowMemoryStreamReceiveWindow || p.quicConfig.MaxConnectionReceiveWindow != lowMemoryConnectionReceiveWindow {
++		t.Fatalf("tuic windows %d/%d, want the low-memory ceiling", p.quicConfig.MaxStreamReceiveWindow, p.quicConfig.MaxConnectionReceiveWindow)
++	}
++}
+diff --git a/adapter/outbound/quic_window_standard_test.go b/adapter/outbound/quic_window_standard_test.go
+new file mode 100644
+index 0000000..2d2892a
+--- /dev/null
++++ b/adapter/outbound/quic_window_standard_test.go
+@@ -0,0 +1,18 @@
++//go:build !with_low_memory
++
++package outbound
++
++import (
++	"testing"
++
++	"github.com/metacubex/quic-go"
++)
++
++// P26: without the tag nothing changes.
++func TestQUICWindowUntouchedStandardBuild(t *testing.T) {
++	cfg := quic.Config{MaxStreamReceiveWindow: 8 << 20, MaxConnectionReceiveWindow: 20 << 20}
++	capQUICReceiveWindows(&cfg)
++	if cfg.MaxStreamReceiveWindow != 8<<20 || cfg.MaxConnectionReceiveWindow != 20<<20 || cfg.InitialStreamReceiveWindow != 0 {
++		t.Fatalf("standard build changed the windows: %+v", cfg)
++	}
++}
+diff --git a/adapter/outbound/quic_window_test.go b/adapter/outbound/quic_window_test.go
+new file mode 100644
+index 0000000..3fc0fec
+--- /dev/null
++++ b/adapter/outbound/quic_window_test.go
+@@ -0,0 +1,50 @@
++package outbound
++
++import (
++	"testing"
++
++	"github.com/metacubex/quic-go"
++)
++
++// P26: ceilings for QUIC receive windows (low-memory builds).
++func TestQUICWindowCeiling(t *testing.T) {
++	const s, c = 2 << 20, 4 << 20
++	cases := []struct {
++		name string
++		in   quic.Config
++		want quic.Config
++	}{
++		{
++			name: "zero (hysteria2 fills defaults later) gets the ceiling",
++			in:   quic.Config{},
++			want: quic.Config{InitialStreamReceiveWindow: s / 4, MaxStreamReceiveWindow: s, InitialConnectionReceiveWindow: c / 4, MaxConnectionReceiveWindow: c},
++		},
++		{
++			name: "hysteria defaults (15 / 64 MB) are lowered",
++			in:   quic.Config{InitialStreamReceiveWindow: 15728640 / 10, MaxStreamReceiveWindow: 15728640, InitialConnectionReceiveWindow: 67108864 / 10, MaxConnectionReceiveWindow: 67108864},
++			want: quic.Config{InitialStreamReceiveWindow: 1572864, MaxStreamReceiveWindow: s, InitialConnectionReceiveWindow: c, MaxConnectionReceiveWindow: c},
++		},
++		{
++			name: "small explicit values stay",
++			in:   quic.Config{InitialStreamReceiveWindow: 256 << 10, MaxStreamReceiveWindow: 1 << 20, InitialConnectionReceiveWindow: 512 << 10, MaxConnectionReceiveWindow: 2 << 20},
++			want: quic.Config{InitialStreamReceiveWindow: 256 << 10, MaxStreamReceiveWindow: 1 << 20, InitialConnectionReceiveWindow: 512 << 10, MaxConnectionReceiveWindow: 2 << 20},
++		},
++		{
++			name: "starting window never above the maximum",
++			in:   quic.Config{InitialStreamReceiveWindow: 8 << 20, InitialConnectionReceiveWindow: 20 << 20},
++			want: quic.Config{InitialStreamReceiveWindow: s, MaxStreamReceiveWindow: s, InitialConnectionReceiveWindow: c, MaxConnectionReceiveWindow: c},
++		},
++	}
++	for _, tc := range cases {
++		got := tc.in
++		capQUICReceiveWindowsTo(&got, s, c)
++		if got.InitialStreamReceiveWindow != tc.want.InitialStreamReceiveWindow ||
++			got.MaxStreamReceiveWindow != tc.want.MaxStreamReceiveWindow ||
++			got.InitialConnectionReceiveWindow != tc.want.InitialConnectionReceiveWindow ||
++			got.MaxConnectionReceiveWindow != tc.want.MaxConnectionReceiveWindow {
++			t.Errorf("%s: got stream %d/%d conn %d/%d, want stream %d/%d conn %d/%d", tc.name,
++				got.InitialStreamReceiveWindow, got.MaxStreamReceiveWindow, got.InitialConnectionReceiveWindow, got.MaxConnectionReceiveWindow,
++				tc.want.InitialStreamReceiveWindow, tc.want.MaxStreamReceiveWindow, tc.want.InitialConnectionReceiveWindow, tc.want.MaxConnectionReceiveWindow)
++		}
++	}
++}
+diff --git a/adapter/outbound/shadowquic.go b/adapter/outbound/shadowquic.go
+index 7abba4b..8e975c7 100644
+--- a/adapter/outbound/shadowquic.go
++++ b/adapter/outbound/shadowquic.go
+@@ -156,6 +156,8 @@ func NewShadowQuic(option ShadowQuicOption) (*ShadowQuic, error) {
+ 		quicConfig.InitialConnectionReceiveWindow = tuic.DefaultConnectionReceiveWindow / 10
+ 		quicConfig.MaxConnectionReceiveWindow = tuic.DefaultConnectionReceiveWindow
+ 	}
++	capQUICReceiveWindowFields(&quicConfig.InitialStreamReceiveWindow, &quicConfig.MaxStreamReceiveWindow,
++		&quicConfig.InitialConnectionReceiveWindow, &quicConfig.MaxConnectionReceiveWindow)
+ 
+ 	outbound := &ShadowQuic{
+ 		Base: NewBase(BaseOption{
+diff --git a/adapter/outbound/tuic.go b/adapter/outbound/tuic.go
+index d2a8ab0..8de228b 100644
+--- a/adapter/outbound/tuic.go
++++ b/adapter/outbound/tuic.go
+@@ -216,6 +216,7 @@ func NewTuic(option TuicOption) (*Tuic, error) {
+ 		quicConfig.InitialConnectionReceiveWindow = tuic.DefaultConnectionReceiveWindow / 10
+ 		quicConfig.MaxConnectionReceiveWindow = tuic.DefaultConnectionReceiveWindow
+ 	}
++	capQUICReceiveWindows(quicConfig)
+ 
+ 	if len(option.Ip) > 0 {
+ 		addr = net.JoinHostPort(option.Ip, strconv.Itoa(option.Port))

@@ -27,12 +27,13 @@ kept wherever the source had them.
   client, XDRIVE, the modern-first REALITY hello policy, and the freedom outbound with its
   per-outbound sockopt and TLS-fragment transport.
 - [Rerowros/veles](https://github.com/Rerowros/veles) — GPL-3.0. Source of the graceful proxy
-  options, Chrome 155, XHTTP packet-up work and several REALITY fixes as adapted by ClashFest.
+  options, Chrome 155, XHTTP packet-up work, several REALITY fixes as adapted by ClashFest, and
+  the low-memory QUIC window policy in `core/0192`.
 - [getmikan/Citrus](https://github.com/getmikan/Citrus) — GPL-3.0. Origin of the chain/REALITY
   ideas, the XDRIVE/Mux.Cool code that ClashFest adapted, the adaptive relay copy in
   `core/0170` (via Rerowros/veles), the MMDB lifetime fix in `core/0180`, and the
-  FakeIP pool locking in `core/0190`; the OpenVPN datagram buffer fix in
-  `core/0113`.
+  FakeIP pool locking in `core/0190`, the OpenVPN datagram buffer fix in `core/0113`, and the
+  TUN, provider, TUIC and Hysteria2 Realm lifecycle fixes in `core/0191`.
 - [Nemu-x/SlothClash](https://github.com/Nemu-x/SlothClash) — GPL-3.0. Origin of the desync patch
   family (not included) and of the transfer diagnostics (ClashFest 0024–0025) included here.
 - [XTLS/Xray-core](https://github.com/XTLS/Xray-core) — MPL-2.0. The XDRIVE transport files carry
@@ -73,7 +74,7 @@ authoritative.
 
 Rain-core's RC audit is carried separately from the donor ports: `core/0050`,
 `core/0061`, `core/0071`, `core/0081`, `core/0090`–`0091`, `core/0100`, `core/0113`,
-`core/0120`, `core/0170`, `core/0180`, `core/0190`–`0191` and `rainclash/0020`,
+`core/0120`, `core/0170`, `core/0180`, `core/0190`–`0192` and `rainclash/0020`,
 `rainclash/0040`–`0041`, `rainclash/0050` and `rainclash/0080`. These patches repair Finalmask
 lifecycle/deadlines, XHTTP I/O and session validation, DNS cancellation and request scope,
 provider ownership, internal Site Lock routing, XDRIVE worker joins and close bounds, and

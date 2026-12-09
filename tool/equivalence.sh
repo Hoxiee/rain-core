@@ -22,6 +22,7 @@ additive=(
   core/0180-mmdb-lifecycle.patch
   core/0190-fakeip-state.patch
   core/0191-engine-lifecycle.patch
+  core/0192-low-memory-quic.patch
 )
 
 usage() {
