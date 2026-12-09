@@ -12,6 +12,8 @@ printf 'base\n' > "$target/value"
 printf 'logging enabled\n' > "$target/controller"
 git -C "$target" add value controller
 git -C "$target" -c user.name=fixture -c user.email=fixture@example.invalid commit -qm base
+base_commit=$(git -C "$target" rev-parse HEAD)
+printf 'MIHOMO_URL=https://example.invalid/mihomo.git\nMIHOMO_TAG=fixture\nMIHOMO_COMMIT=%s\n' "$base_commit" > "$tmp/series/base.env"
 printf 'first\n' > "$target/value"
 printf 'package fixture\n' > "$target/added.go"
 git -C "$target" add -N added.go
@@ -40,6 +42,11 @@ snapshot() {
   cat "$target/value"
 }
 original=$(snapshot)
+git -C "$target" -c user.name=fixture -c user.email=fixture@example.invalid commit -q --allow-empty -m foreign
+reject check "$target" --profile test
+"$manager" check "$target" --profile test --allow-base-mismatch >/dev/null || fail 'an explicit foreign base was rejected'
+git -C "$target" reset --hard -q "$base_commit"
+[ "$(snapshot)" = "$original" ] || fail 'base check mutated target'
 "$manager" check "$target" --profile test >/dev/null
 "$manager" check "$target" --profile cancellation >/dev/null
 [ "$(snapshot)" = "$original" ] || fail 'check mutated target'
@@ -66,6 +73,7 @@ rm "$target/added.go"
 printf 'ignored.go\n' > "$target/.gitignore"
 git -C "$target" add .gitignore
 git -C "$target" -c user.name=fixture -c user.email=fixture@example.invalid commit -qm ignore
+printf 'MIHOMO_URL=https://example.invalid/mihomo.git\nMIHOMO_TAG=fixture\nMIHOMO_COMMIT=%s\n' "$(git -C "$target" rev-parse HEAD)" > "$tmp/series/base.env"
 printf 'package fixture\n' > "$target/ignored.go"
 cat > "$tmp/series/patches/test/ignored.patch" <<'PATCH'
 diff --git a/ignored.go b/ignored.go

@@ -1,0 +1,254 @@
+Separate DNS cache answers by DNSSEC flags and by a validated ECS family
+
+Source: own composition hardening of xray/0121 and the inherited mihomo DNS cache (GPL-3.0).
+
+diff --git a/dns/dnssec_scope_test.go b/dns/dnssec_scope_test.go
+new file mode 100644
+index 0000000..ddc2b7f
+--- /dev/null
++++ b/dns/dnssec_scope_test.go
+@@ -0,0 +1,165 @@
++package dns
++
++import (
++	"context"
++	"net"
++	"net/netip"
++	"sync"
++	"testing"
++	"time"
++
++	D "github.com/miekg/dns"
++	"github.com/stretchr/testify/require"
++)
++
++// policyUpstream names the request's DNSSEC policy in its answer.
++type policyUpstream struct {
++	mu    sync.Mutex
++	calls int
++	gate  <-chan struct{}
++}
++
++func (u *policyUpstream) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) {
++	u.mu.Lock()
++	u.calls++
++	u.mu.Unlock()
++	if u.gate != nil {
++		select {
++		case <-u.gate:
++		case <-ctx.Done():
++			return nil, ctx.Err()
++		}
++	}
++	last := byte(1)
++	if opt := m.IsEdns0(); opt != nil && opt.Do() {
++		last += 2
++	}
++	if m.CheckingDisabled {
++		last += 4
++	}
++	return expiredAnswer(m, netip.AddrFrom4([4]byte{192, 0, 2, last})), nil
++}
++
++func (u *policyUpstream) Address() string  { return "fake://dnssec" }
++func (u *policyUpstream) ResetConnection() {}
++
++func (u *policyUpstream) count() int {
++	u.mu.Lock()
++	defer u.mu.Unlock()
++	return u.calls
++}
++
++func requirePolicyCalls(t *testing.T, upstream *policyUpstream, want int) {
++	t.Helper()
++	require.Eventually(t, func() bool { return upstream.count() >= want }, 2*time.Second, time.Millisecond)
++}
++
++func policyQuery(name string, do, cd bool) *D.Msg {
++	query := new(D.Msg)
++	query.SetQuestion(name, D.TypeA)
++	query.SetEdns0(1232, do)
++	query.CheckingDisabled = cd
++	return query
++}
++
++func TestCacheSeparatesDNSSECFlags(t *testing.T) {
++	upstream := &policyUpstream{}
++	r := NewResolverFromClient(upstream)
++
++	seen := map[netip.Addr]bool{}
++	for _, query := range []*D.Msg{
++		policyQuery("flags.example.", false, false),
++		policyQuery("flags.example.", true, false),
++		policyQuery("flags.example.", false, true),
++		policyQuery("flags.example.", true, true),
++	} {
++		ips := lookupIPs(t, r, query)
++		require.Len(t, ips, 1)
++		seen[ips[0]] = true
++	}
++	require.Len(t, seen, 4, "one DNSSEC policy's answer served another")
++	require.Equal(t, 4, upstream.count())
++
++	lookupIPs(t, r, policyQuery("flags.example.", true, false))
++	require.Equal(t, 4, upstream.count(), "an unchanged policy did not hit its cache entry")
++}
++
++func TestSingleflightSeparatesDNSSECFlags(t *testing.T) {
++	gate := make(chan struct{})
++	upstream := &policyUpstream{gate: gate}
++	r := NewResolverFromClient(upstream)
++
++	replies := make(chan []netip.Addr, 2)
++	for _, query := range []*D.Msg{
++		policyQuery("flight-flags.example.", false, false),
++		policyQuery("flight-flags.example.", true, false),
++	} {
++		go func(query *D.Msg) {
++			msg, err := r.ExchangeContext(context.Background(), query)
++			if err != nil {
++				replies <- nil
++				return
++			}
++			replies <- msgToIP(msg)
++		}(query)
++	}
++	requirePolicyCalls(t, upstream, 2)
++	close(gate)
++
++	seen := map[netip.Addr]bool{}
++	for range 2 {
++		ips := <-replies
++		require.Len(t, ips, 1)
++		seen[ips[0]] = true
++	}
++	require.Len(t, seen, 2, "concurrent DNSSEC policies shared one flight")
++}
++
++func TestStaleRefreshSeparatesDNSSECFlags(t *testing.T) {
++	gate := make(chan struct{})
++	upstream := &policyUpstream{gate: gate}
++	r := NewResolverFromClient(upstream)
++	r.serveExpiredClientTimeout = 5 * time.Millisecond
++
++	for _, query := range []*D.Msg{
++		policyQuery("stale-flags.example.", false, false),
++		policyQuery("stale-flags.example.", true, false),
++	} {
++		r.cache.SetWithExpire(cacheKey(query), expiredAnswer(query, staleIP), time.Now().Add(-time.Second))
++	}
++	t.Cleanup(func() { close(gate) })
++
++	lookupIPs(t, r, policyQuery("stale-flags.example.", false, false))
++	lookupIPs(t, r, policyQuery("stale-flags.example.", true, false))
++	requirePolicyCalls(t, upstream, 2)
++}
++
++// Family 1 arrives as a mapped IPv6 value; a family-2 address is not family 1.
++func TestECSKeyValidatesFamilyAndPrefix(t *testing.T) {
++	subnet := func(family uint16, netmask uint8, address net.IP) *D.Msg {
++		query := new(D.Msg)
++		query.SetQuestion("ecs-key.example.", D.TypeA)
++		query.SetEdns0(1232, false)
++		opt := query.IsEdns0()
++		opt.Option = append(opt.Option, &D.EDNS0_SUBNET{
++			Code: D.EDNS0SUBNET, Family: family, SourceNetmask: netmask, Address: address,
++		})
++		return query
++	}
++
++	a := subnet(1, 24, net.ParseIP("192.0.2.1").To16())
++	b := subnet(1, 24, net.ParseIP("192.0.2.99").To16())
++	c := subnet(1, 24, net.ParseIP("198.51.100.1").To16())
++	require.Equal(t, cacheKey(a), cacheKey(b), "one IPv4 /24 lost its mask")
++	require.NotEqual(t, cacheKey(a), cacheKey(c))
++
++	d := subnet(2, 128, net.ParseIP("::ffff:192.0.2.1"))
++	e := subnet(2, 128, net.ParseIP("::ffff:198.51.100.1"))
++	require.NotEqual(t, cacheKey(d), cacheKey(e), "two family-2 addresses shared a 128-bit prefix key")
++	require.NotEqual(t, cacheKey(d), cacheKey(a), "a family-2 address read as family 1")
++
++	f := subnet(1, 64, net.ParseIP("192.0.2.1").To16())
++	g := subnet(1, 64, net.ParseIP("198.51.100.1").To16())
++	require.NotEqual(t, cacheKey(f), cacheKey(g), "malformed subnets merged under one key")
++	require.NotEqual(t, cacheKey(subnet(1, 24, net.ParseIP("2001:db8::1"))), cacheKey(a))
++}
+diff --git a/dns/util.go b/dns/util.go
+index 765c162..3b4005e 100644
+--- a/dns/util.go
++++ b/dns/util.go
+@@ -45,29 +45,62 @@ func updateTTL(records []D.RR, ttl uint32) {
+ 	}
+ }
+ 
+-// cacheKey keys answers and in-flight queries by question and, when the client
+-// sent an EDNS Client Subnet option, that subnet: an upstream may tailor its
+-// answer to the subnet, so one subnet's answer must not serve another's query.
++// cacheKey keys answers and flights by the question, the DNSSEC flags and the
++// client subnet: an upstream may answer each policy or subnet differently.
+ func cacheKey(m *D.Msg) string {
+ 	key := m.Question[0].String()
++	if m.CheckingDisabled {
++		key += "\x00cd=1"
++	}
+ 	if opt := m.IsEdns0(); opt != nil {
++		if opt.Do() {
++			key += "\x00do=1"
++		}
+ 		for _, option := range opt.Option {
+ 			if subnet, ok := option.(*D.EDNS0_SUBNET); ok {
+-				addr, ok := netip.AddrFromSlice(subnet.Address)
+-				if !ok {
+-					return key + "\x00ecs=invalid"
+-				}
+-				prefix, err := addr.Unmap().Prefix(int(subnet.SourceNetmask))
+-				if err != nil {
+-					return key + "\x00ecs=invalid"
+-				}
+-				return key + "\x00ecs=" + prefix.String()
++				return key + ecsKey(subnet)
+ 			}
+ 		}
+ 	}
+ 	return key
+ }
+ 
++// ecsKey keys a subnet by its RFC 7871 family and validated mask; a malformed
++// option keeps its own key instead of merging with every other one.
++func ecsKey(subnet *D.EDNS0_SUBNET) string {
++	if subnet.Family == 0 && subnet.SourceNetmask == 0 {
++		return "" // no client subnet claimed
++	}
++	invalid := fmt.Sprintf("\x00ecs=invalid:%d/%d/%x", subnet.Family, subnet.SourceNetmask, subnet.Address)
++	addr, ok := netip.AddrFromSlice(subnet.Address)
++	if !ok {
++		return invalid
++	}
++	switch subnet.Family {
++	case 1:
++		// The wire form of family 1 is a mapped IPv6 value.
++		addr = addr.Unmap()
++		if !addr.Is4() {
++			return invalid
++		}
++	case 2:
++		if addr.Is4() {
++			return invalid
++		}
++	default:
++		return invalid
++	}
++	netmask := int(subnet.SourceNetmask)
++	if netmask > addr.BitLen() {
++		return invalid
++	}
++	prefix, err := addr.Prefix(netmask)
++	if err != nil {
++		return invalid
++	}
++	return fmt.Sprintf("\x00ecs=%d/%s", subnet.Family, prefix)
++}
++
+ // getMsgFromCache returns a cached dns message if it exists, otherwise returns nil.
+ // the returned msg is a copy of the original msg, so it can be modified without affecting the original msg.
+ func getMsgFromCache(c dnsCache, key string) (*D.Msg, time.Time, bool) {

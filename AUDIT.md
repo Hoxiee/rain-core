@@ -1,12 +1,14 @@
 # Composition audit of rain-core
 
 Baseline: rain-core `97c6d3ee76c83b50ecf9795d7aad5d1b15acc30f` on mihomo
-`0455d0d28c4526937380505153e65a843d8612e8` (`v1.19.34`). The current series has
+`0455d0d28c4526937380505153e65a843d8612e8` (`v1.19.34`). The audited series had
 148 patches, including `xray/0115` for caller-buffer ownership in pinned smux
-and `0116` for enrollment control-body bounds. The broad matrix below tested
-139 patches; focused `0116` acceptance is recorded separately below.
-An independent pass against `fce67462` reported RC-019..RC-028; that set is
-triaged and closed below. RC-001..RC-028 are fixed or answered with evidence.
+and `0116` for enrollment control-body bounds; the current series has 152.
+The broad matrix below tested 139 patches; focused `0116` acceptance is
+recorded separately below. An independent pass against `fce67462` reported
+RC-019..RC-028, and a later pass against the then-current `main` (still
+documented as `97c6d3e`) reported RC-029..RC-038; both sets are triaged and
+closed below. RC-001..RC-038 are fixed or answered with evidence.
 Evidence is bounded regression/build evidence, not an exhaustive audit of every
 donor patch, peer, or platform. No commit, push, deploy, or production rollout
 was made.
@@ -50,6 +52,41 @@ FlClash layer) ended in `series ok`. Pinned Xray 26.11.9 interop passed on the
 core profile: mux.cool (0.668s), Finalmask/XHTTP under race (59.696s) and the
 REALITY/Vision subset (2.891s). The recorded 42-build matrix below still
 covers the earlier 139-patch state.
+
+## Third pass (RC-029..RC-038)
+
+A second independent static pass reported ten IDs across the DNS listener,
+DNS request isolation, HTTP provider fallback, health-check admission and the
+patch manager. Four follow-up patches close them: `xray/0122` is core, so every
+profile carries it, and `rainclash/0035..0037` sit on top of the patches they
+harden. The donor patches and the earlier fixes keep their identity.
+
+| ID | Carried fix | Regression evidence |
+|---|---|---|
+| RC-029 | `rainclash/0035` | One `listener` owns each bound socket and its `dns.Server`; `Close` closes the socket before `ShutdownContext`, so the address is released even when `ActivateAndServe` never reached its serving state and `ShutdownContext` answers "server not started". `TestReCreateServerReleasesSocketsBeforeServing` gates both serve goroutines before activation, reloads, and requires both sockets closed, the same address bound again and the abandoned goroutines finished. |
+| RC-030 | `xray/0122` | `cacheKey` appends `cd=1` for a Checking Disabled request and `do=1` for a DNSSEC OK request, so an answer that carries DNSSEC records, or skips validation, is not served to a request with the other policy. `TestCacheSeparatesDNSSECFlags`, `TestSingleflightSeparatesDNSSECFlags`, `TestStaleRefreshSeparatesDNSSECFlags`. |
+| RC-031 | `rainclash/0036` | `HTTPVehicle.headerFor` gives the provider's headers to the main address only. A fallback is another origin by scheme, host and effective port; it gets no configured headers, including over an https to http downgrade. `TestHTTPVehicleDoesNotForwardHeadersToAnotherOrigin`, `TestHTTPVehicleKeepsHeadersOnOneOrigin`, `TestFallbackHeaderPolicyIsPerOrigin`. |
+| RC-032 | `rainclash/0036` | `logURL` prints scheme and host and a digest of the path when there is one, so a subscription token in the path is as private as one in the query while two endpoints of one host stay distinguishable. Every attempt, warning, final error and `lastUrl` uses it. `TestLogURLRedactsPathCredentials`, `TestLastURLRedactsPathCredentials`. |
+| RC-033 | `rainclash/0035` | A server is reused only for the same owner and while every listener is still serving (`Server.live`): a listener that returned on its own invalidates the address, and `serveOwned` reports a listener only after the owner tracked it. `TestReCreateServerRebuildsADeadListener` closes the datagram socket behind the server and requires the next reload to bind both again. |
+| RC-034 | `xray/0122` | `ecsKey` keys the RFC 7871 family with the prefix, validates the mask against that family, unmaps only family 1, and gives a malformed option its own key instead of a shared `ecs=invalid`. `TestECSKeyValidatesFamilyAndPrefix` covers mapped family-1 values, a family-2 128-bit prefix, a mask wider than its family and an address of the other family. |
+| RC-035 | `rainclash/0037` | The admission point is `admit`: the screen and suppression policy is read and the task is registered under the lock that `SetScreenOff` and `SetAutoHealthCheckSuppressed` take for writing. A check admitted before a change may finish; a change that has returned cannot be followed by a newly admitted check. `TestAdmissionIsSerializedWithPolicyChanges` holds the policy lock across an admission attempt and then sets suppression; `TestAdmissionRegistersOnlyAnAdmittedTask`; the existing `TestPingCycleStopsOnSuppressionAndScreenOff`. |
+| RC-036 | `tool/patch.sh`, `tool/patch_test.sh` | `verify_base` compares the target `HEAD` with `MIHOMO_COMMIT` from `base.env` before every `check`/`status`/`apply`/`revert`; `--allow-base-mismatch` is the explicit rebase mode. The fixture covers a foreign HEAD (rejected, target unchanged) and the explicit mode. |
+| RC-037 | `rainclash/0036` | `MaxFallbackURLs` caps the accepted mirrors at 8, so the per-attempt timeouts bound a read by 9 attempts, and `fallbackBudget` (2 minutes) bounds the read across all of them; a cancelled or expired budget stops the walk before the next address. `TestHTTPVehicleTotalBudgetBoundsTheRead`, `TestParseFallbackURLsCapsMirrors`. |
+| RC-038 | `rainclash/0035` | Reload no longer calls an unbounded `Shutdown` under `serverMu`: `listener.Close` closes the socket, asks `ShutdownContext` with `dnsShutdownTimeout` and waits for the serve goroutine under the same deadline. `TestReCreateServerReleasesSocketsBeforeServing` asserts the reload returns inside the bound with serve goroutines that never start. |
+
+Negative checks reproduce each defect against its fix: dropping the socket close
+from `listener.Close` fails the RC-029 test; making reuse ignore a dead listener
+fails RC-033; restoring the pre-`0122` `cacheKey` fails all three DNSSEC tests;
+admitting a check outside the policy lock fails RC-035; forwarding headers to a
+mirror fails RC-031; restoring the path in `logURL` fails RC-032. The `dns`,
+`component/resource`, `adapter/provider` and `rules/provider` tests passed under
+`-race` in a fresh rainclash tree, and `./dns` also passed in a fresh core tree.
+`go build ./...` and `go vet` of the changed packages passed on the same
+rainclash tree; `tool/patch.sh check` validated 112 core, 115 flclash and 152
+rainclash patches on a pristine `v1.19.34` clone; `tool/patch_test.sh` and
+`tool/provenance.py --check` passed. This closes the ten reported defects; it is
+not the 23-item completion checklist and does not extend the 42-build or interop
+matrices to 152 patches.
 
 ## Current verification (139 patches, wave 34)
 

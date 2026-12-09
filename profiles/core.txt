@@ -107,6 +107,7 @@ xray/0118-vision-serverhello-reassembly.patch
 xray/0119-xdrive-shutdown-bounds.patch
 xray/0120-vision-serverhello-records.patch
 xray/0121-dns-request-scope.patch
+xray/0122-dns-request-flags.patch
 diagnostics/0001-probe-error-details.patch
 diagnostics/0002-proxy-transfer-test.patch
 diagnostics/0003-proxy-transfer-export.patch

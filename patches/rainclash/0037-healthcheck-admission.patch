@@ -1,0 +1,169 @@
+Admit a health check under the policy lock
+
+Source: Rain Core health-check admission fix (GPL-3.0).
+
+diff --git a/adapter/provider/healthcheck.go b/adapter/provider/healthcheck.go
+index 3239360..f235a0f 100644
+--- a/adapter/provider/healthcheck.go
++++ b/adapter/provider/healthcheck.go
+@@ -398,6 +398,11 @@ func (hc *HealthCheck) pingCycleStopped() bool {
+ 	return screenOff() || autoHealthCheckSuppressed(hc.owner)
+ }
+ 
++// admitTask registers a slot only while the probe policy allows it.
++func (hc *HealthCheck) admitTask() bool {
++	return admit(hc.owner, hc.beginTask)
++}
++
+ // pingCycle runs one cycle's slots. A node another provider or group
+ // already schedules at url is left to it; a node checked by someone else
+ // (a manual test, a failed dial) less than half an interval ago is skipped
+@@ -463,16 +468,7 @@ func (hc *HealthCheck) pingCycle(url string, profile *pingconfig.Profile, rnd *r
+ 		case <-hc.ctx.Done():
+ 			return
+ 		}
+-		if hc.pingCycleStopped() {
+-			<-sem
+-			return
+-		}
+-		if !hc.beginTask() {
+-			<-sem
+-			return
+-		}
+-		if hc.pingCycleStopped() {
+-			hc.tasks.Done()
++		if !hc.admitTask() {
+ 			<-sem
+ 			return
+ 		}
+diff --git a/adapter/provider/healthcheck_admission_test.go b/adapter/provider/healthcheck_admission_test.go
+new file mode 100644
+index 0000000..a153347
+--- /dev/null
++++ b/adapter/provider/healthcheck_admission_test.go
+@@ -0,0 +1,66 @@
++package provider
++
++import (
++	"testing"
++	"time"
++)
++
++func resetProbePolicy(t *testing.T) {
++	t.Helper()
++	SetScreenOff(false)
++	SetAutoHealthCheckSuppressed(nil)
++	t.Cleanup(func() {
++		SetScreenOff(false)
++		SetAutoHealthCheckSuppressed(nil)
++	})
++}
++
++// A policy change cannot interleave with a slot being admitted.
++func TestAdmissionIsSerializedWithPolicyChanges(t *testing.T) {
++	resetProbePolicy(t)
++	hc := NewHealthCheck(nil, "https://admission.example", 1000, 300, false, nil)
++	hc.owner = "admission-provider"
++	defer hc.close()
++
++	screenMu.Lock()
++	hcSuppressed = map[string]struct{}{hc.owner: {}}
++	admitted := make(chan bool, 1)
++	go func() { admitted <- hc.admitTask() }()
++	select {
++	case ok := <-admitted:
++		screenMu.Unlock()
++		if ok {
++			hc.tasks.Done()
++		}
++		t.Fatal("a check was admitted while a policy change held the lock")
++	case <-time.After(50 * time.Millisecond):
++	}
++	screenMu.Unlock()
++	if ok := <-admitted; ok {
++		hc.tasks.Done()
++		t.Fatal("a check was admitted under a suppression set before it")
++	}
++}
++
++func TestAdmissionRegistersOnlyAnAdmittedTask(t *testing.T) {
++	resetProbePolicy(t)
++	hc := NewHealthCheck(nil, "https://admission.example", 1000, 300, false, nil)
++	hc.owner = "admission-provider"
++	defer hc.close()
++
++	SetAutoHealthCheckSuppressed([]string{hc.owner})
++	if hc.admitTask() {
++		t.Fatal("a suppressed provider admitted a check")
++	}
++
++	SetAutoHealthCheckSuppressed(nil)
++	if !hc.admitTask() {
++		t.Fatal("an unsuppressed provider refused a check")
++	}
++	hc.tasks.Done()
++
++	SetScreenOff(true)
++	if hc.admitTask() {
++		t.Fatal("a check was admitted with the screen off")
++	}
++}
+diff --git a/adapter/provider/patch.go b/adapter/provider/patch.go
+index bd680b2..48414d8 100644
+--- a/adapter/provider/patch.go
++++ b/adapter/provider/patch.go
+@@ -7,7 +7,8 @@ func (pp *proxySetProvider) GetSubscriptionInfo() *SubscriptionInfo {
+ }
+ 
+ var (
+-	screenMu     sync.Mutex
++	// screenMu guards the probe policy and the admission of a check.
++	screenMu     sync.RWMutex
+ 	screenIsOff  bool
+ 	hcSuppressed map[string]struct{}
+ 	screenWakeCh = make(chan struct{})
+@@ -32,8 +33,8 @@ func SetScreenOff(off bool) {
+ }
+ 
+ func screenOff() bool {
+-	screenMu.Lock()
+-	defer screenMu.Unlock()
++	screenMu.RLock()
++	defer screenMu.RUnlock()
+ 	return screenIsOff
+ }
+ 
+@@ -63,14 +64,29 @@ func SetAutoHealthCheckSuppressed(providers []string) {
+ }
+ 
+ func autoHealthCheckSuppressed(provider string) bool {
+-	screenMu.Lock()
+-	defer screenMu.Unlock()
++	screenMu.RLock()
++	defer screenMu.RUnlock()
+ 	_, suppressed := hcSuppressed[provider]
+ 	return suppressed
+ }
+ 
++// admit is the admission point of a check: the policy is read and the task is
++// registered under the same lock the setters write, so a change that has
++// returned cannot be followed by a newly admitted check.
++func admit(provider string, register func() bool) bool {
++	screenMu.RLock()
++	defer screenMu.RUnlock()
++	if screenIsOff {
++		return false
++	}
++	if _, suppressed := hcSuppressed[provider]; suppressed {
++		return false
++	}
++	return register()
++}
++
+ func screenWake() <-chan struct{} {
+-	screenMu.Lock()
+-	defer screenMu.Unlock()
++	screenMu.RLock()
++	defer screenMu.RUnlock()
+ 	return screenWakeCh
+ }

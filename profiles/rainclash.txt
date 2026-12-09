@@ -35,3 +35,6 @@ rainclash/0030-rejected-tracker-progress.patch
 rainclash/0032-egress-ownership.patch
 rainclash/0033-dns-listener-owner.patch
 rainclash/0034-healthcheck-slot-suppression.patch
+rainclash/0035-dns-listener-lifetime.patch
+rainclash/0036-fallback-urls-boundary.patch
+rainclash/0037-healthcheck-admission.patch

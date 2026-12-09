@@ -2,14 +2,18 @@
 # Apply, revert, and inspect a rain-core profile.
 #
 # Usage:
-#   tool/patch.sh <list|status|check|apply|revert> [target] [--target DIR] [--profile NAME]
+#   tool/patch.sh <list|status|check|apply|revert> [target] [--target DIR] [--profile NAME] [--allow-base-mismatch]
 #
 # The target is a mihomo git checkout. It defaults to $MIHOMO_DIR.
+# It must be at the base.env commit unless --allow-base-mismatch is given.
 # The profile defaults to $MIHOMO_PROFILE, then rainclash.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# shellcheck disable=SC1091
+. "$ROOT/base.env"
 profile=${MIHOMO_PROFILE:-rainclash}
+allow_base_mismatch=0
 
 die() {
   printf 'rain-core: %s\n' "$*" >&2
@@ -17,7 +21,7 @@ die() {
 }
 
 usage() {
-  sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 read_profile() {
@@ -59,6 +63,10 @@ while [ $# -gt 0 ]; do
       profile=$2
       shift 2
       ;;
+    --allow-base-mismatch)
+      allow_base_mismatch=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -91,10 +99,19 @@ needs_target() {
     die "target is not a git worktree: $target"
 }
 
+verify_base() {
+  [ "$allow_base_mismatch" -eq 1 ] && return 0
+  local head
+  head=$(git -C "$target" rev-parse HEAD) || die "cannot read the HEAD of $target"
+  [ "$head" = "$MIHOMO_COMMIT" ] ||
+    die "target is at $head, base.env pins $MIHOMO_COMMIT; rebase the series or pass --allow-base-mismatch"
+}
+
 prepare_series() {
   needs_target
   target=$(cd "$target" && pwd)
   [ -z "$(git -C "$target" rev-parse --show-prefix)" ] || die 'target must be the git worktree root'
+  verify_base
   scratch=$(mktemp -d)
   trap 'rm -rf "$scratch"' EXIT
   git -c advice.detachedHead=false clone --quiet --shared -- "$target" "$scratch/tree"

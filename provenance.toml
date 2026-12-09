@@ -220,7 +220,7 @@ source_claim = "Prizrak-Core 63de05b7 (GPL-3.0); fallback addresses for HTTP pro
 files = ["adapter/provider/parser.go", "adapter/provider/parser_fallback_test.go", "adapter/provider/provider.go", "component/resource/vehicle.go", "component/resource/vehicle_test.go", "docs/config.yaml", "rules/provider/parse.go", "rules/provider/parse_test.go", "rules/provider/provider.go"]
 imported_patch_revision = "97c6d3ee76c83b50ecf9795d7aad5d1b15acc30f"
 imported_patch_sha256 = "e2215c4ce55d6dc87356d6168b751e0eaee8fcfc454e7756f3349648fde608f1"
-own_fixes = []
+own_fixes = ["rainclash/0036-fallback-urls-boundary.patch"]
 
 [[patch]]
 path = "rainclash/0016-xhttp-h2-flow.patch"
@@ -310,7 +310,7 @@ source_claim = ""
 files = ["adapter/adapter.go", "adapter/outbound/base.go", "adapter/outbound/dns.go", "adapter/outbound/hysteria.go", "adapter/outbound/wireguard.go", "adapter/patch.go", "component/dialer/dialer.go", "component/dialer/options.go", "component/egress/domain.go", "component/http/http.go", "component/resolver/relay.go", "component/resolver/service.go", "component/resource/fetcher.go", "component/resource/vehicle.go", "component/updater/update_geo.go", "constant/adapters.go", "constant/metadata.go", "context/conn.go", "dns/resolver.go", "dns/server.go", "dns/service.go", "dns/system.go", "hub/route/common.go", "hub/route/connections.go", "hub/route/doh.go", "hub/route/server.go", "listener/inner/tcp.go", "listener/patch.go", "listener/sing/sing.go", "listener/sing_tun/dns.go", "transport/finalmask/xicmp/xicmp.go", "transport/hysteria/transport/client.go", "transport/shadowquic/dial.go", "transport/tuic/common/dial.go", "transport/xdrive/client.go", "tunnel/connection.go", "tunnel/dns_dialer.go", "tunnel/tunnel.go"]
 imported_patch_revision = ""
 imported_patch_sha256 = ""
-own_fixes = ["rainclash/0032-egress-ownership.patch", "rainclash/0033-dns-listener-owner.patch"]
+own_fixes = ["rainclash/0032-egress-ownership.patch", "rainclash/0033-dns-listener-owner.patch", "rainclash/0035-dns-listener-lifetime.patch"]
 
 [[patch]]
 path = "rainclash/0026-healthcheck-lifecycle.patch"
@@ -380,6 +380,33 @@ path = "rainclash/0034-healthcheck-slot-suppression.patch"
 sha256 = "63a939ff698c4638aae98ce57c2e17961ef7a59c48a5c65c7abb2c8ddec736db"
 source_claim = "Rain Core health-check scheduling fix (GPL-3.0)."
 files = ["adapter/provider/healthcheck.go", "adapter/provider/healthcheck_ping_test.go"]
+imported_patch_revision = ""
+imported_patch_sha256 = ""
+own_fixes = ["rainclash/0037-healthcheck-admission.patch"]
+
+[[patch]]
+path = "rainclash/0035-dns-listener-lifetime.patch"
+sha256 = "3300ff06de10d82b01463d1a80eedb79cd400ae1785c84d8df339cc6839f09cf"
+source_claim = "Rain Core DNS listener lifecycle fix (GPL-3.0)."
+files = ["dns/listener_lifetime_test.go", "dns/server.go"]
+imported_patch_revision = ""
+imported_patch_sha256 = ""
+own_fixes = []
+
+[[patch]]
+path = "rainclash/0036-fallback-urls-boundary.patch"
+sha256 = "d4cc8895167a6c73d16d36036d1db200844de4add67d3d96edf6c181d8977118"
+source_claim = "Rain Core fallback-urls trust-boundary fix (GPL-3.0)."
+files = ["adapter/provider/parser_fallback_test.go", "component/resource/vehicle.go", "component/resource/vehicle_test.go", "docs/config.yaml", "rules/provider/parse_test.go"]
+imported_patch_revision = ""
+imported_patch_sha256 = ""
+own_fixes = []
+
+[[patch]]
+path = "rainclash/0037-healthcheck-admission.patch"
+sha256 = "638260050d9170a2c93f2092860b70650417f607d04882aeca50acbb97a60d14"
+source_claim = "Rain Core health-check admission fix (GPL-3.0)."
+files = ["adapter/provider/healthcheck.go", "adapter/provider/healthcheck_admission_test.go", "adapter/provider/patch.go"]
 imported_patch_revision = ""
 imported_patch_sha256 = ""
 own_fixes = []
@@ -499,7 +526,7 @@ source_claim = "ClashFest core patch 0014 (GPL-3.0), ported to the core series."
 files = ["config/config.go", "dns/resolver.go", "dns/serve_expired_test.go", "hub/executor/executor.go"]
 imported_patch_revision = "97c6d3ee76c83b50ecf9795d7aad5d1b15acc30f"
 imported_patch_sha256 = "6ac9b597273301ca014179439f06c74eef4568fb88dba8f348eecc742ab4db0a"
-own_fixes = ["xray/0076-dns-stale-cancellation.patch", "xray/0121-dns-request-scope.patch"]
+own_fixes = ["xray/0076-dns-stale-cancellation.patch", "xray/0121-dns-request-scope.patch", "xray/0122-dns-request-flags.patch"]
 
 [[patch]]
 path = "xray/0023-reality-pq-browser-hellos.patch"
@@ -1361,6 +1388,15 @@ path = "xray/0121-dns-request-scope.patch"
 sha256 = "d66ee9f096eadea0dbe4c18537a22cb6a4d9e431e2bbc47a68883a2fed5d56cc"
 source_claim = "own composition hardening of inherited mihomo DNS caching; the ECS key follows Citrus at 648e4eb7 (GPL-3.0)."
 files = ["dns/request_scope_test.go", "dns/resolver.go", "dns/serve_expired_test.go", "dns/util.go"]
+imported_patch_revision = ""
+imported_patch_sha256 = ""
+own_fixes = []
+
+[[patch]]
+path = "xray/0122-dns-request-flags.patch"
+sha256 = "1f1220b693e1531963eedf2d1b5889b1c5785c278b62423dac6522bcb45bfa0b"
+source_claim = "own composition hardening of xray/0121 and the inherited mihomo DNS cache (GPL-3.0)."
+files = ["dns/dnssec_scope_test.go", "dns/util.go"]
 imported_patch_revision = ""
 imported_patch_sha256 = ""
 own_fixes = []
