@@ -354,6 +354,16 @@ own_fixes = []
 consolidated_from = []
 
 [[patch]]
+path = "core/0193-geo-cache-lifetime.patch"
+sha256 = "9e41b5f304d284ca097899adff255018d773c71e86d62477bfc01eac5bfcc9b6"
+source_claim = "own fix; measured with the Citrus-style load harness."
+files = ["component/geodata/utils.go", "component/geodata/verify_lifetime_test.go"]
+imported_patch_revision = ""
+imported_patch_sha256 = ""
+own_fixes = []
+consolidated_from = []
+
+[[patch]]
 path = "flclash/0010-host.patch"
 sha256 = "533f54c8b39d05eb8fbe92b65fadd0542a9406983dd4225bb0c88c7f5533bec0"
 source_claim = "consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json."

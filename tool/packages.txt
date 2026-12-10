@@ -36,3 +36,4 @@
 ./transport/vmess/
 ./transport/vless/vision/
 ./transport/tlsmirror/
+./component/geodata/

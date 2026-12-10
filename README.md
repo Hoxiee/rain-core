@@ -6,11 +6,12 @@ client for Android, Windows, macOS and Linux. It is a reviewable patch series th
 mihomo checkout into the proxy engine the application ships, adding client-side Xray compatibility
 (VLESS REALITY, Vision, XHTTP, mux.cool), diagnostics and RainClash host integration. The upstream
 tree stays unmodified and every behaviour is a component patch that can be rebased or deleted on
-its own. The active series is 43 patches: 37 consolidated from the historical 152-patch
+its own. The active series is 44 patches: 37 consolidated from the historical 152-patch
 development series (tag `series-152`), plus `core/0113` for OpenVPN datagram buffers,
 `core/0170` for adaptive relay buffers, `core/0180` for MMDB reader lifetime,
 `core/0190` for FakeIP pool state, `core/0191` for TUN, provider, TUIC and
-Hysteria2 Realm lifecycle and `core/0192` for low-memory QUIC windows;
+Hysteria2 Realm lifecycle, `core/0192` for low-memory QUIC windows and
+`core/0193` for GEO list lifetime;
 `consolidation.json` maps the 37 consolidated components back to their sources.
 
 | | |
@@ -275,6 +276,24 @@ The codec is unchanged. The per-frame write adds the deadline-aware turn (~25 ns
 path adds the bounded queue and the asynchronous End (~0.3 µs, five allocations per session, not
 per byte). No hot path gained an allocation.
 
+### Memory
+
+`core/0193` stops GEO verification from pinning the CN list and releases the
+decoded domain slice once a matcher has been built. Measured with
+[`core/cmd/mem_bench`](https://github.com/Hoxiee/RainClash/tree/dev/core/cmd/mem_bench)
+on the app's 668-proxy profile (`GEOSITE,category-ru`, `GEOIP,RU`, one mrs
+rule-provider), median of two runs:
+
+| Profile | Before RSS | After RSS | Live heap before -> after |
+|---|---:|---:|---:|
+| real, 668 proxies | 75.9 MiB | 56.4 MiB (-25.7%) | 19.1 -> 4.6 MiB |
+| `GEOSITE,cn` | 67.9 MiB | 51.0 MiB (-24.9%) | 16.8 -> 3.3 MiB |
+
+Idle RSS per connection and connection rate stay within the loopback noise;
+the patch changes cache lifetime, not the data path. The harness prints a
+Markdown table per run and supports `-profile-only` for load-footprint
+comparisons.
+
 ### RainClash layer
 
 The former `feat: support ReClash` commit is grouped by product area:
@@ -332,6 +351,9 @@ The former `feat: support ReClash` commit is grouped by product area:
 - **GEO database updates** — replacing the MMDB or ASN database closes the memory-mapped
   reader under an exclusive lock, so rule lookups wait for the new file instead of reading an
   unmapped buffer; concurrent GEO updates are skipped with `CompareAndSwap`.
+- **GEO list lifetime** — verification no longer pins the CN matcher and its decoded domains,
+  and a built geosite matcher releases the protobuf slice it was built from; a 668-proxy
+  profile drops about 15 MB of live heap.
 - **engine lifecycle** — a TUN stack whose start fails is torn down by the same close path,
   provider parser panics become load errors, TUIC stream accounting spans reconnects, and
   Hysteria2 Realm idle keep-alive connections close after 30 seconds.

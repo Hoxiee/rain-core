@@ -1,0 +1,104 @@
+GEO list lifetime: verification must not pin a list
+
+Source: own fix; measured with the Citrus-style load harness.
+
+diff --git a/component/geodata/utils.go b/component/geodata/utils.go
+--- a/component/geodata/utils.go
++++ b/component/geodata/utils.go
+@@ -54,6 +54,10 @@
+ 	switch name {
+ 	case C.GeositeName:
+ 		_, err := LoadGeoSiteMatcher("CN")
++		// Verification must not pin a whole list: the matcher and its decoded
++		// domains are dropped so a profile that never uses CN pays nothing.
++		loadGeoSiteMatcherSF.Forget("cn")
++		loadGeoSiteMatcherListSF.Forget("cn")
+ 		return err
+ 	case C.GeoipName:
+ 		_, err := LoadGeoIPMatcher("CN")
+@@ -134,11 +138,19 @@
+ 		matcher, err := router.NewDomainMatcher(domains)
+ 		mph：minimal perfect hash algorithm
+ 		*/
++		var matcher router.DomainMatcher
+ 		if geoSiteMatcher == "mph" {
+-			return router.NewMphMatcherGroup(domains)
++			matcher, err = router.NewMphMatcherGroup(domains)
+ 		} else {
+-			return router.NewSuccinctMatcherGroup(domains)
++			matcher, err = router.NewSuccinctMatcherGroup(domains)
+ 		}
++		if err == nil {
++			// The matcher owns what it needs; keeping the decoded protobuf
++			// slice alive doubles a large list's footprint. An attribute
++			// variant decodes again.
++			loadGeoSiteMatcherListSF.Forget(listName)
++		}
++		return matcher, err
+ 	})
+ 	if err != nil {
+ 		if !shared {
+diff --git a/component/geodata/verify_lifetime_test.go b/component/geodata/verify_lifetime_test.go
+new file mode 100644
+--- /dev/null
++++ b/component/geodata/verify_lifetime_test.go
+@@ -0,0 +1,59 @@
++package geodata
++
++import (
++	"errors"
++	"testing"
++
++	"github.com/metacubex/mihomo/component/geodata/router"
++	C "github.com/metacubex/mihomo/constant"
++)
++
++type countingLoader struct {
++	calls *int
++}
++
++func (l *countingLoader) LoadSiteByPath(string, string) ([]*router.Domain, error) {
++	*l.calls++
++	return []*router.Domain{{Type: router.Domain_Full, Value: "verify.example"}}, nil
++}
++
++func (l *countingLoader) LoadSiteByBytes([]byte, string) ([]*router.Domain, error) {
++	return nil, errors.New("not supported")
++}
++
++func (l *countingLoader) LoadIPByPath(string, string) ([]*router.CIDR, error) {
++	return nil, errors.New("not supported")
++}
++
++func (l *countingLoader) LoadIPByBytes([]byte, string) ([]*router.CIDR, error) {
++	return nil, errors.New("not supported")
++}
++
++func TestVerifyDoesNotPinGeoSite(t *testing.T) {
++	calls := 0
++	RegisterGeoDataLoaderImplementationCreator("verify-lifetime-test", func() LoaderImplementation {
++		return &countingLoader{calls: &calls}
++	})
++	SetLoader("verify-lifetime-test")
++	defer SetLoader("memconservative")
++	ClearGeoSiteCache()
++	defer ClearGeoSiteCache()
++
++	if err := Verify(C.GeositeName); err != nil {
++		t.Fatal(err)
++	}
++	if calls != 1 {
++		t.Fatalf("Verify loaded the list %d times, want 1", calls)
++	}
++
++	matcher, err := LoadGeoSiteMatcher("CN")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if calls != 2 {
++		t.Fatalf("Verify pinned the CN matcher: %d loads, want 2", calls)
++	}
++	if !matcher.ApplyDomain("verify.example") {
++		t.Fatal("the rebuilt matcher does not match its domain")
++	}
++}
