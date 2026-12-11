@@ -24,11 +24,14 @@ kept wherever the source had them.
   references.
 - [legiz-ru/Prizrak-Core](https://github.com/legiz-ru/Prizrak-Core) — GPL-3.0. Origin of the
   finalmask implementation, the compact xdns spelling, Firefox 156/160 fingerprints, the mux.cool
-  client, XDRIVE, the modern-first REALITY hello policy, and the freedom outbound with its
-  per-outbound sockopt and TLS-fragment transport.
+  client, XDRIVE, the modern-first REALITY hello policy, the XHTTP HTTP/2 flow governor in
+  `core/0073`, and the freedom outbound with its per-outbound sockopt and TLS-fragment transport.
+- [Medium1992/mihomo-proxy-ros](https://github.com/Medium1992/mihomo-proxy-ros) — GPL-3.0. XHTTP
+  dial coalescing in `core/0073`.
 - [Rerowros/veles](https://github.com/Rerowros/veles) — GPL-3.0. Source of the graceful proxy
-  options, Chrome 155, XHTTP packet-up work, several REALITY fixes as adapted by ClashFest, and
-  the low-memory QUIC window policy in `core/0192`.
+  options, Chrome 155, XHTTP packet-up work, several REALITY fixes as adapted by ClashFest, the
+  packet-up write-slot/response-window split and low-memory XHTTP bounds in `core/0072`, and the
+  low-memory QUIC window policy in `core/0192`.
 - [getmikan/Citrus](https://github.com/getmikan/Citrus) — GPL-3.0. Origin of the chain/REALITY
   ideas, the XDRIVE/Mux.Cool code that ClashFest adapted, the adaptive relay copy in
   `core/0170` (via Rerowros/veles), the MMDB lifetime fix in `core/0180`, and the

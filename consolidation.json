@@ -3328,11 +3328,11 @@
       ]
     },
     {
-      "target": "rainclash/0070-xhttp-extensions.patch",
+      "target": "core/0073-xhttp-extensions.patch",
       "sha256": "95fe813b9403796e55a97cc03dd80fc6979e23db2125cf586a46c967dec8f846",
       "components": [
         {
-          "path": "rainclash/0070-xhttp-extensions.patch",
+          "path": "core/0073-xhttp-extensions.patch",
           "sha256": "95fe813b9403796e55a97cc03dd80fc6979e23db2125cf586a46c967dec8f846",
           "source_claim": "consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.",
           "files": [

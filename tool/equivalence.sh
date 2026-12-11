@@ -24,6 +24,17 @@ additive=(
   core/0191-engine-lifecycle.patch
   core/0192-low-memory-quic.patch
   core/0193-geo-cache-lifetime.patch
+  core/0072-xhttp-throughput.patch
+)
+
+# core/0073 moved from the RainClash layer. The historical core and flclash
+# trees did not contain it; the historical rainclash tree did, through the
+# components listed below.
+moved_to_core=(core/0073-xhttp-extensions.patch)
+moved_components=(
+  rainclash/0016-xhttp-h2-flow.patch
+  rainclash/0019-xhttp-session-bounds.patch
+  xray/0065-xhttp-dial-coalescing.patch
 )
 
 usage() {
@@ -64,11 +75,24 @@ for profile in "${profiles[@]}"; do
   }
   "$work/historical/tool/patch.sh" apply "$target" --profile "$profile" >/dev/null
   historical=$(git -C "$target" add -A && git -C "$target" write-tree)
+  historical_patches=$("$work/historical/tool/patch.sh" list --profile "$profile")
   git -C "$target" reset -q --hard HEAD && git -C "$target" clean -qfd
   "$ROOT/tool/patch.sh" apply "$target" --profile "$profile" >/dev/null
-  for ((i = ${#additive[@]} - 1; i >= 0; i--)); do
-    patch=${additive[i]}
-    if "$ROOT/tool/patch.sh" list --profile "$profile" | grep -qxF "$patch"; then
+  reverse=("${additive[@]}")
+  historical_has_moved=0
+  for component in "${moved_components[@]}"; do
+    if grep -qxF "$component" <<<"$historical_patches"; then
+      historical_has_moved=1
+      break
+    fi
+  done
+  if [ "$historical_has_moved" -eq 0 ]; then
+    reverse+=("${moved_to_core[@]}")
+  fi
+  current_patches=$("$ROOT/tool/patch.sh" list --profile "$profile")
+  for ((i = ${#reverse[@]} - 1; i >= 0; i--)); do
+    patch=${reverse[i]}
+    if grep -qxF "$patch" <<<"$current_patches"; then
       git -C "$target" apply -R "$ROOT/patches/$patch"
     fi
   done

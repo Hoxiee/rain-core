@@ -21,6 +21,11 @@ SOURCES = [
 ]
 FIXES = {}
 
+# A patch moved between layers keeps the provenance of its old path.
+RENAMED = {
+    'core/0073-xhttp-extensions.patch': 'rainclash/0070-xhttp-extensions.patch',
+}
+
 
 def facts(path):
     data = path.read_bytes()
@@ -66,11 +71,12 @@ def write_manifest(path):
         lines += ['[[comparison_source]]', f'id = "{name}"', f'repository = "https://github.com/{repo}"', f'commit = "{revision}"', '']
     for patch in sorted((ROOT / 'patches').rglob('*.patch')):
         record = facts(patch)
-        old = previous.get(record['path'], {})
+        origin_path = RENAMED.get(record['path'], record['path'])
+        old = previous.get(record['path'], previous.get(origin_path, {}))
         revision = old.get('imported_patch_revision', '')
         origin_hash = old.get('imported_patch_sha256', '')
         if not origin_hash:
-            original = subprocess.run(['git', 'show', f'{AUDITED_REVISION}:patches/{record["path"]}'], cwd=ROOT, capture_output=True)
+            original = subprocess.run(['git', 'show', f'{AUDITED_REVISION}:patches/{origin_path}'], cwd=ROOT, capture_output=True)
             if original.returncode == 0:
                 revision = AUDITED_REVISION
                 origin_hash = hashlib.sha256(original.stdout).hexdigest()

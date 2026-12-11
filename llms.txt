@@ -12,7 +12,8 @@
 - Layers: `core` (Xray compatibility and diagnostics), `flclash` (FlClash host integration),
   `rainclash` (RainClash product logic).
 - Features: VLESS REALITY with ML-DSA-65 and ML-KEM, Vision, XHTTP, mux.cool, Xray share-link
-  fields, fallback URLs, ping-config, site lock, policy and dial hooks.
+  fields, fallback URLs, ping-config, site lock, policy and dial hooks. XHTTP packet-up uses
+  eight write slots and a 24-seq response window; low-memory builds cap the H3 and upload buffers.
 - Update cadence: a new upstream mihomo tag is rebased, tested and released within 1–3 days.
 - Versioning: `v<MIHOMO_TAG>-rain.<N>`; see git tags and GitHub Releases.
 - Releases: a `v<MIHOMO_TAG>-rain.<N>` tag publishes neutral `core` binaries for any client,

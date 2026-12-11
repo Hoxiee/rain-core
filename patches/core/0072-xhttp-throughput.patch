@@ -1,0 +1,603 @@
+XHTTP upload throughput: write slots, response window and low-memory bounds
+
+Source: ported from Rerowros/veles 02c91175365c94b1758649598413473132e27c6c (GPL-3.0) transport/xhttp/client.go and low_memory.go, adapted to rain-core lifecycle gates and response ordering; its direct Conn and H2 MaxConnsPerHost change are not taken.
+
+diff --git a/transport/xhttp/client.go b/transport/xhttp/client.go
+index 20e4c07..be2cf98 100644
+--- a/transport/xhttp/client.go
++++ b/transport/xhttp/client.go
+@@ -40,32 +40,46 @@ type DialQUICFunc func(ctx context.Context, cfg *quic.Config) (*quic.Conn, error
+ 
+ type TransportMaker func() http.RoundTripper
+ 
+-// packetUpMaxInFlight is how many packet-up upload requests of one session may
+-// wait for their response at the same time (ClashFest patch 0038, after
+-// Rerowros/veles P5/P8).
++// packetUpMaxInFlight is how many packet-up request bodies of one session may
++// be on the wire at the same time (Rerowros/veles P5, after ClashFest 0038).
+ //
+ // Vanilla sent one upload request and waited for its response before the next,
+ // so a session uploaded at most sc-max-each-post-bytes per round trip, however
+-// fast the link. Xray's client does not wait for the responses: it
+-// starts a request every sc-min-posts-interval-ms and the server puts the
+-// requests back in order by seq. Here a request starts once the headers of the
+-// previous one are written (so the server sees the seqs in order), and the
+-// request with seq N starts only after the one with seq N-packetUpMaxInFlight
+-// has its response: at most packetUpMaxInFlight are unanswered, all within a
+-// window of that many seqs. Their bodies go out side by side, which matters
+-// behind a reverse proxy or CDN that gives each request a small flow-control
+-// window. A server answers an upload once it has queued it, so it never holds
+-// more than packetUpMaxInFlight-1 uploads out of order, below every server's default
+-// sc-max-buffered-posts (30 in Xray, mihomo and Citrus; Xray fails a session
+-// with more than that many out of order, Citrus answers 503 to more uploads in
+-// progress than that before the client has authenticated).
++// fast the link. Xray's client does not wait for the responses: it starts a
++// request every sc-min-posts-interval-ms and the server puts the requests back
++// in order by seq. Here a request starts once the headers of the previous one
++// are written (so the server sees the seqs in order); its write slot is
++// released when the request has left for the wire, not when the server answers.
++// The answer is paced by the server and the round trip, so waiting for it here
++// would cap the upload at one write per round trip as well.
++//
++// packetUpMaxUnacked is the separate response-gated window: the request with
++// seq N starts only after the one with seq N-packetUpMaxUnacked has its
++// response. That bounds the server's out-of-order reassembly buffer, below
++// every server's default sc-max-buffered-posts (30 in Xray, mihomo and Citrus;
++// Xray fails a session with more than that many out of order, Citrus answers
++// 503 to more uploads in progress than that before the client has
++// authenticated). The write slots bound memory held before the wire; the
++// response window bounds memory held by the server and the tail of the stream.
+ //
+ // The interval paces the requests, not the writes, as in Xray: data that comes
+ // after a pause goes out at once instead of after sc-min-posts-interval-ms.
+ // With `alpn: [http/1.1]` every unanswered request would hold a connection
+-// (and a TLS or REALITY handshake) of its own, so packet-up keeps waiting for
+-// each response there, as Citrus does.
+-var packetUpMaxInFlight = 8
++// (and a TLS or REALITY handshake) of its own, so packet-up stays sequential
++// there, as Citrus does.
++var (
++	packetUpMaxInFlight = 8
++	packetUpMaxUnacked  = 24
++)
++
++// packetUpMaxInFlightLimit keeps any configured value well below the default
++// sc-max-buffered-posts (30) of Xray and mihomo servers.
++const packetUpMaxInFlightLimit = 8
++
++// packetUpRequestTimeout bounds one upload request. Without it a request that
++// never answers holds its slot of the response window forever, and Write blocks
++// after the other slots fill.
++const packetUpRequestTimeout = 120 * time.Second
+ 
+ type PacketUpWriter struct {
+ 	ctx                  context.Context
+@@ -83,22 +97,43 @@ type PacketUpWriter struct {
+ 	flushErr             error
+ 	lastSend             time.Time // when the last request started (0038)
+ 
+-	// unanswered is the seq window (0038): the request with seq N holds
+-	// unanswered[N%len] until its response, so seq N+len waits for it.
+-	closing    atomic.Bool
+-	closeOnce  sync.Once
+-	closeErr   error
+-	uploads    sync.WaitGroup
+-	unanswered []chan struct{}
++	// inFlight is one token per request body not yet written to the connection.
++	// unacked is the response window: the request with seq N holds
++	// unacked[N%len] until its response, so seq N+len waits for it.
++	closing   atomic.Bool
++	closeOnce sync.Once
++	closeErr  error
++	uploads   sync.WaitGroup
++	inFlight  chan struct{}
++	unacked   []chan struct{}
+ }
+ 
+ func newPacketUpWriter(parent context.Context, cfg *Config, scMaxEachPostBytes int, scMinPostsIntervalMs Range,
+ 	sessionID string, transport http.RoundTripper) *PacketUpWriter {
+-	ctx, cancel := context.WithCancelCause(parent)
+-	maxInFlight := packetUpMaxInFlight
+-	if maxInFlight < 1 || isHTTP1Transport(transport) {
++	return newPacketUpWriterWithWindow(parent, cfg, scMaxEachPostBytes, scMinPostsIntervalMs,
++		sessionID, transport, packetUpMaxInFlight, packetUpMaxUnacked)
++}
++
++func newPacketUpWriterWithWindow(parent context.Context, cfg *Config, scMaxEachPostBytes int, scMinPostsIntervalMs Range,
++	sessionID string, transport http.RoundTripper, maxInFlight, maxUnacked int) *PacketUpWriter {
++	if maxInFlight < 1 {
+ 		maxInFlight = 1
+ 	}
++	if maxInFlight > packetUpMaxInFlightLimit {
++		maxInFlight = packetUpMaxInFlightLimit
++	}
++	if maxUnacked < 1 {
++		maxUnacked = 1
++	}
++	if maxUnacked > packetUpMaxUnacked {
++		maxUnacked = packetUpMaxUnacked
++	}
++	if isHTTP1Transport(transport) {
++		// Every unanswered request would hold a connection (and a TLS or
++		// REALITY handshake) of its own; keep the HTTP/1.1 mode sequential.
++		maxInFlight, maxUnacked = 1, 1
++	}
++	ctx, cancel := context.WithCancelCause(parent)
+ 	writer := &PacketUpWriter{
+ 		ctx:                  ctx,
+ 		cancel:               cancel,
+@@ -107,10 +142,11 @@ func newPacketUpWriter(parent context.Context, cfg *Config, scMaxEachPostBytes i
+ 		scMinPostsIntervalMs: scMinPostsIntervalMs,
+ 		sessionID:            sessionID,
+ 		transport:            transport,
+-		unanswered:           make([]chan struct{}, maxInFlight),
++		inFlight:             make(chan struct{}, maxInFlight),
++		unacked:              make([]chan struct{}, maxUnacked),
+ 	}
+-	for i := range writer.unanswered {
+-		writer.unanswered[i] = make(chan struct{}, 1)
++	for i := range writer.unacked {
++		writer.unacked[i] = make(chan struct{}, 1)
+ 	}
+ 	writer.writeCond = sync.Cond{L: &writer.writeMu}
+ 	contextutils.AfterFunc(ctx, func() {
+@@ -207,19 +243,33 @@ func (c *PacketUpWriter) flushLocked() {
+ }
+ 
+ // send starts the upload request for b and returns once its headers are
+-// written, without waiting for the body or the response. It first waits for
+-// the response of the request packetUpMaxInFlight seqs back. The caller holds
+-// writeMu, so the seqs go out in order.
++// written, without waiting for the body or the response. The caller holds
++// writeMu, so the seqs go out in order. It blocks while maxInFlight request
++// bodies are not yet written and while all slots of the response window are
++// waiting for an answer.
+ func (c *PacketUpWriter) send(b []byte) error {
+-	slot := c.unanswered[c.seq%uint64(len(c.unanswered))]
++	seq := c.seq
++	c.seq++
++
++	// The slot of seq N is reused by seq N+len(unacked): the server sees at
++	// most len(unacked) unanswered segments.
++	slot := c.unacked[int(seq%uint64(len(c.unacked)))]
+ 	select {
+ 	case slot <- struct{}{}:
+ 	case <-c.ctx.Done():
+ 		return context.Cause(c.ctx)
+ 	}
+ 
+-	req, err := c.newRequest(b)
++	select {
++	case c.inFlight <- struct{}{}:
++	case <-c.ctx.Done():
++		<-slot
++		return context.Cause(c.ctx)
++	}
++
++	req, err := c.newRequest(b, strconv.FormatUint(seq, 10))
+ 	if err != nil {
++		<-c.inFlight
+ 		<-slot
+ 		return err
+ 	}
+@@ -227,16 +277,27 @@ func (c *PacketUpWriter) send(b []byte) error {
+ 	started := make(chan struct{})
+ 	var startedOnce sync.Once
+ 	markStarted := func() { startedOnce.Do(func() { close(started) }) }
+-	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
++	// The write slot is freed once the request has left for the wire, not when
++	// the server answers: the answer is paced by the server's interval and the
++	// round trip, not by how fast the client can write.
++	var writeOnce sync.Once
++	written := func() { writeOnce.Do(func() { <-c.inFlight }) }
++	reqCtx, reqCancel := context.WithTimeout(req.Context(), packetUpRequestTimeout)
++	req = req.WithContext(httptrace.WithClientTrace(reqCtx, &httptrace.ClientTrace{
+ 		WroteHeaders: markStarted,
+-		WroteRequest: func(httptrace.WroteRequestInfo) { markStarted() },
++		WroteRequest: func(httptrace.WroteRequestInfo) {
++			markStarted()
++			written()
++		},
+ 	}))
+ 
+ 	c.uploads.Add(1)
+ 	go func() {
+ 		defer c.uploads.Done()
++		defer reqCancel()
++		defer written() // a request that failed before it was written still frees the slot
+ 		defer func() { <-slot }()
+-		defer markStarted() // a request that failed before it was written
++		defer markStarted()
+ 		if err := c.roundTrip(req); err != nil {
+ 			// A lost upload breaks the stream: fail the next Write, as the
+ 			// failed request did before, and abort the other requests.
+@@ -246,8 +307,8 @@ func (c *PacketUpWriter) send(b []byte) error {
+ 
+ 	// The next request starts once this one's headers are on the wire, so the
+ 	// requests reach the server in seq order. A request that never gets that
+-	// far ends when the writer's context is canceled (Close, or another
+-	// request failing).
++	// far ends when the writer's context is canceled (Close, another request
++	// failing, or the per-request timeout).
+ 	select {
+ 	case <-started:
+ 	case <-c.ctx.Done():
+@@ -259,7 +320,7 @@ func (c *PacketUpWriter) send(b []byte) error {
+ 	return nil
+ }
+ 
+-func (c *PacketUpWriter) newRequest(b []byte) (*http.Request, error) {
++func (c *PacketUpWriter) newRequest(b []byte, seqStr string) (*http.Request, error) {
+ 	u := url.URL{
+ 		Scheme: "https",
+ 		Host:   c.cfg.Host,
+@@ -271,9 +332,6 @@ func (c *PacketUpWriter) newRequest(b []byte) (*http.Request, error) {
+ 		return nil, err
+ 	}
+ 
+-	seqStr := strconv.FormatUint(c.seq, 10)
+-	c.seq++
+-
+ 	if err := c.cfg.FillPacketRequest(req, c.sessionID, seqStr, b); err != nil {
+ 		return nil, err
+ 	}
+@@ -379,12 +437,14 @@ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFun
+ 		if keepAlivePeriod < 0 {
+ 			keepAlivePeriod = 0
+ 		}
++		quicCfg := &quic.Config{
++			MaxIncomingStreams: -1, // don't allow the server to create bidirectional streams
++			KeepAlivePeriod:    keepAlivePeriod,
++			MaxIdleTimeout:     ConnIdleTimeout,
++		}
++		capH3QUICConfig(quicCfg)
+ 		return &http3.Transport{
+-			QUICConfig: &quic.Config{
+-				MaxIncomingStreams: -1, // don't allow the server to create bidirectional streams
+-				KeepAlivePeriod:    keepAlivePeriod,
+-				MaxIdleTimeout:     ConnIdleTimeout,
+-			},
++			QUICConfig: quicCfg,
+ 			Dial: func(ctx context.Context, addr string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
+ 				return dialQUIC(ctx, cfg)
+ 			},
+@@ -886,7 +946,9 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
+ 		return nil, err
+ 	}
+ 
+-	conn.writer = newPacketUpWriter(c.ctx, c.cfg, c.scMaxEachPostBytes.Rand(), c.scMinPostsIntervalMs, sessionID, uploadTransport)
++	postBytes, maxInFlight, maxUnacked := packetUpLimits(c.scMaxEachPostBytes.Rand(), packetUpMaxInFlight)
++	conn.writer = newPacketUpWriterWithWindow(c.ctx, c.cfg, postBytes, c.scMinPostsIntervalMs,
++		sessionID, uploadTransport, maxInFlight, maxUnacked)
+ 	conn.reader = wrc
+ 	conn.onClose = func() {
+ 		// uploadTransport already closed by writer
+diff --git a/transport/xhttp/low_memory.go b/transport/xhttp/low_memory.go
+new file mode 100644
+index 0000000..b569cb4
+--- /dev/null
++++ b/transport/xhttp/low_memory.go
+@@ -0,0 +1,61 @@
++package xhttp
++
++import (
++	"github.com/metacubex/mihomo/constant/features"
++
++	"github.com/metacubex/quic-go"
++)
++
++// In with_low_memory builds (iOS Network Extension ~50 MB jetsam limit and
++// 128 MB RAM routers), cap XHTTP HTTP/3 QUIC receive windows to the same
++// 2 MiB / 4 MiB ceiling as the other QUIC transports, and bound packet-up
++// upload buffering to an adaptive ~1 MiB per-session byte budget
++// (clamp(1 MiB / postBytes, 4, 24)) with scMaxEachPostBytes capped at 256 KiB.
++const (
++	lowMemoryH3InitialStreamWindow     = 512 << 10
++	lowMemoryH3MaxStreamWindow         = 2 << 20
++	lowMemoryH3InitialConnectionWindow = 1 << 20
++	lowMemoryH3MaxConnectionWindow     = 4 << 20
++
++	lowMemoryPacketUpMaxEachPostBytes = 256 << 10
++	lowMemoryPacketUpMaxInFlight      = 2
++	lowMemoryPacketUpMaxUnackedBytes  = 1 << 20
++	lowMemoryPacketUpMinUnacked       = 4
++)
++
++func capH3QUICConfig(cfg *quic.Config) {
++	if !features.WithLowMemory || cfg == nil {
++		return
++	}
++	cfg.InitialStreamReceiveWindow = lowMemoryH3InitialStreamWindow
++	cfg.MaxStreamReceiveWindow = lowMemoryH3MaxStreamWindow
++	cfg.InitialConnectionReceiveWindow = lowMemoryH3InitialConnectionWindow
++	cfg.MaxConnectionReceiveWindow = lowMemoryH3MaxConnectionWindow
++}
++
++func packetUpLimits(postBytes, maxInFlight int) (cappedPostBytes, cappedInFlight, maxUnacked int) {
++	return packetUpLimitsFor(features.WithLowMemory, postBytes, maxInFlight)
++}
++
++func packetUpLimitsFor(lowMem bool, postBytes, maxInFlight int) (cappedPostBytes, cappedInFlight, maxUnacked int) {
++	if !lowMem {
++		return postBytes, maxInFlight, packetUpMaxUnacked
++	}
++	if postBytes > lowMemoryPacketUpMaxEachPostBytes {
++		postBytes = lowMemoryPacketUpMaxEachPostBytes
++	}
++	if maxInFlight > lowMemoryPacketUpMaxInFlight {
++		maxInFlight = lowMemoryPacketUpMaxInFlight
++	}
++	maxUnacked = lowMemoryPacketUpMinUnacked
++	if postBytes > 0 {
++		maxUnacked = lowMemoryPacketUpMaxUnackedBytes / postBytes
++		if maxUnacked < lowMemoryPacketUpMinUnacked {
++			maxUnacked = lowMemoryPacketUpMinUnacked
++		}
++		if maxUnacked > packetUpMaxUnacked {
++			maxUnacked = packetUpMaxUnacked
++		}
++	}
++	return postBytes, maxInFlight, maxUnacked
++}
+diff --git a/transport/xhttp/low_memory_build_test.go b/transport/xhttp/low_memory_build_test.go
+new file mode 100644
+index 0000000..6794f77
+--- /dev/null
++++ b/transport/xhttp/low_memory_build_test.go
+@@ -0,0 +1,22 @@
++//go:build with_low_memory
++
++package xhttp
++
++import (
++	"testing"
++
++	"github.com/metacubex/quic-go"
++)
++
++func TestCapH3QUICConfigLowMemory(t *testing.T) {
++	cfg := quic.Config{}
++	capH3QUICConfig(&cfg)
++	if cfg.InitialStreamReceiveWindow != lowMemoryH3InitialStreamWindow ||
++		cfg.MaxStreamReceiveWindow != lowMemoryH3MaxStreamWindow ||
++		cfg.InitialConnectionReceiveWindow != lowMemoryH3InitialConnectionWindow ||
++		cfg.MaxConnectionReceiveWindow != lowMemoryH3MaxConnectionWindow {
++		t.Fatalf("got %d/%d/%d/%d, want the low-memory ceiling",
++			cfg.InitialStreamReceiveWindow, cfg.MaxStreamReceiveWindow,
++			cfg.InitialConnectionReceiveWindow, cfg.MaxConnectionReceiveWindow)
++	}
++}
+diff --git a/transport/xhttp/low_memory_test.go b/transport/xhttp/low_memory_test.go
+new file mode 100644
+index 0000000..6c6f583
+--- /dev/null
++++ b/transport/xhttp/low_memory_test.go
+@@ -0,0 +1,29 @@
++package xhttp
++
++import "testing"
++
++func TestPacketUpLimits(t *testing.T) {
++	cases := []struct {
++		name           string
++		lowMem         bool
++		postBytes      int
++		inFlight       int
++		wantPostBytes  int
++		wantInFlight   int
++		wantMaxUnacked int
++	}{
++		{"standard keeps configured", false, 1 << 20, 8, 1 << 20, 8, packetUpMaxUnacked},
++		{"low memory caps post and slots", true, 1 << 20, 8, lowMemoryPacketUpMaxEachPostBytes, lowMemoryPacketUpMaxInFlight, 4},
++		{"low memory 64 KiB fits 16 seqs", true, 64 << 10, 8, 64 << 10, lowMemoryPacketUpMaxInFlight, 16},
++		{"low memory floor", true, 0, 1, 0, 1, lowMemoryPacketUpMinUnacked},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			postBytes, inFlight, maxUnacked := packetUpLimitsFor(tc.lowMem, tc.postBytes, tc.inFlight)
++			if postBytes != tc.wantPostBytes || inFlight != tc.wantInFlight || maxUnacked != tc.wantMaxUnacked {
++				t.Fatalf("got %d/%d/%d, want %d/%d/%d", postBytes, inFlight, maxUnacked,
++					tc.wantPostBytes, tc.wantInFlight, tc.wantMaxUnacked)
++			}
++		})
++	}
++}
+diff --git a/transport/xhttp/packet_up_pipelining_test.go b/transport/xhttp/packet_up_pipelining_test.go
+index dea0732..5c96e97 100644
+--- a/transport/xhttp/packet_up_pipelining_test.go
++++ b/transport/xhttp/packet_up_pipelining_test.go
+@@ -196,13 +196,22 @@ func pipeCases() []pipeCase {
+ }
+ 
+ // newPipeWriter returns a writer to addr over HTTP/2 without TLS (alpn nil) or
+-// HTTP/1.1, with up to maxInFlight requests waiting for a response.
++// HTTP/1.1. maxInFlight bounds the request bodies on the wire; the response
++// window is at least the production 8-seq minimum so a one-slot writer still
++// exercises the write-gated path.
+ func newPipeWriter(t *testing.T, cfg *Config, addr string, alpn []string, maxEachPostBytes int, interval Range,
+ 	maxInFlight int) *PacketUpWriter {
+ 	t.Helper()
+-	prev := packetUpMaxInFlight
+-	packetUpMaxInFlight = maxInFlight
+-	defer func() { packetUpMaxInFlight = prev }()
++	maxUnacked := maxInFlight
++	if maxUnacked < packetUpMaxInFlight {
++		maxUnacked = packetUpMaxInFlight
++	}
++	return newPipeWriterWindow(t, cfg, addr, alpn, maxEachPostBytes, interval, maxInFlight, maxUnacked)
++}
++
++func newPipeWriterWindow(t *testing.T, cfg *Config, addr string, alpn []string, maxEachPostBytes int, interval Range,
++	maxInFlight, maxUnacked int) *PacketUpWriter {
++	t.Helper()
+ 	transport := NewTransport(
+ 		func(ctx context.Context) (net.Conn, error) {
+ 			var d net.Dialer
+@@ -210,7 +219,8 @@ func newPipeWriter(t *testing.T, cfg *Config, addr string, alpn []string, maxEac
+ 		},
+ 		func(ctx context.Context, conn net.Conn, isH2 bool) (net.Conn, error) { return conn, nil },
+ 		nil, alpn, 0)
+-	return newPacketUpWriter(context.Background(), cfg, maxEachPostBytes, interval, "test-session", transport)
++	return newPacketUpWriterWithWindow(context.Background(), cfg, maxEachPostBytes, interval,
++		"test-session", transport, maxInFlight, maxUnacked)
+ }
+ 
+ // writerGoroutines counts goroutines running PacketUpWriter code.
+@@ -513,28 +523,31 @@ func TestPacketUpCloseDeliversTail(t *testing.T) {
+ 	requireNoWriterGoroutines(t)
+ }
+ 
+-// With a 100 ms response time, sending without waiting for the responses is
+-// several times faster than one request per round trip.
++// With a 150 ms response time, the response window, not the write slots, is
++// the throughput ceiling: one write slot with 24 unanswered requests moves
++// about twice the data of the old 8-seq window in the same time.
+ func TestPacketUpThroughputWithLatency(t *testing.T) {
+ 	cfg := &Config{Host: "example.com", Path: "/xhttp", Mode: "packet-up"}
+-	run := func(maxInFlight int) time.Duration {
++	run := func(intervalMs, maxInFlight, maxUnacked int) time.Duration {
+ 		s := startPipeUploadServer(t, cfg)
+-		s.delay = func(uint64) time.Duration { return 100 * time.Millisecond }
+-		w := newPipeWriter(t, cfg, s.addr, nil, 32<<10, Range{Min: 10, Max: 10}, maxInFlight)
+-		data := randomBytes(t, 32*32<<10)
++		s.delay = func(uint64) time.Duration { return 150 * time.Millisecond }
++		w := newPipeWriterWindow(t, cfg, s.addr, nil, 64<<10, Range{Min: intervalMs, Max: intervalMs},
++			maxInFlight, maxUnacked)
++		data := randomBytes(t, 1<<20)
+ 		start := time.Now()
+ 		require.NoError(t, writeInPieces(w, data, 16<<10))
+ 		require.NoError(t, w.Close())
+ 		got := s.stream(t)
+ 		elapsed := time.Since(start)
+ 		require.Equal(t, sha256.Sum256(data), sha256.Sum256(got))
+-		t.Logf("in flight %d: 1 MiB in %v (%.1f Mbit/s)", maxInFlight, elapsed.Round(time.Millisecond),
++		t.Logf("interval %d ms, in flight %d, unanswered %d: 1 MiB in %v (%.1f Mbit/s)",
++			intervalMs, maxInFlight, maxUnacked, elapsed.Round(time.Millisecond),
+ 			float64(len(data))*8/elapsed.Seconds()/1e6)
+ 		return elapsed
+ 	}
+-	sequential := run(1)
+-	pipelined := run(packetUpMaxInFlight)
+-	assert.Less(t, pipelined*3, sequential, "pipelined %v, sequential %v", pipelined, sequential)
++	narrow := run(0, 1, packetUpMaxInFlight) // the old response-gated 8-seq window
++	wide := run(0, 1, packetUpMaxUnacked)    // the Veles-style 24-seq window
++	assert.Less(t, wide*2, narrow, "wide window %v, narrow window %v", wide, narrow)
+ 	requireNoWriterGoroutines(t)
+ }
+ 
+@@ -601,7 +614,7 @@ func TestPacketUpClientEchoWithServerHandler(t *testing.T) {
+ 	}
+ 	require.NoError(t, conn.Close())
+ 	t.Logf("server saw up to %d upload requests at once", maxInFlight.Load())
+-	assert.Greater(t, int(maxInFlight.Load()), 1)
+-	assert.LessOrEqual(t, int(maxInFlight.Load()), packetUpMaxInFlight)
++	assert.Greater(t, int(maxInFlight.Load()), 1, "HTTP/2 must pipeline")
++	assert.LessOrEqual(t, int(maxInFlight.Load()), packetUpMaxUnacked, "the response window must bound the server queue")
+ 	requireNoWriterGoroutines(t)
+ }
+diff --git a/transport/xhttp/upload_bench_test.go b/transport/xhttp/upload_bench_test.go
+new file mode 100644
+index 0000000..9bf87f8
+--- /dev/null
++++ b/transport/xhttp/upload_bench_test.go
+@@ -0,0 +1,100 @@
++package xhttp
++
++import (
++	"bytes"
++	"context"
++	"io"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/http"
++	"github.com/metacubex/http/httptrace"
++)
++
++// benchUploadTransport simulates a packet-up server with a fixed response
++// delay. It calls the same httptrace hooks as net/http, so the measurement
++// covers the writer's windows rather than a loopback TCP stack.
++type benchUploadTransport struct {
++	delay time.Duration
++	open  atomic.Int32
++	max   atomic.Int32
++}
++
++func (t *benchUploadTransport) RoundTrip(req *http.Request) (*http.Response, error) {
++	trace := httptrace.ContextClientTrace(req.Context())
++	if trace != nil && trace.WroteHeaders != nil {
++		trace.WroteHeaders()
++	}
++	if req.Body != nil {
++		_, _ = io.Copy(io.Discard, req.Body)
++		_ = req.Body.Close()
++	}
++	if trace != nil && trace.WroteRequest != nil {
++		trace.WroteRequest(httptrace.WroteRequestInfo{Err: nil})
++	}
++	open := t.open.Add(1)
++	for m := t.max.Load(); open > m && !t.max.CompareAndSwap(m, open); m = t.max.Load() {
++	}
++	defer t.open.Add(-1)
++	if t.delay > 0 {
++		select {
++		case <-time.After(t.delay):
++		case <-req.Context().Done():
++			return nil, req.Context().Err()
++		}
++	}
++	return &http.Response{
++		StatusCode: http.StatusOK,
++		Status:     "200 OK",
++		Body:       io.NopCloser(bytes.NewReader(nil)),
++		Header:     make(http.Header),
++	}, nil
++}
++
++// BenchmarkPacketUpUpload measures the sustained upload rate of one packet-up
++// session for the production window and the old response-gated shape. The fake
++// transport answers after a fixed delay, so the numbers depend only on how
++// many requests the writer keeps unanswered.
++func BenchmarkPacketUpUpload(b *testing.B) {
++	cfg := &Config{Host: "example.com", Path: "/xhttp", Mode: "packet-up"}
++	postBytes := 64 << 10
++	data := make([]byte, 1<<20)
++	for _, rtt := range []struct {
++		name  string
++		delay time.Duration
++	}{
++		{"rtt0", 0},
++		{"rtt30ms", 30 * time.Millisecond},
++		{"rtt150ms", 150 * time.Millisecond},
++	} {
++		for _, window := range []struct {
++			name       string
++			inFlight   int
++			maxUnacked int
++		}{
++			{"sequential", 1, 1},
++			{"window8", 1, 8},
++			{"window24", 1, 24},
++		} {
++			b.Run(rtt.name+"/"+window.name, func(b *testing.B) {
++				tr := &benchUploadTransport{delay: rtt.delay}
++				w := newPacketUpWriterWithWindow(context.Background(), cfg, postBytes, Range{Min: 0, Max: 0},
++					"bench", tr, window.inFlight, window.maxUnacked)
++				b.SetBytes(int64(len(data)))
++				b.ReportAllocs()
++				b.ResetTimer()
++				for range b.N {
++					if _, err := w.Write(data); err != nil {
++						b.Fatal(err)
++					}
++				}
++				if err := w.Close(); err != nil {
++					b.Fatal(err)
++				}
++				b.StopTimer()
++				b.ReportMetric(float64(tr.max.Load()), "max-unanswered")
++			})
++		}
++	}
++}

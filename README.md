@@ -6,12 +6,15 @@ client for Android, Windows, macOS and Linux. It is a reviewable patch series th
 mihomo checkout into the proxy engine the application ships, adding client-side Xray compatibility
 (VLESS REALITY, Vision, XHTTP, mux.cool), diagnostics and RainClash host integration. The upstream
 tree stays unmodified and every behaviour is a component patch that can be rebased or deleted on
-its own. The active series is 44 patches: 37 consolidated from the historical 152-patch
+its own. The active series is 45 patches: 37 consolidated from the historical 152-patch
 development series (tag `series-152`), plus `core/0113` for OpenVPN datagram buffers,
 `core/0170` for adaptive relay buffers, `core/0180` for MMDB reader lifetime,
 `core/0190` for FakeIP pool state, `core/0191` for TUN, provider, TUIC and
-Hysteria2 Realm lifecycle, `core/0192` for low-memory QUIC windows and
-`core/0193` for GEO list lifetime;
+Hysteria2 Realm lifecycle, `core/0192` for low-memory QUIC windows,
+`core/0193` for GEO list lifetime and `core/0072` for the Veles packet-up
+window. `core/0073` (HTTP/2 flow governor, session bounds and dial coalescing)
+is generic XHTTP engine work and now lives in the core layer instead of the
+RainClash layer;
 `consolidation.json` maps the 37 consolidated components back to their sources.
 
 | | |
@@ -155,6 +158,8 @@ profiles/
 tool/
   patch.sh                  list / status / check / apply / revert
   test.sh                   fresh checkout + apply + go test
+  bench.sh                  cross-core XHTTP packet-up benchmark
+  bench/                    public benchmark file copied into each target
   equivalence.sh            replay series-152 and the active series, compare trees
   packages.txt              packages exercised by test.sh
 base.env                    upstream pin
@@ -265,6 +270,11 @@ the documented errors, and the goroutine count must return to its pre-run baseli
 `core` is independently usable by any mihomo host. `flclash` keeps the FlClash contract. `rainclash`
 is what the RainClash application consumes.
 
+A patch can move down only when its symbols close inside the target layer. `0041` needs `0040`'s
+egress types, `0060` needs three `egress` hunks from `0040`, `0050` and `0080` share the
+health-check/ping symbols, and `0020` calls `0030`'s dial-failure seam. They stay in `rainclash`
+until that cluster is split; `0073` was the only clean core move.
+
 ## mux.cool
 
 `core/0060` ports the client from Veles/Prizrak; `core/0061` fixes the draining-carrier close
@@ -332,6 +342,32 @@ The codec is unchanged. The per-frame write adds the deadline-aware turn (~25 ns
 path adds the bounded queue and the asynchronous End (~0.3 µs, five allocations per session, not
 per byte). No hot path gained an allocation.
 
+#### XHTTP packet-up
+
+Packet-up keeps eight requests on the wire and a separate 24-seq response window: the write slot
+is released at `WroteRequest`, while the response window stays gated, so `Write` does not wait for
+an answer before starting the next request. HTTP/1.1 keeps the sequential shape; low-memory builds
+keep the split but cap the post size, write slots and response window.
+
+`tool/bench.sh` measures the public `xhttp.Client` over a fake transport with a fixed response
+delay, 1 MiB per iteration and 64 KiB posts. It is a scheduler benchmark, not a network test; use
+`tool/xray_interop.sh` for wire compatibility. One linux/amd64 run, `--benchtime 2x`:
+
+| Response delay / request interval | stock mihomo | Rain Core |
+|---|---:|---:|
+| 30 ms / 1 ms | 2.09 MB/s | 30.20 MB/s |
+| 150 ms / 1 ms | 0.43 MB/s | 6.76 MB/s |
+| 30 ms / 30 ms | 1.09 MB/s | 2.17 MB/s |
+| 150 ms / 30 ms | 0.36 MB/s | 1.93 MB/s |
+
+At the default 30 ms interval the request interval is the ceiling, so the wider window does not
+change throughput; the gain is for clients that lower `sc-min-posts-interval-ms` or operate above
+about 240 ms RTT, where an eight-slot response-gated window would cap the uplink. Stock mihomo
+still waits for every response. The Go microbenchmark `BenchmarkPacketUpUpload` in
+`transport/xhttp` reaches the same conclusion with a fixed response transport (window 24 vs
+window 8: about 3x at 30 ms and 150 ms). Numbers vary by about 20% between runs; the repository
+records the method rather than a promise for a particular CPU.
+
 ### Memory
 
 `core/0193` stops GEO verification from pinning the CN list and releases the
@@ -363,7 +399,6 @@ The former `feat: support ReClash` commit is grouped by product area:
 | `rainclash/0041-dns-lifecycle` | DNS listener ownership, reload and shutdown |
 | `rainclash/0050-provider-health` | health-check scheduling, ping loop and admission |
 | `rainclash/0060-provider-fallback` | fallback mirrors, credentials and read budgets |
-| `rainclash/0070-xhttp-extensions` | HTTP/2 flow governor, session bounds and dial coalescing |
 | `rainclash/0080-product-config` | geo digest, listener plumbing, controller log, ML-KEM, REALITY password, ping config, TrustTunnel QUIC, freedom metadata and WireGuard private config |
 
 ### Xray coverage
@@ -384,7 +419,9 @@ The former `feat: support ReClash` commit is grouped by product area:
   ignored, unsupported transports (quic/kcp) are skipped rather than dialed as TCP, and the
   SS, TUIC, VMess and HTTP/SOCKS fields map to the keys the outbounds actually read.
 - **XHTTP** — default uplink data key, per-direction read/write deadlines, pipelined packet-up
-  uploads with an 8-seq window, and the HTTP/2 flow governor (`h2-flow` / `h2-flow-control`).
+  uploads with 8 write slots and a 24-seq response window, and the HTTP/2 flow governor
+  (`h2-flow` / `h2-flow-control`). In `with_low_memory` builds the H3 receive windows and the
+  packet-up post/in-flight budgets are capped with the other QUIC transports.
 - **mux.cool** — VLESS Mux.Cool and XUDP client with carrier limits; a draining carrier
   closes without re-entering its own close.
 - **protocol rules** — Xray's routing `protocol` matcher: `tls`, `http` and `quic` from the
@@ -435,7 +472,7 @@ Deliberately left out until they have a product reason and a tested integration:
 - proxy groups of type `chain` (ClashFest 0005);
 - Prizrak's `smart` group, QUIC parrots, mKCP and the server-side roles of mux.cool, finalmask,
   XDRIVE and REALITY. XHTTP `h2-flow` and `h2-flow-control` are already in the series
-  (`rainclash/0070`).
+  (`core/0073`).
 
 They can be added as new layers without changing the base. The split `rainclash` layer also drops
 the former fork's comment-only edit to `component/process/process.go`; it had no behavior.

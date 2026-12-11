@@ -124,6 +124,26 @@ own_fixes = []
 consolidated_from = ["xray/0035-xhttp-conn-deadlines.patch", "xray/0075-xhttp-io-lifecycle.patch", "xray/0083-xhttp-packet-up-ownership.patch", "xray/0086-xhttp-server-abort-deadline.patch", "xray/0090-xhttp-session-queue-cancellation.patch", "xray/0091-xhttp-stream-request-drain.patch", "xray/0102-xhttp-reuse-terminal-close.patch", "xray/0106-xhttp-padding-cancellation.patch", "xray/0110-xhttp-session-admission.patch", "xray/0111-xhttp-queue-release.patch", "xray/0114-xhttp-handler-resource-budgets.patch"]
 
 [[patch]]
+path = "core/0072-xhttp-throughput.patch"
+sha256 = "c89dcf9d7c091624dbf65e55789350a13230cd983053ea62cd143f78867b4235"
+source_claim = "ported from Rerowros/veles 02c91175365c94b1758649598413473132e27c6c (GPL-3.0) transport/xhttp/client.go and low_memory.go, adapted to rain-core lifecycle gates and response ordering; its direct Conn and H2 MaxConnsPerHost change are not taken."
+files = ["transport/xhttp/client.go", "transport/xhttp/low_memory.go", "transport/xhttp/low_memory_build_test.go", "transport/xhttp/low_memory_test.go", "transport/xhttp/packet_up_pipelining_test.go", "transport/xhttp/upload_bench_test.go"]
+imported_patch_revision = ""
+imported_patch_sha256 = ""
+own_fixes = []
+consolidated_from = []
+
+[[patch]]
+path = "core/0073-xhttp-extensions.patch"
+sha256 = "95fe813b9403796e55a97cc03dd80fc6979e23db2125cf586a46c967dec8f846"
+source_claim = "consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json."
+files = ["adapter/outbound/vless.go", "common/convert/convert_h2flow.go", "common/convert/convert_h2flow_test.go", "common/convert/v.go", "transport/xhttp/client.go", "transport/xhttp/client_dial_test.go", "transport/xhttp/dial_coalesce.go", "transport/xhttp/h2flow.go", "transport/xhttp/h2flow_effect.go", "transport/xhttp/h2flow_group.go", "transport/xhttp/h2flow_options.go", "transport/xhttp/h2flow_options_test.go", "transport/xhttp/h2flow_tcpinfo_linux.go", "transport/xhttp/h2flow_tcpinfo_other.go", "transport/xhttp/session_bounds_test.go"]
+imported_patch_revision = ""
+imported_patch_sha256 = ""
+own_fixes = []
+consolidated_from = ["rainclash/0016-xhttp-h2-flow.patch", "rainclash/0019-xhttp-session-bounds.patch", "xray/0065-xhttp-dial-coalescing.patch"]
+
+[[patch]]
 path = "core/0080-finalmask.patch"
 sha256 = "f377059cb68916195cceb0ccc17b514630a5baec1d7ca20a21adbe21f5e2e06a"
 source_claim = "consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json."
@@ -452,16 +472,6 @@ imported_patch_revision = ""
 imported_patch_sha256 = ""
 own_fixes = []
 consolidated_from = ["rainclash/0015-fallback-urls.patch", "rainclash/0036-fallback-urls-boundary.patch"]
-
-[[patch]]
-path = "rainclash/0070-xhttp-extensions.patch"
-sha256 = "95fe813b9403796e55a97cc03dd80fc6979e23db2125cf586a46c967dec8f846"
-source_claim = "consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json."
-files = ["adapter/outbound/vless.go", "common/convert/convert_h2flow.go", "common/convert/convert_h2flow_test.go", "common/convert/v.go", "transport/xhttp/client.go", "transport/xhttp/client_dial_test.go", "transport/xhttp/dial_coalesce.go", "transport/xhttp/h2flow.go", "transport/xhttp/h2flow_effect.go", "transport/xhttp/h2flow_group.go", "transport/xhttp/h2flow_options.go", "transport/xhttp/h2flow_options_test.go", "transport/xhttp/h2flow_tcpinfo_linux.go", "transport/xhttp/h2flow_tcpinfo_other.go", "transport/xhttp/session_bounds_test.go"]
-imported_patch_revision = ""
-imported_patch_sha256 = ""
-own_fixes = []
-consolidated_from = ["rainclash/0016-xhttp-h2-flow.patch", "rainclash/0019-xhttp-session-bounds.patch", "xray/0065-xhttp-dial-coalescing.patch"]
 
 [[patch]]
 path = "rainclash/0080-product-config.patch"

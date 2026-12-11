@@ -7,5 +7,4 @@ rainclash/0040-terminal-egress.patch
 rainclash/0041-dns-lifecycle.patch
 rainclash/0050-provider-health.patch
 rainclash/0060-provider-fallback.patch
-rainclash/0070-xhttp-extensions.patch
 rainclash/0080-product-config.patch

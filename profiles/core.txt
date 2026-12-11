@@ -8,6 +8,8 @@ core/0060-muxcool.patch
 core/0061-muxcool-lifecycle.patch
 core/0070-xhttp.patch
 core/0071-xhttp-lifecycle.patch
+core/0072-xhttp-throughput.patch
+core/0073-xhttp-extensions.patch
 core/0080-finalmask.patch
 core/0081-finalmask-lifecycle.patch
 core/0090-vision.patch
