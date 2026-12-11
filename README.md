@@ -11,11 +11,10 @@ development series (tag `series-152`), plus `core/0113` for OpenVPN datagram buf
 `core/0170` for adaptive relay buffers, `core/0180` for MMDB reader lifetime,
 `core/0190` for FakeIP pool state, `core/0191` for TUN, provider, TUIC and
 Hysteria2 Realm lifecycle, `core/0192` for low-memory QUIC windows,
-`core/0193` for GEO list lifetime and `core/0072` for the Veles packet-up
-window. `core/0073` (HTTP/2 flow governor, session bounds and dial coalescing)
-is generic XHTTP engine work and now lives in the core layer instead of the
-RainClash layer;
-`consolidation.json` maps the 37 consolidated components back to their sources.
+`core/0193` for GEO list lifetime and `core/0072` for the XHTTP packet-up window.
+`core/0073` (HTTP/2 flow governor, session bounds and dial coalescing) is generic XHTTP engine
+work and now lives in the core layer instead of the RainClash layer. `consolidation.json` maps
+the 37 consolidated components back to their sources.
 
 | | |
 |---|---|
@@ -76,6 +75,10 @@ generated against one mihomo commit and do not apply to another.
 - `v1.19.34-rain.1` — the first rain-core release on mihomo `v1.19.34`.
 - `v1.19.34-rain.2` — a later release on the same base, with fixes or new patches.
 - `v1.19.34-rain.3` — Xray import validation, IP protocol rules, a gofmt-clean series and the CI matrix.
+- `v1.19.34-rain.4` — the second and third audit passes, the 44-patch consolidation,
+  low-memory QUIC windows and GEO list lifetime.
+- `v1.19.34-rain.5` — XHTTP packet-up write slots and a 24-seq response window, low-memory
+  XHTTP bounds, the generic XHTTP extensions moved into `core`, and the cross-core benchmark.
 - `v1.19.35-rain.1` — a new base; the revision counter restarts.
 
 A release candidate is `v1.19.34-rain.2-rc.1`. This is not plain semver precedence: the `-rain.N`
@@ -110,7 +113,7 @@ application and verifies the resulting `RainClashCore` by manifest hash, so it d
 standalone release binary.
 
 ```bash
-tag=v1.19.34-rain.4
+tag=v1.19.34-rain.5
 curl -LO "https://github.com/Hoxiee/rain-core/releases/download/$tag/mihomo-linux-amd64-$tag.gz"
 gunzip "mihomo-linux-amd64-$tag.gz"
 chmod +x "mihomo-linux-amd64-$tag"
