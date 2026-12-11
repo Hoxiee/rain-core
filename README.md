@@ -103,7 +103,7 @@ profile on a fresh checkout of `base.env`'s commit, cross-compiles the mihomo en
 
 `<output>` follows upstream naming: `amd64` is `GOAMD64=v3`, `amd64-v1` through `amd64-v3` name the
 levels explicitly, and `amd64-compatible` keeps the older `v1` name. The set covers Linux, macOS,
-FreeBSD and Android. `constant.Version` carries the release tag, so `mihomo -v` identifies the
+FreeBSD and Windows. `constant.Version` carries the release tag, so `mihomo -v` identifies the
 series, and `checksums.txt` lists the SHA-256 of every asset. A manual dispatch of the `release`
 workflow rebuilds an existing tag.
 
@@ -120,8 +120,8 @@ chmod +x "mihomo-linux-amd64-$tag"
 ./"mihomo-linux-amd64-$tag" -v
 ```
 
-Android artifacts are PIE executables built without cgo; RainClash itself links the core into the
-application instead. macOS archives are not notarized, so Gatekeeper needs
+Android is not published as a standalone binary; RainClash links the core into the application.
+macOS archives are not notarized, so Gatekeeper needs
 `xattr -d com.apple.quarantine <binary>` before the first run.
 
 ## Using from another client
