@@ -164,6 +164,10 @@ jobs:
           - { goos: freebsd, goarch: amd64, goamd64: v2, output: amd64-v2 }
           - { goos: freebsd, goarch: amd64, goamd64: v3, output: amd64-v3 }
           - { goos: freebsd, goarch: arm64, output: arm64 }
+          - { goos: android, goarch: 386, output: '386', cc: i686-linux-android21-clang }
+          - { goos: android, goarch: amd64, output: amd64, cc: x86_64-linux-android21-clang }
+          - { goos: android, goarch: arm, goarm: '7', output: armv7, cc: armv7a-linux-androideabi21-clang }
+          - { goos: android, goarch: arm64, output: arm64-v8, cc: aarch64-linux-android21-clang }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -188,6 +192,33 @@ jobs:
           go mod edit -require=github.com/metacubex/mldsa@v0.1.1
           GOFLAGS=-mod=mod go mod download github.com/metacubex/mldsa
 
+      - name: Configure the target toolchain
+        env:
+          TARGET_CC: ${{ matrix.target.cc }}
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.target.goos }}" != android ]; then
+            echo "CGO_ENABLED=0" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$ndk" ]; then
+            ndk=$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -1 || true)
+          fi
+          test -n "$ndk" && test -d "$ndk" || {
+            echo "::error::Android NDK not found"
+            exit 1
+          }
+          cc="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/$TARGET_CC"
+          test -x "$cc" || {
+            echo "::error::missing Android compiler: $cc"
+            exit 1
+          }
+          {
+            echo "CGO_ENABLED=1"
+            echo "CC=$cc"
+          } >> "$GITHUB_ENV"
+
       - name: Build ${{ matrix.target.goos }}/${{ matrix.target.goarch }} ${{ matrix.target.output }}
         working-directory: ${{ runner.temp }}/mihomo
         env:
@@ -197,15 +228,17 @@ jobs:
           GOARM: ${{ matrix.target.goarm }}
           GO386: ${{ matrix.target.go386 }}
           GOMIPS: ${{ matrix.target.gomips }}
-          CGO_ENABLED: '0'
           OUTPUT: ${{ matrix.target.output }}
           SMOKE: ${{ matrix.target.smoke }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
           build_time="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          go build -v -trimpath -tags "$BUILD_TAGS" \
-            -ldflags "-extldflags --static -X 'github.com/metacubex/mihomo/constant.Version=${VERSION}' -X 'github.com/metacubex/mihomo/constant.BuildTime=${build_time}' -w -s -buildid="
+          ldflags="-X 'github.com/metacubex/mihomo/constant.Version=${VERSION}' -X 'github.com/metacubex/mihomo/constant.BuildTime=${build_time}' -w -s -buildid="
+          if [ "${CGO_ENABLED:-0}" = 0 ]; then
+            ldflags="-extldflags --static $ldflags"
+          fi
+          go build -v -trimpath -tags "$BUILD_TAGS" -ldflags "$ldflags"
           mkdir -p "$GITHUB_WORKSPACE/dist"
           out="mihomo-$GOOS-$OUTPUT"
           if [ "$GOOS" = windows ]; then

@@ -94,7 +94,8 @@ build-metadata item. A checkout without tags falls back to the commit hash.
 
 Pushing a `v<MIHOMO_TAG>-rain.<N>` tag runs `.github/workflows/release.yml`: it tests the `core`
 profile on a fresh checkout of `base.env`'s commit, cross-compiles the mihomo entry point with
-`with_gvisor`, and publishes one GitHub release:
+`with_gvisor`, and publishes one GitHub release. Android targets use the runner's NDK toolchain
+(cgo, API 21); every other target stays `CGO_ENABLED=0`:
 
 | Asset | Contents |
 |---|---|
@@ -103,9 +104,9 @@ profile on a fresh checkout of `base.env`'s commit, cross-compiles the mihomo en
 
 `<output>` follows upstream naming: `amd64` is `GOAMD64=v3`, `amd64-v1` through `amd64-v3` name the
 levels explicitly, and `amd64-compatible` keeps the older `v1` name. The set covers Linux, macOS,
-FreeBSD and Windows. `constant.Version` carries the release tag, so `mihomo -v` identifies the
-series, and `checksums.txt` lists the SHA-256 of every asset. A manual dispatch of the `release`
-workflow rebuilds an existing tag.
+FreeBSD, Windows and Android (386, amd64, armv7, arm64-v8). `constant.Version` carries the release
+tag, so `mihomo -v` identifies the series, and `checksums.txt` lists the SHA-256 of every asset. A
+manual dispatch of the `release` workflow rebuilds an existing tag.
 
 Only the neutral `core` profile is published. `flclash` and `rainclash` stay source layers for
 their own hosts: FlClash applies `flclash`, and RainClash builds the `rainclash` profile inside the
@@ -120,8 +121,8 @@ chmod +x "mihomo-linux-amd64-$tag"
 ./"mihomo-linux-amd64-$tag" -v
 ```
 
-Android is not published as a standalone binary; RainClash links the core into the application.
-macOS archives are not notarized, so Gatekeeper needs
+Android archives are PIE executables built with the runner NDK (cgo, API 21); RainClash itself
+links the core into the application instead. macOS archives are not notarized, so Gatekeeper needs
 `xattr -d com.apple.quarantine <binary>` before the first run.
 
 ## Using from another client
