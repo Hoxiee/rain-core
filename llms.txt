@@ -15,6 +15,8 @@
   fields, fallback URLs, ping-config, site lock, policy and dial hooks.
 - Update cadence: a new upstream mihomo tag is rebased, tested and released within 1–3 days.
 - Versioning: `v<MIHOMO_TAG>-rain.<N>`; see git tags and GitHub Releases.
+- Releases: a `v<MIHOMO_TAG>-rain.<N>` tag publishes neutral `core` binaries for any client,
+  a materialized `core` source tree and checksums.
 - License: GPL-3.0, like mihomo.
 - Tests: `tool/test.sh --profile <core|flclash|rainclash>`; CI applies every profile and runs the
   pinned Xray interop suite.

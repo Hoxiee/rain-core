@@ -1,0 +1,285 @@
+name: release
+
+# Publishes the patched core as drop-in mihomo binaries, mirroring the upstream
+# asset layout: every v*-rain.* tag builds the neutral core profile from that
+# tag and attaches the archives to one GitHub release.
+on:
+  push:
+    tags:
+      - 'v*-rain.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Existing v<MIHOMO_TAG>-rain.<N> tag to rebuild and publish'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.version || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  GO_VERSION: '1.27.1'
+  PROFILE: core
+  BUILD_TAGS: with_gvisor
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+      base_tag: ${{ steps.resolve.outputs.base_tag }}
+      base_commit: ${{ steps.resolve.outputs.base_commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+          fetch-depth: 1
+
+      - name: Resolve the release tag against base.env
+        id: resolve
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version="${INPUT_VERSION:-${GITHUB_REF_NAME}}"
+          if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-rain\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
+            echo "::error::'$version' is not a Rain Core release tag"
+            exit 1
+          fi
+          git rev-parse -q --verify "refs/tags/$version^{commit}" >/dev/null || {
+            echo "::error::tag $version does not exist"
+            exit 1
+          }
+          . ./base.env
+          case "$version" in
+            "$MIHOMO_TAG"-rain.*) ;;
+            *)
+              echo "::error::tag $version does not match base.env $MIHOMO_TAG"
+              exit 1
+              ;;
+          esac
+          {
+            echo "version=$version"
+            echo "base_tag=$MIHOMO_TAG"
+            echo "base_commit=$MIHOMO_COMMIT"
+            echo "prerelease=$([[ "$version" == *-rc.* ]] && echo true || echo false)"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Materialize the neutral core source
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          . ./base.env
+          target="$RUNNER_TEMP/mihomo"
+          git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$MIHOMO_TAG" "$MIHOMO_URL" "$target"
+          test "$(git -C "$target" rev-parse HEAD)" = "$MIHOMO_COMMIT"
+          ./tool/patch.sh apply "$target" --profile "$PROFILE"
+          cp /etc/ssl/certs/ca-certificates.crt "$target/component/ca/ca-certificates.crt"
+          cd "$target"
+          go mod edit -require=github.com/metacubex/mldsa@v0.1.1
+          GOFLAGS=-mod=mod go mod download github.com/metacubex/mldsa
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          tar --exclude='mihomo/.git' -czf "$GITHUB_WORKSPACE/dist/mihomo-$VERSION-source.tar.gz" -C "$RUNNER_TEMP" mihomo
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: source
+          path: dist/*
+          if-no-files-found: error
+
+  test:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.version }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Test the core profile
+        run: ./tool/test.sh --profile "$PROFILE" --build
+
+  build:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { goos: linux, goarch: 386, go386: sse2, output: '386' }
+          - { goos: linux, goarch: 386, go386: softfloat, output: 386-softfloat }
+          - { goos: linux, goarch: amd64, goamd64: v1, output: amd64-compatible, smoke: 'true' }
+          - { goos: linux, goarch: amd64, goamd64: v3, output: amd64 }
+          - { goos: linux, goarch: amd64, goamd64: v1, output: amd64-v1 }
+          - { goos: linux, goarch: amd64, goamd64: v2, output: amd64-v2 }
+          - { goos: linux, goarch: amd64, goamd64: v3, output: amd64-v3 }
+          - { goos: linux, goarch: arm64, output: arm64 }
+          - { goos: linux, goarch: arm, goarm: '5', output: armv5 }
+          - { goos: linux, goarch: arm, goarm: '6', output: armv6 }
+          - { goos: linux, goarch: arm, goarm: '7', output: armv7 }
+          - { goos: linux, goarch: mips, gomips: hardfloat, output: mips-hardfloat }
+          - { goos: linux, goarch: mips, gomips: softfloat, output: mips-softfloat }
+          - { goos: linux, goarch: mipsle, gomips: hardfloat, output: mipsle-hardfloat }
+          - { goos: linux, goarch: mipsle, gomips: softfloat, output: mipsle-softfloat }
+          - { goos: linux, goarch: mips64, output: mips64 }
+          - { goos: linux, goarch: mips64le, output: mips64le }
+          - { goos: linux, goarch: riscv64, output: riscv64 }
+          - { goos: linux, goarch: loong64, output: loong64 }
+          - { goos: linux, goarch: s390x, output: s390x }
+          - { goos: linux, goarch: ppc64le, output: ppc64le }
+          - { goos: darwin, goarch: amd64, goamd64: v1, output: amd64-compatible }
+          - { goos: darwin, goarch: amd64, goamd64: v3, output: amd64 }
+          - { goos: darwin, goarch: amd64, goamd64: v1, output: amd64-v1 }
+          - { goos: darwin, goarch: amd64, goamd64: v2, output: amd64-v2 }
+          - { goos: darwin, goarch: amd64, goamd64: v3, output: amd64-v3 }
+          - { goos: darwin, goarch: arm64, output: arm64 }
+          - { goos: windows, goarch: 386, output: '386' }
+          - { goos: windows, goarch: amd64, goamd64: v1, output: amd64-compatible }
+          - { goos: windows, goarch: amd64, goamd64: v3, output: amd64 }
+          - { goos: windows, goarch: amd64, goamd64: v1, output: amd64-v1 }
+          - { goos: windows, goarch: amd64, goamd64: v2, output: amd64-v2 }
+          - { goos: windows, goarch: amd64, goamd64: v3, output: amd64-v3 }
+          - { goos: windows, goarch: arm64, output: arm64 }
+          - { goos: freebsd, goarch: 386, output: '386' }
+          - { goos: freebsd, goarch: amd64, goamd64: v1, output: amd64-compatible }
+          - { goos: freebsd, goarch: amd64, goamd64: v3, output: amd64 }
+          - { goos: freebsd, goarch: amd64, goamd64: v1, output: amd64-v1 }
+          - { goos: freebsd, goarch: amd64, goamd64: v2, output: amd64-v2 }
+          - { goos: freebsd, goarch: amd64, goamd64: v3, output: amd64-v3 }
+          - { goos: freebsd, goarch: arm64, output: arm64 }
+          - { goos: android, goarch: 386, output: '386' }
+          - { goos: android, goarch: amd64, output: amd64 }
+          - { goos: android, goarch: arm, goarm: '7', output: armv7 }
+          - { goos: android, goarch: arm64, output: arm64-v8 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.version }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Materialize the patched tree
+        run: |
+          set -euo pipefail
+          . ./base.env
+          target="$RUNNER_TEMP/mihomo"
+          git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$MIHOMO_TAG" "$MIHOMO_URL" "$target"
+          test "$(git -C "$target" rev-parse HEAD)" = "$MIHOMO_COMMIT"
+          ./tool/patch.sh apply "$target" --profile "$PROFILE"
+          # Upstream ships an empty embedded CA slot and fills it from the host store.
+          cp /etc/ssl/certs/ca-certificates.crt "$target/component/ca/ca-certificates.crt"
+          cd "$target"
+          go mod edit -require=github.com/metacubex/mldsa@v0.1.1
+          GOFLAGS=-mod=mod go mod download github.com/metacubex/mldsa
+
+      - name: Build ${{ matrix.target.goos }}/${{ matrix.target.goarch }} ${{ matrix.target.output }}
+        working-directory: ${{ runner.temp }}/mihomo
+        env:
+          GOOS: ${{ matrix.target.goos }}
+          GOARCH: ${{ matrix.target.goarch }}
+          GOAMD64: ${{ matrix.target.goamd64 }}
+          GOARM: ${{ matrix.target.goarm }}
+          GO386: ${{ matrix.target.go386 }}
+          GOMIPS: ${{ matrix.target.gomips }}
+          CGO_ENABLED: '0'
+          OUTPUT: ${{ matrix.target.output }}
+          SMOKE: ${{ matrix.target.smoke }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          build_time="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          go build -v -trimpath -tags "$BUILD_TAGS" \
+            -ldflags "-extldflags --static -X 'github.com/metacubex/mihomo/constant.Version=${VERSION}' -X 'github.com/metacubex/mihomo/constant.BuildTime=${build_time}' -w -s -buildid="
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          out="mihomo-$GOOS-$OUTPUT"
+          if [ "$GOOS" = windows ]; then
+            mv mihomo.exe "$out.exe"
+            zip -q -9 -X "$GITHUB_WORKSPACE/dist/$out-$VERSION.zip" "$out.exe"
+            rm -f "$out.exe"
+          else
+            mv mihomo "$out"
+            gzip -9 -n -c "$out" > "$GITHUB_WORKSPACE/dist/$out-$VERSION.gz"
+            if [ "$SMOKE" = 'true' ]; then
+              chmod +x "$out"
+              "./$out" -v | tee version.txt
+              grep -q "$VERSION" version.txt
+              rm -f version.txt
+            fi
+            rm -f "$out"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target.goos }}-${{ matrix.target.output }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: [prepare, test, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: bin
+          merge-multiple: true
+
+      - name: Write checksums
+        working-directory: bin
+        run: |
+          set -euo pipefail
+          find . -type f -not -name 'checksums.txt' | sort | xargs -r sha256sum > checksums.txt
+          cat checksums.txt
+
+      - name: Write release notes
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BASE_TAG: ${{ needs.prepare.outputs.base_tag }}
+          BASE_COMMIT: ${{ needs.prepare.outputs.base_commit }}
+        run: |
+          cat > release.md <<EOF
+          Rain Core ${VERSION}: patched mihomo for any client, built with the \`${PROFILE}\` profile and \`${BUILD_TAGS}\`.
+
+          Base: mihomo ${BASE_TAG} (\`${BASE_COMMIT}\`).
+
+          - \`mihomo-<os>-<output>-${VERSION}.gz\` (Windows: \`.zip\`) are drop-in mihomo binaries; the
+            profile is host-neutral and keeps upstream's CLI, configuration and controller API.
+          - \`mihomo-${VERSION}-source.tar.gz\` is the materialized \`${PROFILE}\` tree for Go clients.
+          - \`amd64\` needs \`GOAMD64=v3\`; use \`amd64-v1\` or \`amd64-compatible\` on older CPUs.
+          - Verify downloads with \`sha256sum -c checksums.txt\`.
+
+          See the [README](https://github.com/${GITHUB_REPOSITORY}#readme) for profiles, client integration and limits.
+          EOF
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.prepare.outputs.version }}
+          name: ${{ needs.prepare.outputs.version }}
+          body_path: release.md
+          generate_release_notes: true
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          files: bin/*
+          fail_on_unmatched_files: true

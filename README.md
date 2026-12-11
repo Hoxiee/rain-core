@@ -84,6 +84,62 @@ next to the series version.
 commits after it report `v1.19.34-rain.1+N.g<sha>`, and uncommitted patches add a `dirty`
 build-metadata item. A checkout without tags falls back to the commit hash.
 
+## Releases
+
+Pushing a `v<MIHOMO_TAG>-rain.<N>` tag runs `.github/workflows/release.yml`: it tests the `core`
+profile on a fresh checkout of `base.env`'s commit, cross-compiles the mihomo entry point with
+`with_gvisor`, and publishes one GitHub release:
+
+| Asset | Contents |
+|---|---|
+| `mihomo-<os>-<output>-<tag>.gz`, `mihomo-windows-<output>-<tag>.zip` | neutral `core` binary for any host |
+| `mihomo-<tag>-source.tar.gz` | materialized `core` tree for Go clients |
+
+`<output>` follows upstream naming: `amd64` is `GOAMD64=v3`, `amd64-v1` through `amd64-v3` name the
+levels explicitly, and `amd64-compatible` keeps the older `v1` name. The set covers Linux, macOS,
+FreeBSD and Android. `constant.Version` carries the release tag, so `mihomo -v` identifies the
+series, and `checksums.txt` lists the SHA-256 of every asset. A manual dispatch of the `release`
+workflow rebuilds an existing tag.
+
+Only the neutral `core` profile is published. `flclash` and `rainclash` stay source layers for
+their own hosts: FlClash applies `flclash`, and RainClash builds the `rainclash` profile inside the
+application and verifies the resulting `RainClashCore` by manifest hash, so it does not consume a
+standalone release binary.
+
+```bash
+tag=v1.19.34-rain.4
+curl -LO "https://github.com/Hoxiee/rain-core/releases/download/$tag/mihomo-linux-amd64-$tag.gz"
+gunzip "mihomo-linux-amd64-$tag.gz"
+chmod +x "mihomo-linux-amd64-$tag"
+./"mihomo-linux-amd64-$tag" -v
+```
+
+Android artifacts are PIE executables built without cgo; RainClash itself links the core into the
+application instead. macOS archives are not notarized, so Gatekeeper needs
+`xattr -d com.apple.quarantine <binary>` before the first run.
+
+## Using from another client
+
+The published core is not RainClash-specific. Pick the integration that matches the client:
+
+1. **Drop-in binary** — a client that spawns a mihomo binary (Clash Verge Rev, a server, a script)
+   can replace it with the unsuffixed `core` archive. Upstream mihomo's flags, configuration and
+   controller API stay compatible, and additions are backward compatible; `mihomo -v` reports the
+   rain tag and build time.
+2. **Patch an existing mihomo build** — check out the commit in `base.env` and apply the `core`
+   profile before building:
+   `tool/patch.sh apply <mihomo-checkout> --profile core`. The layer adds Xray compatibility and
+   diagnostics and has no RainClash code dependency.
+3. **Embed as a Go module** — extract `mihomo-<tag>-source.tar.gz` (it contains a `mihomo/` tree)
+   and use it as a module replacement from the client's own main module. The smux replacement and
+   the requirement notes in [Consuming from RainClash](#consuming-from-rainclash) apply the same
+   way.
+
+The `core` profile keeps upstream's CLI, configuration keys and `features.CMFA`; the `flclash`
+layer exists only because FlClash swaps that constant for `features.Android`. Host layers never
+enter `core`, so another client can take the neutral layer without adopting RainClash product
+logic.
+
 ## Layout
 
 ```
@@ -431,12 +487,15 @@ repair. Go ignores dependency-module replacements, so every consuming main
 module must add it explicitly, adapting the relative path to its engine tree.
 
 Do not apply the series to `upstream/mihomo`; the submodule stays clean, and the
-build tool owns `core/mihomo`. The application module, not the submodule, carries
-the module the REALITY patch imports:
+build tool owns `core/mihomo`. The patched tree declares the module the REALITY
+patch imports in its own `go.mod`:
 
 ```
 require github.com/metacubex/mldsa v0.1.1
 ```
+
+A host that replaces `github.com/metacubex/mihomo` with the patched tree inherits
+that requirement; RainClash's host module also lists it explicitly.
 
 The patch series is versioned independently. A host that consumes a release
 should pin the `rain-core` gitlink, keep `base.env` and `upstream/mihomo` in
