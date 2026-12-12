@@ -1,0 +1,342 @@
+Resource caches are replaced atomically
+
+Source: own fix; a partial or failed cache write must not leave a provider without its last good download.
+
+diff --git a/component/resource/vehicle.go b/component/resource/vehicle.go
+index f4c624b..7d9ae70 100644
+--- a/component/resource/vehicle.go
++++ b/component/resource/vehicle.go
+@@ -11,6 +11,7 @@ import (
+ 	"os"
+ 	"path/filepath"
+ 	"strings"
++	"sync"
+ 	"sync/atomic"
+ 	"time"
+ 
+@@ -49,16 +50,114 @@ func SetETag(b bool) {
+ 	etag = b
+ }
+ 
+-func safeWrite(path string, buf []byte) error {
+-	dir := filepath.Dir(path)
++// writeLocks serializes writers that replace the same file, so two saves
++// cannot race between their temp file and the rename.
++var writeLocks sync.Map // map[string]*sync.Mutex
++
++func lockForWrite(target string) func() {
++	value, _ := writeLocks.LoadOrStore(target, &sync.Mutex{})
++	mu := value.(*sync.Mutex)
++	mu.Lock()
++	return mu.Unlock
++}
+ 
+-	if _, err := os.Stat(dir); os.IsNotExist(err) {
+-		if err := os.MkdirAll(dir, dirMode); err != nil {
+-			return err
++// symlinkDepth bounds a hand-walked link chain, as the kernel does.
++const symlinkDepth = 40
++
++// writeTarget is the file a save must replace. An existing path resolves
++// through every link; a missing one still resolves the links that do exist,
++// so a save to a dangling link creates the link's target instead of replacing
++// the link with a regular file.
++func writeTarget(path string) (string, error) {
++	abs, err := filepath.Abs(path)
++	if err != nil {
++		return "", err
++	}
++	abs = filepath.Clean(abs)
++	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
++		return resolved, nil
++	}
++
++	dir, base := filepath.Split(abs)
++	for range symlinkDepth {
++		fi, err := os.Lstat(filepath.Join(dir, base))
++		if err != nil || fi.Mode()&os.ModeSymlink == 0 {
++			break
++		}
++		link, err := os.Readlink(filepath.Join(dir, base))
++		if err != nil {
++			return "", err
+ 		}
++		if !filepath.IsAbs(link) {
++			link = filepath.Join(dir, link)
++		}
++		dir, base = filepath.Split(filepath.Clean(link))
++	}
++	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
++		dir = resolved
++	}
++	return filepath.Join(dir, base), nil
++}
++
++// safeWrite replaces path with buf. The new bytes go to a temp file in the
++// target's directory, are flushed, and are renamed over the target: a reader
++// keeps the old inode, and a failure before the rename leaves the old cache
++// in place. There is no in-place fallback, so a directory that forbids a temp
++// file reports the error instead of truncating the cache.
++func safeWrite(path string, buf []byte) error {
++	target, err := writeTarget(path)
++	if err != nil {
++		return err
++	}
++
++	unlock := lockForWrite(target)
++	defer unlock()
++
++	return replaceFile(target, buf)
++}
++
++func replaceFile(target string, buf []byte) (err error) {
++	dir := filepath.Dir(target)
++	if err := os.MkdirAll(dir, dirMode); err != nil {
++		return err
++	}
++
++	// Keep the permissions of the cache being replaced.
++	mode := fileMode
++	if fi, statErr := os.Stat(target); statErr == nil {
++		mode = fi.Mode().Perm()
+ 	}
+ 
+-	return os.WriteFile(path, buf, fileMode)
++	f, err := os.CreateTemp(dir, "."+filepath.Base(target)+".tmp-*")
++	if err != nil {
++		return err
++	}
++	temp := f.Name()
++	renamed := false
++	defer func() {
++		if !renamed {
++			_ = f.Close()
++			_ = os.Remove(temp)
++		}
++	}()
++
++	if err = f.Chmod(mode); err != nil {
++		return err
++	}
++	if _, err = f.Write(buf); err != nil {
++		return err
++	}
++	if err = f.Sync(); err != nil {
++		return err
++	}
++	if err = f.Close(); err != nil {
++		return err
++	}
++	if err = os.Rename(temp, target); err != nil {
++		return err
++	}
++	renamed = true
++	return nil
+ }
+ 
+ type FileVehicle struct {
+diff --git a/component/resource/vehicle_atomic_test.go b/component/resource/vehicle_atomic_test.go
+new file mode 100644
+index 0000000..863948e
+--- /dev/null
++++ b/component/resource/vehicle_atomic_test.go
+@@ -0,0 +1,199 @@
++package resource
++
++import (
++	"bytes"
++	"errors"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/common/utils"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// entries lists the names in dir, so a test can assert a save left only the
++// files it was asked to write.
++func entries(t *testing.T, dir string) []string {
++	t.Helper()
++	list, err := os.ReadDir(dir)
++	require.NoError(t, err)
++	names := make([]string, 0, len(list))
++	for _, item := range list {
++		names = append(names, item.Name())
++	}
++	return names
++}
++
++func TestCacheReplaceSwapsWholeFile(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "cache.yaml")
++	require.NoError(t, os.WriteFile(path, []byte("seed"), 0o644))
++
++	require.NoError(t, safeWrite(path, []byte("fresh")))
++
++	got, err := os.ReadFile(path)
++	require.NoError(t, err)
++	assert.Equal(t, "fresh", string(got))
++	assert.Equal(t, []string{"cache.yaml"}, entries(t, dir))
++}
++
++func TestCacheReplaceKeepsOpenReaderOnOldBytes(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "cache.yaml")
++	require.NoError(t, os.WriteFile(path, []byte("before"), 0o644))
++
++	reader, err := os.Open(path)
++	require.NoError(t, err)
++	defer reader.Close()
++
++	require.NoError(t, safeWrite(path, []byte("after")))
++
++	held := make([]byte, 6)
++	_, err = reader.ReadAt(held, 0)
++	require.NoError(t, err)
++	assert.Equal(t, "before", string(held))
++
++	got, err := os.ReadFile(path)
++	require.NoError(t, err)
++	assert.Equal(t, "after", string(got))
++}
++
++func TestCacheReplaceFollowsSymlink(t *testing.T) {
++	t.Run("existing target", func(t *testing.T) {
++		dir := t.TempDir()
++		real := filepath.Join(dir, "real.yaml")
++		link := filepath.Join(dir, "cache.yaml")
++		require.NoError(t, os.WriteFile(real, []byte("old"), 0o644))
++		require.NoError(t, os.Symlink("real.yaml", link))
++
++		require.NoError(t, safeWrite(link, []byte("new")))
++
++		fi, err := os.Lstat(link)
++		require.NoError(t, err)
++		assert.NotZero(t, fi.Mode()&os.ModeSymlink, "the link itself must survive the save")
++		got, err := os.ReadFile(real)
++		require.NoError(t, err)
++		assert.Equal(t, "new", string(got))
++	})
++
++	t.Run("missing target", func(t *testing.T) {
++		dir := t.TempDir()
++		real := filepath.Join(dir, "real.yaml")
++		link := filepath.Join(dir, "cache.yaml")
++		require.NoError(t, os.Symlink("real.yaml", link))
++
++		require.NoError(t, safeWrite(link, []byte("created")))
++
++		fi, err := os.Lstat(link)
++		require.NoError(t, err)
++		assert.NotZero(t, fi.Mode()&os.ModeSymlink, "the link itself must survive the save")
++		got, err := os.ReadFile(real)
++		require.NoError(t, err)
++		assert.Equal(t, "created", string(got))
++	})
++}
++
++func TestCacheReplaceBlockedTempKeepsOldCache(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "cache.yaml")
++	require.NoError(t, os.WriteFile(path, []byte("good"), 0o644))
++
++	require.NoError(t, os.Chmod(dir, 0o555))
++	defer os.Chmod(dir, 0o755)
++
++	err := safeWrite(path, []byte("bad"))
++	require.Error(t, err, "no readable temp directory must be an error, not an in-place write")
++
++	got, readErr := os.ReadFile(path)
++	require.NoError(t, readErr)
++	assert.Equal(t, "good", string(got))
++	assert.Equal(t, []string{"cache.yaml"}, entries(t, dir))
++}
++
++func TestCacheReplaceConcurrentWriters(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "cache.yaml")
++	seed := bytes.Repeat([]byte("0"), 4096)
++	require.NoError(t, os.WriteFile(path, seed, 0o644))
++
++	const writers = 6
++	const rounds = 40
++	payloads := make([][]byte, writers)
++	for i := range payloads {
++		payloads[i] = bytes.Repeat([]byte{byte('a' + i)}, len(seed))
++	}
++
++	stop := make(chan struct{})
++	var readers sync.WaitGroup
++	readers.Add(1)
++	go func() {
++		defer readers.Done()
++		for {
++			select {
++			case <-stop:
++				return
++			default:
++			}
++			got, err := os.ReadFile(path)
++			if !assert.NoError(t, err) {
++				return
++			}
++			if !assert.Len(t, got, len(seed)) {
++				return
++			}
++			if !assert.True(t, bytes.Equal(got, bytes.Repeat(got[:1], len(got))), "a reader saw a torn file") {
++				return
++			}
++		}
++	}()
++
++	var writersDone sync.WaitGroup
++	writersDone.Add(writers)
++	for i := range writers {
++		go func(i int) {
++			defer writersDone.Done()
++			for range rounds {
++				assert.NoError(t, safeWrite(path, payloads[i]))
++			}
++		}(i)
++	}
++	writersDone.Wait()
++	close(stop)
++	readers.Wait()
++
++	got, err := os.ReadFile(path)
++	require.NoError(t, err)
++	assert.Len(t, got, len(seed))
++	assert.Contains(t, payloads, got)
++	assert.Equal(t, []string{"cache.yaml"}, entries(t, dir), "no temp file may be left behind")
++}
++
++func TestCacheReplaceParseFailureKeepsLastGood(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "cache.yaml")
++	parse := func(buf []byte) (string, error) {
++		if strings.HasPrefix(string(buf), "broken") {
++			return "", errors.New("unexpected header")
++		}
++		return string(buf), nil
++	}
++
++	fetcher := NewFetcher("atomic-parse", time.Second, NewFileVehicle(path), nil, parse, nil)
++	defer fetcher.Close()
++
++	_, _, err := fetcher.loadBuf([]byte("good"), utils.MakeHash([]byte("good")), true)
++	require.NoError(t, err)
++
++	_, _, err = fetcher.loadBuf([]byte("broken"), utils.MakeHash([]byte("broken")), true)
++	require.Error(t, err)
++
++	got, err := os.ReadFile(path)
++	require.NoError(t, err)
++	assert.Equal(t, "good", string(got))
++	assert.Equal(t, []string{"cache.yaml"}, entries(t, dir))
++}

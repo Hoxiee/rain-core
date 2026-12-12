@@ -6,15 +6,16 @@ client for Android, Windows, macOS and Linux. It is a reviewable patch series th
 mihomo checkout into the proxy engine the application ships, adding client-side Xray compatibility
 (VLESS REALITY, Vision, XHTTP, mux.cool), diagnostics and RainClash host integration. The upstream
 tree stays unmodified and every behaviour is a component patch that can be rebased or deleted on
-its own. The active series is 48 patches: 37 consolidated from the historical 152-patch
+its own. The active series is 52 patches: 37 consolidated from the historical 152-patch
 development series (tag `series-152`), plus `core/0113` for OpenVPN datagram buffers,
 `core/0170` for adaptive relay buffers, `core/0180` for MMDB reader lifetime,
 `core/0190` for FakeIP pool state, `core/0191` for TUN, provider, TUIC and
 Hysteria2 Realm lifecycle, `core/0192` for low-memory QUIC windows,
 `core/0193` for GEO list lifetime and `core/0072` for the XHTTP packet-up window.
 The post-consolidation stability components add `core/0203` for gRPC stream
-cancellation, `core/0204` for inbound address bounds and `rainclash/0081` for
-DNS failure responses.
+cancellation, `core/0204` for inbound address bounds, `flclash/0021` for TUN
+settings locking, and `rainclash/0081`–`0084` for DNS failure responses, probe
+admission, provider health inheritance and atomic resource caches.
 `core/0073` (HTTP/2 flow governor, session bounds and dial coalescing) is generic XHTTP engine
 work and now lives in the core layer instead of the RainClash layer. `consolidation.json` maps
 the 37 consolidated components back to their sources.

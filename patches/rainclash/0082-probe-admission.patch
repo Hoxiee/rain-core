@@ -1,0 +1,379 @@
+Probe admission for every health-check source
+
+Source: own fix; a scheduled tick, provider update, startup or ping-config cycle must pass the same policy admission under its lock, while an explicit manual test stays the documented exception.
+
+diff --git a/adapter/provider/healthcheck.go b/adapter/provider/healthcheck.go
+index f235a0f..09280b5 100644
+--- a/adapter/provider/healthcheck.go
++++ b/adapter/provider/healthcheck.go
+@@ -39,7 +39,6 @@ type HealthCheck struct {
+ 	lazy           bool
+ 	expectedStatus utils.IntRanges[uint16]
+ 	lastTouch      atomic.TypedValue[time.Time]
+-	lastCheck      atomic.TypedValue[time.Time]
+ 	singleDo       *singledo.Single[struct{}]
+ 	scheduledDo    *singledo.Single[struct{}]
+ 	lifecycleMu    sync.Mutex
+@@ -77,13 +76,6 @@ func hcTickDecision(suppressed, screenOff bool, sinceTouch, interval time.Durati
+ 	}
+ }
+ 
+-// backgroundInterval is how often, at most, the scheduled checks run while the
+-// device is in powersave.Background (screen off): sing-box stops its url-test
+-// checks after the same 30 minutes without use. Checks after failed dials
+-// (outboundgroup's onDialFailed) are not scheduled ones and run whatever the
+-// mode, so a dead node is still left as before.
+-const backgroundInterval = 30 * time.Minute
+-
+ func (hc *HealthCheck) process() {
+ 	if !hc.beginTask() {
+ 		return
+@@ -209,16 +201,41 @@ func (hc *HealthCheck) touch() {
+ 	hc.lastTouch.Store(time.Now())
+ }
+ 
+-// check checks every url now: at start, after a provider update, on
+-// demand. A url with a ping-config profile is checked by it.
++// check checks every url now: at start, after a provider update and on the
++// scheduled tick. It is admitted like every other automatic probe. A url with
++// a ping-config profile is checked by it.
+ func (hc *HealthCheck) check() {
+ 	hc.run(hc.singleDo, true)
+ }
+ 
++// forceCheck is the explicit manual entry: an API health-check request, or the
++// group's check after repeated dial failures, skips the probe policy by design;
++// the caller asked for this check now. Every automatic source uses check/run
++// and is admitted under the policy lock.
++func (hc *HealthCheck) forceCheck() {
++	hc.runForced(hc.singleDo, true)
++}
++
+ // run checks the urls; without profiled, the ones a ping-config profile
+ // schedules itself are left to their own loop.
+ func (hc *HealthCheck) run(single *singledo.Single[struct{}], profiled bool) {
+-	if !hc.beginTask() {
++	hc.runInternal(single, profiled, false)
++}
++
++// runForced is run for a source the policy does not reject, such as a manual
++// test; it still joins the check lifecycle and close.
++func (hc *HealthCheck) runForced(single *singledo.Single[struct{}], profiled bool) {
++	hc.runInternal(single, profiled, true)
++}
++
++func (hc *HealthCheck) runInternal(single *singledo.Single[struct{}], profiled, forced bool) {
++	admitted := false
++	if forced {
++		admitted = hc.beginTask()
++	} else {
++		admitted = admit(hc.owner, hc.beginTask)
++	}
++	if !admitted {
+ 		return
+ 	}
+ 	defer hc.tasks.Done()
+@@ -230,7 +247,7 @@ func (hc *HealthCheck) run(single *singledo.Single[struct{}], profiled bool) {
+ 		id := utils.NewUUIDV4().String()
+ 		log.Debugln("Start New Health Checking {%s}", id)
+ 		b := new(errgroup.Group)
+-		b.SetLimit(10)
++		b.SetLimit(probeFanout)
+ 
+ 		// execute default health check
+ 		option := &extraOption{filters: nil, expectedStatus: hc.expectedStatus}
+@@ -245,7 +262,6 @@ func (hc *HealthCheck) run(single *singledo.Single[struct{}], profiled bool) {
+ 			}
+ 		}
+ 		_ = b.Wait()
+-		hc.lastCheck.Store(time.Now())
+ 		log.Debugln("Finish A Health Checking {%s}", id)
+ 		return struct{}{}, nil
+ 	})
+@@ -353,8 +369,12 @@ func (hc *HealthCheck) option(url string) *extraOption {
+ 	return &extraOption{expectedStatus: hc.expectedStatus}
+ }
+ 
+-// maxPingChecks is how many checks of a profile loop run at once.
+-const maxPingChecks = 10
++// probeFanout caps how many node checks a provider (or a ping-config cycle)
++// runs at once, so a large subscription cannot create a goroutine per node.
++const probeFanout = 10
++
++// maxPingChecks is the profile loop's share of the same bound.
++const maxPingChecks = probeFanout
+ 
+ // pingLoop checks the nodes at url by its ping-config profile: a cycle of
+ // Interval × Sampling, each node checked Sampling times at random moments
+@@ -403,12 +423,23 @@ func (hc *HealthCheck) admitTask() bool {
+ 	return admit(hc.owner, hc.beginTask)
+ }
+ 
++// tracks reports whether proxy is still in the provider's current list, so a
++// cycle that outlives a refresh does not probe a node that was removed.
++func (hc *HealthCheck) tracks(proxy C.Proxy) bool {
++	for _, current := range hc.proxySnapshot() {
++		if current == proxy {
++			return true
++		}
++	}
++	return false
++}
++
+ // pingCycle runs one cycle's slots. A node another provider or group
+ // already schedules at url is left to it; a node checked by someone else
+ // (a manual test, a failed dial) less than half an interval ago is skipped
+ // once. own holds, per node, when the loop's own last check of it ends.
+ func (hc *HealthCheck) pingCycle(url string, profile *pingconfig.Profile, rnd *rand.Rand, sem chan struct{}, own map[C.Proxy]time.Time, start time.Time) {
+-	if !hc.beginTask() {
++	if !hc.admitTask() {
+ 		return
+ 	}
+ 	defer hc.tasks.Done()
+@@ -453,6 +484,10 @@ func (hc *HealthCheck) pingCycle(url string, profile *pingconfig.Profile, rnd *r
+ 			return
+ 		}
+ 		proxy := nodes[slot.Node]
++		if !hc.tracks(proxy) {
++			// a refresh replaced the list; the next round probes the new one
++			continue
++		}
+ 		if history, ok := proxy.(interface{ DelayHistoryForTestUrl(string) []C.DelayHistory }); ok {
+ 			if h := history.DelayHistoryForTestUrl(url); len(h) > 0 {
+ 				last := h[len(h)-1].Time
+diff --git a/adapter/provider/healthcheck_lifecycle_test.go b/adapter/provider/healthcheck_lifecycle_test.go
+index 1e5e00f..2dec716 100644
+--- a/adapter/provider/healthcheck_lifecycle_test.go
++++ b/adapter/provider/healthcheck_lifecycle_test.go
+@@ -95,19 +95,24 @@ func TestHealthWakeRechecksOwnSuppressionAndScreen(t *testing.T) {
+ 		hc := NewHealthCheck([]C.Proxy{p}, plainURL, 100, 1, false, nil)
+ 		hc.interval = 5 * time.Millisecond
+ 		hc.owner = "a"
+-		SetScreenOff(off)
++		SetScreenOff(false)
+ 		SetAutoHealthCheckSuppressed([]string{"a", "b"})
+ 		go hc.process()
+-		require.Eventually(t, func() bool { return p.count(plainURL) == 1 }, time.Second, time.Millisecond)
+-		time.Sleep(15 * time.Millisecond)
++		require.Never(t, func() bool { return p.count(plainURL) > 0 }, 30*time.Millisecond, time.Millisecond,
++			"a suppressed provider probes nothing at startup")
+ 		SetAutoHealthCheckSuppressed([]string{"a"})
+-		require.Never(t, func() bool { return p.count(plainURL) > 1 }, 30*time.Millisecond, time.Millisecond)
++		require.Never(t, func() bool { return p.count(plainURL) > 0 }, 20*time.Millisecond, time.Millisecond,
++			"the released namesake does not unsuppress this provider")
++		SetScreenOff(off)
+ 		SetAutoHealthCheckSuppressed(nil)
+ 		if off {
+-			require.Never(t, func() bool { return p.count(plainURL) > 1 }, 30*time.Millisecond, time.Millisecond)
++			require.Never(t, func() bool { return p.count(plainURL) > 0 }, 30*time.Millisecond, time.Millisecond)
++		} else {
++			require.Eventually(t, func() bool { return p.count(plainURL) > 0 }, time.Second, time.Millisecond)
+ 		}
+ 		hc.close()
+ 		SetScreenOff(false)
++		SetAutoHealthCheckSuppressed(nil)
+ 	}
+ }
+ 
+diff --git a/adapter/provider/healthcheck_policy_test.go b/adapter/provider/healthcheck_policy_test.go
+new file mode 100644
+index 0000000..641bbbd
+--- /dev/null
++++ b/adapter/provider/healthcheck_policy_test.go
+@@ -0,0 +1,178 @@
++package provider
++
++import (
++	"context"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/common/utils"
++	C "github.com/metacubex/mihomo/constant"
++
++	"github.com/stretchr/testify/require"
++)
++
++// A provider started while its check is suppressed probes nothing, even
++// though its process loop stays ready to resume.
++func TestSuppressedStartupRunsNoProbe(t *testing.T) {
++	resetProbePolicy(t)
++	SetAutoHealthCheckSuppressed([]string{"product"})
++	node := newPingProxy("node")
++	hc := NewHealthCheck([]C.Proxy{node}, plainURL, 500, 1, false, nil)
++	hc.owner = "product"
++	bp := &baseProvider{name: "product", healthCheck: hc}
++	defer hc.close()
++
++	require.NoError(t, bp.Initial())
++	require.Never(t, func() bool { return node.count(plainURL) > 0 }, 40*time.Millisecond, time.Millisecond)
++}
++
++// A subscription refresh while suppressed starts no probe; after the policy
++// releases the provider, the next refresh does.
++func TestSuppressedProviderUpdateRunsNoProbe(t *testing.T) {
++	resetProbePolicy(t)
++	SetAutoHealthCheckSuppressed([]string{"product"})
++	node := newPingProxy("node")
++	hc := NewHealthCheck([]C.Proxy{node}, plainURL, 500, 1, false, nil)
++	hc.owner = "product"
++	bp := &baseProvider{name: "product", healthCheck: hc}
++	defer hc.close()
++
++	bp.setProxies([]C.Proxy{node})
++	require.Never(t, func() bool { return node.count(plainURL) > 0 }, 40*time.Millisecond, time.Millisecond)
++
++	SetAutoHealthCheckSuppressed(nil)
++	bp.setProxies([]C.Proxy{node})
++	require.Eventually(t, func() bool { return node.count(plainURL) > 0 }, time.Second, time.Millisecond)
++}
++
++// check itself reads the policy under the same lock the setters hold: a
++// suppression installed before the lock is released is observed by a check
++// already waiting.
++func TestCheckAdmissionSharesThePolicyLock(t *testing.T) {
++	resetProbePolicy(t)
++	node := newPingProxy("node")
++	hc := NewHealthCheck([]C.Proxy{node}, plainURL, 500, 300, false, nil)
++	hc.owner = "product"
++	defer hc.close()
++
++	screenMu.Lock()
++	hcSuppressed = map[string]struct{}{hc.owner: {}}
++	done := make(chan struct{})
++	go func() {
++		hc.check()
++		close(done)
++	}()
++	require.Never(t, func() bool { return node.count(plainURL) > 0 }, 30*time.Millisecond, time.Millisecond)
++	screenMu.Unlock()
++	<-done
++	require.Zero(t, node.count(plainURL))
++}
++
++// A manual API health check is the explicit exception to the policy.
++func TestManualHealthCheckIgnoresSuppression(t *testing.T) {
++	resetProbePolicy(t)
++	SetScreenOff(true)
++	SetAutoHealthCheckSuppressed([]string{"product"})
++	node := newPingProxy("node")
++	hc := NewHealthCheck([]C.Proxy{node}, plainURL, 500, 1, false, nil)
++	hc.owner = "product"
++	bp := &baseProvider{name: "product", healthCheck: hc}
++	defer hc.close()
++
++	bp.HealthCheck()
++	require.Equal(t, 1, node.count(plainURL))
++}
++
++// A cycle that is rejected by admission registers no slot and runs no probe.
++func TestRejectedPingCycleRunsNoProbe(t *testing.T) {
++	resetProbePolicy(t)
++	profile := pingProfile(pingURL, 10*time.Millisecond, 2)
++	activate(t, profile)
++	proxies, fakes := pingProxies(3)
++	hc := NewHealthCheck(proxies, pingURL, 1000, 300, false, nil)
++	hc.owner = "product"
++	defer hc.close()
++
++	SetAutoHealthCheckSuppressed([]string{"product"})
++	runCycle(hc, profile, map[C.Proxy]time.Time{})
++	for _, fake := range fakes {
++		require.Zero(t, fake.count(pingURL), fake.name)
++	}
++}
++
++type fanoutGate struct {
++	mu      sync.Mutex
++	active  int
++	peak    int
++	release chan struct{}
++}
++
++func (g *fanoutGate) enter() {
++	g.mu.Lock()
++	g.active++
++	if g.active > g.peak {
++		g.peak = g.active
++	}
++	g.mu.Unlock()
++}
++
++func (g *fanoutGate) leave() {
++	g.mu.Lock()
++	g.active--
++	g.mu.Unlock()
++}
++
++func (g *fanoutGate) high() int {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	return g.peak
++}
++
++// gatedProxy blocks each URLTest until the gate opens, reporting the peak.
++type gatedProxy struct {
++	C.Proxy
++	name string
++	gate *fanoutGate
++}
++
++func (p *gatedProxy) Name() string { return p.name }
++
++func (p *gatedProxy) URLTest(ctx context.Context, _ string, _ utils.IntRanges[uint16]) (uint16, error) {
++	p.gate.enter()
++	defer p.gate.leave()
++	select {
++	case <-p.gate.release:
++	case <-ctx.Done():
++		return 0, ctx.Err()
++	}
++	return 10, nil
++}
++
++func (p *gatedProxy) AliveForTestUrl(string) bool { return true }
++
++func (p *gatedProxy) LastDelayForTestUrl(string) uint16 { return 10 }
++
++// A large subscription does not create one goroutine per node: the run's
++// fan-out stops at the policy value.
++func TestCheckFanoutIsBounded(t *testing.T) {
++	resetProbePolicy(t)
++	gate := &fanoutGate{release: make(chan struct{})}
++	proxies := make([]C.Proxy, 0, 50)
++	for i := range 50 {
++		proxies = append(proxies, &gatedProxy{name: string(rune('a' + i)), gate: gate})
++	}
++	hc := NewHealthCheck(proxies, plainURL, 10000, 300, false, nil)
++	defer hc.close()
++
++	done := make(chan struct{})
++	go func() {
++		hc.check()
++		close(done)
++	}()
++	require.Eventually(t, func() bool { return gate.high() >= probeFanout }, time.Second, time.Millisecond)
++	require.LessOrEqual(t, gate.high(), probeFanout)
++	close(gate.release)
++	<-done
++	require.LessOrEqual(t, gate.high(), probeFanout)
++}
+diff --git a/adapter/provider/provider.go b/adapter/provider/provider.go
+index c9dc0c4..342b7a3 100644
+--- a/adapter/provider/provider.go
++++ b/adapter/provider/provider.go
+@@ -69,8 +69,12 @@ func (bp *baseProvider) Initial() error {
+ 	return nil
+ }
+ 
++// HealthCheck runs a check now for an explicit manual request (the API
++// health-check endpoint) or a group's check after repeated dial failures.
++// Unlike the scheduled tick, a provider update and startup, it is not deferred
++// by the probe policy: the caller asked for it.
+ func (bp *baseProvider) HealthCheck() {
+-	bp.healthCheck.check()
++	bp.healthCheck.forceCheck()
+ }
+ 
+ func (bp *baseProvider) Type() P.ProviderType {

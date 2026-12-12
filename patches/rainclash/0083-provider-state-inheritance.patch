@@ -1,0 +1,671 @@
+Provider refresh keeps node health by stable identity
+
+Source: own fix; a refresh rebuilds proxy objects, so the measured alive flag and delay histories must follow the same node instead of being lost.
+
+diff --git a/adapter/adapter.go b/adapter/adapter.go
+index 454d249..2ef5ce3 100644
+--- a/adapter/adapter.go
++++ b/adapter/adapter.go
+@@ -44,6 +44,62 @@ type Proxy struct {
+ 	extra   xsync.Map[string, *internalProxyState]
+ }
+ 
++// HealthIdentity is what makes two proxy objects the same node across a
++// provider refresh. The provider keeps a node's measured health only while all
++// of these fields match; a changed server, type or provider is a new node.
++type HealthIdentity struct {
++	Provider string
++	Name     string
++	Type     C.AdapterType
++	Addr     string
++}
++
++// HealthIdentity returns the node identity of the proxy.
++func (p *Proxy) HealthIdentity() HealthIdentity {
++	return HealthIdentity{
++		Provider: p.ProxyInfo().ProviderName,
++		Name:     p.Name(),
++		Type:     p.Type(),
++		Addr:     p.Addr(),
++	}
++}
++
++// InheritHealth copies prior's alive flag and delay histories, global and per
++// test url, when prior is the same node. The histories are cloned, never
++// shared: the old list can be probed or read while it is replaced.
++func (p *Proxy) InheritHealth(prior C.Proxy) bool {
++	source, ok := prior.(*Proxy)
++	if !ok || source == nil || source == p {
++		return false
++	}
++	if source.HealthIdentity() != p.HealthIdentity() {
++		return false
++	}
++
++	p.alive.Store(source.alive.Load())
++	p.history = cloneHistory(source.history)
++
++	extra := xsync.Map[string, *internalProxyState]{}
++	source.extra.Range(func(url string, state *internalProxyState) bool {
++		extra.Store(url, &internalProxyState{
++			alive:   atomic.NewBool(state.alive.Load()),
++			history: cloneHistory(state.history),
++		})
++		return true
++	})
++	p.extra = extra
++	return true
++}
++
++func cloneHistory(source *queue.Queue[C.DelayHistory]) *queue.Queue[C.DelayHistory] {
++	items := source.Copy()
++	clone := queue.New[C.DelayHistory](int64(len(items)))
++	for _, item := range items {
++		clone.Put(item)
++	}
++	return clone
++}
++
+ // Annotations are the description and favorite mark the node's own config carries.
+ func (p *Proxy) Annotations() (desc string, favorite bool) {
+ 	return p.desc, p.favorite
+diff --git a/adapter/outboundgroup/fallback.go b/adapter/outboundgroup/fallback.go
+index b3ea3a5..c34c3c5 100644
+--- a/adapter/outboundgroup/fallback.go
++++ b/adapter/outboundgroup/fallback.go
+@@ -17,10 +17,11 @@ type FallbackOption struct{}
+ 
+ type Fallback struct {
+ 	*GroupBase
+-	disableUDP     bool
+-	testUrl        string
+-	selected       string
+-	expectedStatus string
++	disableUDP       bool
++	testUrl          string
++	selected         string
++	selectedProvider string
++	expectedStatus   string
+ }
+ 
+ func (f *Fallback) Now() string {
+@@ -102,33 +103,58 @@ func (f *Fallback) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
+ 	return proxy
+ }
+ 
++// providerIdentity is the provider a group member came from; own proxies of a
++// compatible provider carry theirs too.
++func providerIdentity(proxy C.Proxy) string {
++	return proxy.ProxyInfo().ProviderName
++}
++
+ func (f *Fallback) findAliveProxy(touch bool) C.Proxy {
+ 	proxies := f.GetProxies(touch)
++	pin, pinProvider := f.selected, f.selectedProvider
++	var firstAlive C.Proxy
+ 	for _, proxy := range proxies {
+-		if len(f.selected) == 0 {
++		if pin != "" && proxy.Name() == pin {
++			if pinProvider != "" && providerIdentity(proxy) != pinProvider {
++				// A namesake from another provider is not the pinned node.
++				continue
++			}
+ 			if proxy.AliveForTestUrl(f.testUrl) {
+ 				return proxy
+ 			}
+-		} else {
+-			if proxy.Name() == f.selected {
+-				if proxy.AliveForTestUrl(f.testUrl) {
+-					return proxy
+-				} else {
+-					f.selected = ""
+-				}
+-			}
++			// The pinned node is here but dead: keep the pin for its return
++			// and use another alive member meanwhile.
++			continue
++		}
++		if firstAlive == nil && proxy.AliveForTestUrl(f.testUrl) {
++			firstAlive = proxy
+ 		}
+ 	}
+-
++	if firstAlive != nil {
++		return firstAlive
++	}
++	// Nothing is alive. Keep the upstream choice of the first member, except
++	// that a missing pin never resolves to a namesake from another provider.
++	for _, proxy := range proxies {
++		if pin != "" && proxy.Name() == pin && pinProvider != "" && providerIdentity(proxy) != pinProvider {
++			continue
++		}
++		return proxy
++	}
++	if pin != "" && pinProvider != "" {
++		return f.EmptyFallback()
++	}
+ 	return proxies[0]
+ }
+ 
+ func (f *Fallback) Set(name string) error {
+ 	var p C.Proxy
+ 	for _, proxy := range f.GetProxies(false) {
+-		if proxy.Name() == name {
++		if proxy.Name() != name {
++			continue
++		}
++		if p == nil || (f.selectedProvider != "" && providerIdentity(proxy) == f.selectedProvider) {
+ 			p = proxy
+-			break
+ 		}
+ 	}
+ 
+@@ -137,6 +163,7 @@ func (f *Fallback) Set(name string) error {
+ 	}
+ 
+ 	f.selected = name
++	f.selectedProvider = providerIdentity(p)
+ 	if !p.AliveForTestUrl(f.testUrl) {
+ 		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(5000))
+ 		defer cancel()
+@@ -149,6 +176,13 @@ func (f *Fallback) Set(name string) error {
+ 
+ func (f *Fallback) ForceSet(name string) {
+ 	f.selected = name
++	f.selectedProvider = ""
++	for _, proxy := range f.GetProxies(false) {
++		if proxy.Name() == name {
++			f.selectedProvider = providerIdentity(proxy)
++			break
++		}
++	}
+ }
+ 
+ func (f *Fallback) Providers() []P.ProxyProvider {
+diff --git a/adapter/outboundgroup/fallback_pin_test.go b/adapter/outboundgroup/fallback_pin_test.go
+new file mode 100644
+index 0000000..94b20ae
+--- /dev/null
++++ b/adapter/outboundgroup/fallback_pin_test.go
+@@ -0,0 +1,175 @@
++package outboundgroup
++
++import (
++	"context"
++	"errors"
++	"sync"
++	"testing"
++
++	"github.com/metacubex/mihomo/adapter"
++	"github.com/metacubex/mihomo/adapter/outbound"
++	C "github.com/metacubex/mihomo/constant"
++	P "github.com/metacubex/mihomo/constant/provider"
++
++	"github.com/stretchr/testify/require"
++)
++
++const pinURL = "http://pin.test/204"
++
++type pinDeadAdapter struct {
++	C.ProxyAdapter
++	name     string
++	provider string
++}
++
++func (a *pinDeadAdapter) Name() string           { return a.name }
++func (a *pinDeadAdapter) Addr() string           { return "203.0.113.1:443" }
++func (a *pinDeadAdapter) Type() C.AdapterType    { return C.Vless }
++func (a *pinDeadAdapter) ProxyInfo() C.ProxyInfo { return C.ProxyInfo{ProviderName: a.provider} }
++
++func (a *pinDeadAdapter) DialContext(context.Context, *C.Metadata) (C.Conn, error) {
++	return nil, errors.New("node unreachable")
++}
++
++func alivePinProxy(name, provider string) C.Proxy {
++	return adapter.NewProxy(outbound.NewDirectWithOption(outbound.DirectOption{
++		BasicOption: outbound.BasicOption{ProviderName: provider},
++		Name:        name,
++	}))
++}
++
++func deadPinProxy(t *testing.T, name, provider string) C.Proxy {
++	t.Helper()
++	proxy := adapter.NewProxy(&pinDeadAdapter{name: name, provider: provider})
++	_, err := proxy.URLTest(context.Background(), pinURL, nil)
++	require.Error(t, err)
++	require.False(t, proxy.AliveForTestUrl(pinURL))
++	return proxy
++}
++
++type pinProvider struct {
++	P.ProxyProvider
++	name string
++	mu   sync.Mutex
++	list []C.Proxy
++	ver  uint32
++}
++
++func newPinProvider(name string, proxies ...C.Proxy) *pinProvider {
++	return &pinProvider{name: name, list: proxies, ver: 1}
++}
++
++func (p *pinProvider) Name() string               { return p.name }
++func (p *pinProvider) VehicleType() P.VehicleType { return P.File }
++func (p *pinProvider) Touch()                     {}
++func (p *pinProvider) HealthCheckURL() string     { return "" }
++
++func (p *pinProvider) Proxies() []C.Proxy {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	return p.list
++}
++
++func (p *pinProvider) Version() uint32 {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	return p.ver
++}
++
++func (p *pinProvider) set(proxies ...C.Proxy) {
++	p.mu.Lock()
++	p.list = proxies
++	p.ver++
++	p.mu.Unlock()
++}
++
++func pinnedFallback(t *testing.T, providers ...P.ProxyProvider) *Fallback {
++	t.Helper()
++	empty := alivePinProxy("EMPTY", "")
++	return &Fallback{
++		GroupBase: NewGroupBase(GroupBaseOption{
++			Name:          "pin",
++			Type:          C.Fallback,
++			EmptyFallback: empty,
++			Providers:     providers,
++		}),
++		testUrl:          pinURL,
++		selected:         "node",
++		selectedProvider: "a",
++	}
++}
++
++// A namesake from another provider never stands in for the pinned node.
++func TestFallbackPinSkipsAnotherProvidersNamesake(t *testing.T) {
++	a := newPinProvider("a")
++	b := newPinProvider("b", alivePinProxy("node", "b"), alivePinProxy("other", "b"))
++	f := pinnedFallback(t, a, b)
++
++	got := f.findAliveProxy(false)
++	require.Equal(t, "other", got.Name())
++	require.Equal(t, "b", providerIdentity(got))
++	require.Equal(t, "node", f.selected, "the pin is remembered for its return")
++}
++
++// Even as the last resort, a namesake from another provider is not used; the
++// group falls back to its explicit empty fallback.
++func TestFallbackPinRefusesALastResortNamesake(t *testing.T) {
++	a := newPinProvider("a")
++	b := newPinProvider("b", alivePinProxy("node", "b"))
++	f := pinnedFallback(t, a, b)
++
++	got := f.findAliveProxy(false)
++	require.Equal(t, "EMPTY", got.Name())
++	require.Equal(t, "node", f.selected)
++}
++
++// A missing pin behaves as unselected: the first alive member wins, not the
++// first (possibly dead) member in provider order.
++func TestFallbackMissingPinPicksAnAliveMember(t *testing.T) {
++	a := newPinProvider("a")
++	b := newPinProvider("b", deadPinProxy(t, "first", "b"), alivePinProxy("second", "b"))
++	f := pinnedFallback(t, a, b)
++
++	got := f.findAliveProxy(false)
++	require.Equal(t, "second", got.Name())
++	require.Equal(t, "node", f.selected)
++}
++
++// When the pinned node comes back from its provider, the remembered pin takes
++// effect again.
++func TestFallbackPinReturnsToItsProvider(t *testing.T) {
++	a := newPinProvider("a")
++	b := newPinProvider("b", alivePinProxy("other", "b"))
++	f := pinnedFallback(t, a, b)
++
++	require.Equal(t, "other", f.Now())
++	require.Equal(t, "node", f.selected)
++
++	a.set(alivePinProxy("node", "a"))
++	got := f.findAliveProxy(false)
++	require.Equal(t, "node", got.Name())
++	require.Equal(t, "a", providerIdentity(got))
++}
++
++// A dead pinned node is not replaced by a live namesake elsewhere.
++func TestFallbackDeadPinIsNotReplacedByName(t *testing.T) {
++	a := newPinProvider("a", deadPinProxy(t, "node", "a"))
++	b := newPinProvider("b", alivePinProxy("node", "b"))
++	f := pinnedFallback(t, a, b)
++
++	got := f.findAliveProxy(false)
++	require.Equal(t, "node", got.Name())
++	require.Equal(t, "a", providerIdentity(got))
++}
++
++// Set remembers which provider the selected name belongs to.
++func TestFallbackSetRemembersTheProvider(t *testing.T) {
++	a := newPinProvider("a", alivePinProxy("node", "a"))
++	b := newPinProvider("b", alivePinProxy("node", "b"))
++	f := pinnedFallback(t, a, b)
++
++	require.NoError(t, f.Set("node"))
++	require.Equal(t, "node", f.selected)
++	require.Equal(t, "a", f.selectedProvider)
++	require.Equal(t, "a", providerIdentity(f.findAliveProxy(false)))
++}
+diff --git a/adapter/provider/provider.go b/adapter/provider/provider.go
+index 342b7a3..00fa4a3 100644
+--- a/adapter/provider/provider.go
++++ b/adapter/provider/provider.go
+@@ -108,6 +108,7 @@ func (bp *baseProvider) RegisterHealthCheckTask(url string, expectedStatus utils
+ func (bp *baseProvider) setProxies(proxies []C.Proxy) {
+ 	bp.mutex.Lock()
+ 	defer bp.mutex.Unlock()
++	inheritProxyHealth(bp.proxies, proxies)
+ 	bp.proxies = proxies
+ 	bp.version += 1
+ 	bp.healthCheck.setProxies(proxies)
+@@ -116,6 +117,47 @@ func (bp *baseProvider) setProxies(proxies []C.Proxy) {
+ 	}
+ }
+ 
++type healthIdentity interface {
++	HealthIdentity() adapter.HealthIdentity
++}
++
++type healthInheritor interface {
++	InheritHealth(C.Proxy) bool
++}
++
++// inheritProxyHealth carries a node's measured health across a refresh when
++// the old and new entries are the same node. A provider update otherwise
++// rebuilds every proxy object, losing the alive flag and delay histories.
++func inheritProxyHealth(previous, next []C.Proxy) {
++	if len(previous) == 0 || len(next) == 0 {
++		return
++	}
++	byIdentity := make(map[adapter.HealthIdentity]C.Proxy, len(previous))
++	for _, proxy := range previous {
++		identity, ok := proxy.(healthIdentity)
++		if !ok {
++			continue
++		}
++		byIdentity[identity.HealthIdentity()] = proxy
++	}
++	if len(byIdentity) == 0 {
++		return
++	}
++	for _, proxy := range next {
++		identity, ok := proxy.(healthIdentity)
++		if !ok {
++			continue
++		}
++		prior, ok := byIdentity[identity.HealthIdentity()]
++		if !ok {
++			continue
++		}
++		if inheritor, ok := proxy.(healthInheritor); ok {
++			inheritor.InheritHealth(prior)
++		}
++	}
++}
++
+ func (bp *baseProvider) Close() error {
+ 	bp.healthCheck.close()
+ 	return nil
+diff --git a/adapter/provider/provider_state_test.go b/adapter/provider/provider_state_test.go
+new file mode 100644
+index 0000000..33bbc73
+--- /dev/null
++++ b/adapter/provider/provider_state_test.go
+@@ -0,0 +1,240 @@
++package provider
++
++import (
++	"bufio"
++	"context"
++	"errors"
++	"io"
++	"math/rand"
++	"net"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/adapter"
++	N "github.com/metacubex/mihomo/common/net"
++	"github.com/metacubex/mihomo/common/utils"
++	"github.com/metacubex/mihomo/component/pingconfig"
++	C "github.com/metacubex/mihomo/constant"
++
++	"github.com/stretchr/testify/require"
++)
++
++// inheritedConn gives the pipe the connection interface URLTest expects.
++type inheritedConn struct {
++	N.ExtendedConn
++}
++
++func (c inheritedConn) Chains() C.Chain               { return nil }
++func (c inheritedConn) ProviderChains() C.Chain       { return nil }
++func (c inheritedConn) AppendToChains(C.ProxyAdapter) {}
++func (c inheritedConn) RemoteDestination() string     { return "" }
++
++// statefulAdapter serves a 204 over a pipe, or refuses the dial when dead, so
++// the tests can seed the proxy's own health state through URLTest.
++type statefulAdapter struct {
++	C.ProxyAdapter
++	name     string
++	addr     string
++	provider string
++	kind     C.AdapterType
++	dead     bool
++}
++
++func (a *statefulAdapter) Name() string           { return a.name }
++func (a *statefulAdapter) Addr() string           { return a.addr }
++func (a *statefulAdapter) Type() C.AdapterType    { return a.kind }
++func (a *statefulAdapter) ProxyInfo() C.ProxyInfo { return C.ProxyInfo{ProviderName: a.provider} }
++
++func (a *statefulAdapter) DialContext(context.Context, *C.Metadata) (C.Conn, error) {
++	if a.dead {
++		return nil, errors.New("node unreachable")
++	}
++	client, server := net.Pipe()
++	go answerNoContent(server)
++	return inheritedConn{N.NewRefConn(client, nil)}, nil
++}
++
++func answerNoContent(conn net.Conn) {
++	defer conn.Close()
++	reader := bufio.NewReader(conn)
++	for {
++		line, err := reader.ReadString('\n')
++		if err != nil || line == "\r\n" {
++			break
++		}
++	}
++	_, _ = io.WriteString(conn, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
++}
++
++func stateProxy(name, addr, provider string, kind C.AdapterType, dead bool) *adapter.Proxy {
++	return adapter.NewProxy(&statefulAdapter{name: name, addr: addr, provider: provider, kind: kind, dead: dead})
++}
++
++const stateURL = "http://health.test/204"
++
++// A refresh copies the last measured alive flag and delay histories, global and
++// per test url, for a node whose identity is unchanged.
++func TestRefreshInheritsHealthByIdentity(t *testing.T) {
++	const (
++		name = "hk"
++		addr = "203.0.113.1:443"
++	)
++	alive := stateProxy(name, addr, "airport", C.Vless, false)
++	dead := stateProxy("us", "203.0.113.2:443", "airport", C.Vless, true)
++	_, err := alive.URLTest(context.Background(), stateURL, nil)
++	require.NoError(t, err)
++	_, err = dead.URLTest(context.Background(), stateURL, nil)
++	require.Error(t, err)
++	require.True(t, alive.AliveForTestUrl(stateURL))
++	require.False(t, dead.AliveForTestUrl(stateURL))
++
++	hc := NewHealthCheck(nil, "", 100, 0, false, nil)
++	defer hc.close()
++	bp := &baseProvider{name: "airport", proxies: []C.Proxy{alive, dead}, healthCheck: hc}
++
++	nextAlive := stateProxy(name, addr, "airport", C.Vless, false)
++	nextDead := stateProxy("us", "203.0.113.2:443", "airport", C.Vless, true)
++	bp.setProxies([]C.Proxy{nextAlive, nextDead})
++
++	require.True(t, nextAlive.AliveForTestUrl(stateURL))
++	require.True(t, nextAlive.AliveForTestUrl("http://other.test"))
++	require.Equal(t, alive.LastDelayForTestUrl(stateURL), nextAlive.LastDelayForTestUrl(stateURL))
++	require.Equal(t, alive.DelayHistoryForTestUrl(stateURL), nextAlive.DelayHistoryForTestUrl(stateURL))
++	require.Equal(t, alive.DelayHistory(), nextAlive.DelayHistory())
++
++	require.False(t, nextDead.AliveForTestUrl(stateURL))
++	require.Equal(t, dead.DelayHistoryForTestUrl(stateURL), nextDead.DelayHistoryForTestUrl(stateURL))
++
++	// The histories are copies: probing the replaced node does not grow the
++	// current one's history.
++	before := len(nextAlive.DelayHistoryForTestUrl(stateURL))
++	_, err = alive.URLTest(context.Background(), stateURL, nil)
++	require.NoError(t, err)
++	require.Equal(t, before, len(nextAlive.DelayHistoryForTestUrl(stateURL)))
++}
++
++// A later refresh inherits the state the previous replacement measured.
++func TestRepeatedRefreshKeepsLastMeasuredState(t *testing.T) {
++	addr := "203.0.113.10:443"
++	hc := NewHealthCheck(nil, "", 100, 0, false, nil)
++	defer hc.close()
++	bp := &baseProvider{name: "airport", healthCheck: hc}
++
++	first := stateProxy("jp", addr, "airport", C.Vless, false)
++	bp.setProxies([]C.Proxy{first})
++	_, err := first.URLTest(context.Background(), stateURL, nil)
++	require.NoError(t, err)
++
++	second := stateProxy("jp", addr, "airport", C.Vless, false)
++	bp.setProxies([]C.Proxy{second})
++	require.Equal(t, first.LastDelayForTestUrl(stateURL), second.LastDelayForTestUrl(stateURL))
++
++	_, err = second.URLTest(context.Background(), stateURL, nil)
++	require.NoError(t, err)
++	third := stateProxy("jp", addr, "airport", C.Vless, false)
++	bp.setProxies([]C.Proxy{third})
++	require.Equal(t, second.DelayHistoryForTestUrl(stateURL), third.DelayHistoryForTestUrl(stateURL))
++}
++
++// A changed server, type or provider is a different node and starts fresh.
++func TestRefreshChangedIdentityStartsFresh(t *testing.T) {
++	hc := NewHealthCheck(nil, "", 100, 0, false, nil)
++	defer hc.close()
++
++	for name, changed := range map[string]*adapter.Proxy{
++		"server":   stateProxy("hk", "203.0.113.99:443", "airport", C.Vless, false),
++		"type":     stateProxy("hk", "203.0.113.1:443", "airport", C.Trojan, false),
++		"provider": stateProxy("hk", "203.0.113.1:443", "other", C.Vless, false),
++	} {
++		t.Run(name, func(t *testing.T) {
++			old := stateProxy("hk", "203.0.113.1:443", "airport", C.Vless, true)
++			_, err := old.URLTest(context.Background(), stateURL, nil)
++			require.Error(t, err)
++
++			bp := &baseProvider{name: "airport", proxies: []C.Proxy{old}, healthCheck: hc}
++			bp.setProxies([]C.Proxy{changed})
++
++			require.True(t, changed.AliveForTestUrl(stateURL), "a new node starts alive")
++			require.Empty(t, changed.DelayHistoryForTestUrl(stateURL))
++			require.Empty(t, changed.DelayHistory())
++		})
++	}
++}
++
++// removingProxy removes another node from the provider at its first probe,
++// so the plan's later slot must notice the refresh.
++type removingProxy struct {
++	C.Proxy
++	ping *pingProxy
++	hook func()
++}
++
++func (p *removingProxy) Name() string { return p.ping.Name() }
++
++func (p *removingProxy) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (uint16, error) {
++	p.hook()
++	return p.ping.URLTest(ctx, url, expectedStatus)
++}
++
++func (p *removingProxy) DelayHistoryForTestUrl(url string) []C.DelayHistory {
++	return p.ping.DelayHistoryForTestUrl(url)
++}
++
++func (p *removingProxy) AliveForTestUrl(url string) bool { return p.ping.AliveForTestUrl(url) }
++
++func (p *removingProxy) LastDelayForTestUrl(url string) uint16 {
++	return p.ping.LastDelayForTestUrl(url)
++}
++
++// A cycle that outlives a refresh does not probe a node the refresh removed.
++func TestPingCycleSkipsANodeRemovedByARefresh(t *testing.T) {
++	profile := pingProfile(pingURL, 80*time.Millisecond, 1)
++	activate(t, profile)
++	proxies, fakes := pingProxies(3)
++
++	var seed int64
++	for candidate := int64(1); candidate < 1000 && seed == 0; candidate++ {
++		slots := pingconfig.Plan(3, profile, rand.New(rand.NewSource(candidate)))
++		if slots[0].Node != 2 && slots[len(slots)-1].Node == 2 {
++			seed = candidate
++		}
++	}
++	require.NotZero(t, seed, "no plan places the removed node after the first probe")
++
++	hc := NewHealthCheck(proxies, pingURL, 1000, 300, false, nil)
++	defer hc.close()
++	wrapped := make([]C.Proxy, 3)
++	var once sync.Once
++	remove := func() {
++		once.Do(func() { hc.setProxies([]C.Proxy{wrapped[0], wrapped[1]}) })
++	}
++	for i := range wrapped {
++		wrapped[i] = &removingProxy{Proxy: proxies[i], ping: fakes[i], hook: remove}
++	}
++	hc.setProxies(wrapped)
++
++	sem := make(chan struct{}, maxPingChecks)
++	hc.pingCycle(profile.URL, profile, rand.New(rand.NewSource(seed)), sem, map[C.Proxy]time.Time{}, time.Now())
++	for range maxPingChecks {
++		sem <- struct{}{}
++	}
++
++	require.Zero(t, fakes[2].count(pingURL), "a removed node was probed")
++	require.Equal(t, 2, fakes[0].count(pingURL)+fakes[1].count(pingURL))
++}
++
++// The cycle after a refresh probes the new list.
++func TestPingCycleProbesTheRefreshedList(t *testing.T) {
++	profile := pingProfile(pingURL, 5*time.Millisecond, 1)
++	activate(t, profile)
++	old := newPingProxy("old")
++	hc := NewHealthCheck([]C.Proxy{old}, pingURL, 1000, 300, false, nil)
++	defer hc.close()
++	next := newPingProxy("new")
++	hc.setProxies([]C.Proxy{next})
++
++	runCycle(hc, profile, map[C.Proxy]time.Time{})
++	require.Zero(t, old.count(pingURL))
++	require.Equal(t, 1, next.count(pingURL))
++}

@@ -27,7 +27,11 @@ additive=(
   core/0072-xhttp-throughput.patch
   core/0203-grpc-stream-cancel.patch
   core/0204-inbound-address-bounds.patch
+  flclash/0021-tun-settings-lock.patch
   rainclash/0081-dns-failure-response.patch
+  rainclash/0082-probe-admission.patch
+  rainclash/0083-provider-state-inheritance.patch
+  rainclash/0084-resource-cache-atomic.patch
 )
 
 # core/0073 moved from the RainClash layer. The historical core and flclash

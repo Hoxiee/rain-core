@@ -424,6 +424,16 @@ own_fixes = []
 consolidated_from = ["flclash/0003-wait-for-rule-providers.patch"]
 
 [[patch]]
+path = "flclash/0021-tun-settings-lock.patch"
+sha256 = "99c71e15305a7fae4bc6838563382162a7c98d6083afd60e4dcee756cf2ce55e"
+source_claim = "own fix; the single read-merge-sort-compare-apply critical section, the locked GetTunConf snapshot, and the disabled-on-failure retry were written for rain-core."
+files = ["hub/route/configs.go", "listener/listener.go", "listener/tun_settings_lock_test.go"]
+imported_patch_revision = ""
+imported_patch_sha256 = ""
+own_fixes = []
+consolidated_from = []
+
+[[patch]]
 path = "rainclash/0010-adapter-integration.patch"
 sha256 = "142f57802671537273e3a606326d36475f00acbf8ecdbf32434b5933f1516390"
 source_claim = "consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json."
@@ -508,6 +518,36 @@ path = "rainclash/0081-dns-failure-response.patch"
 sha256 = "ba9bcf79daee2811825ad4b39317c940a9126b460fd84372b32e12f88943f638"
 source_claim = "own fix; a rejected or empty DNS reply must still answer the client."
 files = ["dns/server.go", "dns/server_failure_test.go"]
+imported_patch_revision = ""
+imported_patch_sha256 = ""
+own_fixes = []
+consolidated_from = []
+
+[[patch]]
+path = "rainclash/0082-probe-admission.patch"
+sha256 = "d3a79237e143561dedb9acb4b143fd69be7418efbc539231d8fe25d68a5e1bb8"
+source_claim = "own fix; a scheduled tick, provider update, startup or ping-config cycle must pass the same policy admission under its lock, while an explicit manual test stays the documented exception."
+files = ["adapter/provider/healthcheck.go", "adapter/provider/healthcheck_lifecycle_test.go", "adapter/provider/healthcheck_policy_test.go", "adapter/provider/provider.go"]
+imported_patch_revision = ""
+imported_patch_sha256 = ""
+own_fixes = []
+consolidated_from = []
+
+[[patch]]
+path = "rainclash/0083-provider-state-inheritance.patch"
+sha256 = "fe4c3405f5f1584526a0e877a1308d2aefc797a9ac3e89c0c93877cf6591e93d"
+source_claim = "own fix; a refresh rebuilds proxy objects, so the measured alive flag and delay histories must follow the same node instead of being lost."
+files = ["adapter/adapter.go", "adapter/outboundgroup/fallback.go", "adapter/outboundgroup/fallback_pin_test.go", "adapter/provider/provider.go", "adapter/provider/provider_state_test.go"]
+imported_patch_revision = ""
+imported_patch_sha256 = ""
+own_fixes = []
+consolidated_from = []
+
+[[patch]]
+path = "rainclash/0084-resource-cache-atomic.patch"
+sha256 = "7489e4dea74f295e461debc66d16b4093d3afadac25b0e087cd2b61eeb525cfb"
+source_claim = "own fix; a partial or failed cache write must not leave a provider without its last good download."
+files = ["component/resource/vehicle.go", "component/resource/vehicle_atomic_test.go"]
 imported_patch_revision = ""
 imported_patch_sha256 = ""
 own_fixes = []

@@ -1,0 +1,386 @@
+Push TUN setting changes through the device lock
+
+Source: own fix; the single read-merge-sort-compare-apply critical section, the locked GetTunConf snapshot, and the disabled-on-failure retry were written for rain-core.
+
+diff --git a/hub/route/configs.go b/hub/route/configs.go
+index 75c27563..73a6bba7 100644
+--- a/hub/route/configs.go
++++ b/hub/route/configs.go
+@@ -378,7 +378,11 @@ func patchConfigs(w http.ResponseWriter, r *http.Request) {
+ 	listener.ReCreateRedir(pointerOrDefault(general.RedirPort, ports.RedirPort), tunnel.Tunnel)
+ 	listener.ReCreateTProxy(pointerOrDefault(general.TProxyPort, ports.TProxyPort), tunnel.Tunnel)
+ 	listener.ReCreateMixed(pointerOrDefault(general.MixedPort, ports.MixedPort), tunnel.Tunnel)
+-	listener.ReCreateTun(pointerOrDefaultTun(general.Tun, listener.LastTunConf), tunnel.Tunnel)
++	listener.PatchTun(func(tun *LC.Tun) {
++		if general.Tun != nil {
++			*tun = pointerOrDefaultTun(general.Tun, *tun)
++		}
++	}, tunnel.Tunnel)
+ 	listener.ReCreateShadowSocks(pointerOrDefault(general.ShadowSocksConfig, ports.ShadowSocksConfig), tunnel.Tunnel)
+ 	listener.ReCreateVmess(pointerOrDefault(general.VmessConfig, ports.VmessConfig), tunnel.Tunnel)
+ 	listener.ReCreateTuic(pointerOrDefaultTuicServer(general.TuicServer, listener.LastTuicConf), tunnel.Tunnel)
+diff --git a/listener/listener.go b/listener/listener.go
+index ececbc41..9ec1e53b 100644
+--- a/listener/listener.go
++++ b/listener/listener.go
+@@ -42,7 +42,7 @@ var (
+ 	tunnelTCPListeners  = map[string]*LT.Listener{}
+ 	tunnelUDPListeners  = map[string]*LT.PacketConn{}
+ 	inboundListeners    = map[string]C.InboundListener{}
+-	tunLister           *sing_tun.Listener
++	tunLister           tunRuntime
+ 	shadowSocksListener C.MultiAddrListener
+ 	vmessListener       *sing_vmess.Listener
+ 	tuicListener        *tuic.Listener
+@@ -55,7 +55,7 @@ var (
+ 	mixedMux   sync.Mutex
+ 	tunnelMux  sync.Mutex
+ 	inboundMux sync.Mutex
+-	tunMux     sync.Mutex
++	tunMux     sync.RWMutex
+ 	ssMux      sync.Mutex
+ 	vmessMux   sync.Mutex
+ 	tuicMux    sync.Mutex
+@@ -75,6 +75,8 @@ type Ports struct {
+ }
+ 
+ func GetTunConf() LC.Tun {
++	tunMux.RLock()
++	defer tunMux.RUnlock()
+ 	if tunLister == nil {
+ 		return LastTunConf
+ 	}
+@@ -495,24 +497,50 @@ func ReCreateMixed(port int, tunnel C.Tunnel) {
+ 	log.Infoln("Mixed(http+socks) proxy listening at: %s", mixedListener.Address())
+ }
+ 
++// tunRuntime is the live TUN device as the listener package uses it.
++type tunRuntime interface {
++	Config() LC.Tun
++	OnReload()
++	Close() error
++	Address() string
++}
++
++// createTunListener builds the TUN device. It is a variable so tests can
++// observe creation attempts without touching a real interface.
++var createTunListener = func(tunConf LC.Tun, tunnel C.Tunnel) (tunRuntime, error) {
++	return sing_tun.New(tunConf, tunnel)
++}
++
+ func ReCreateTun(tunConf LC.Tun, tunnel C.Tunnel) {
+-	tunConf.Sort()
++	tunMux.Lock()
++	defer tunMux.Unlock()
++	applyTunLocked(tunConf, tunnel)
++}
+ 
++// PatchTun mutates the currently applied TUN config and re-applies it. The
++// merge, sort, compare and apply all run in one critical section, so a patch
++// can never be computed from a config that a concurrent reload replaced.
++func PatchTun(patch func(*LC.Tun), tunnel C.Tunnel) {
+ 	tunMux.Lock()
+-	defer func() {
+-		LastTunConf = tunConf
+-		tunMux.Unlock()
+-	}()
++	defer tunMux.Unlock()
++
++	tunConf := LastTunConf
++	if patch != nil {
++		patch(&tunConf)
++	}
++	applyTunLocked(tunConf, tunnel)
++}
++
++// applyTunLocked owns the TUN state transition. The caller must hold tunMux.
++func applyTunLocked(tunConf LC.Tun, tunnel C.Tunnel) {
++	tunConf.Sort()
+ 
+-	var err error
+ 	defer func() {
+-		if err != nil {
+-			log.Errorln("Start TUN listening error: %s", err.Error())
+-			tunConf.Enable = false
+-		}
++		LastTunConf = tunConf
+ 	}()
+ 
+ 	if tunLister != nil && tunConf.Equal(LastTunConf) {
++		// Nothing changed; keep the live device and only refresh its defaults.
+ 		tunLister.OnReload()
+ 		return
+ 	}
+@@ -523,8 +551,12 @@ func ReCreateTun(tunConf LC.Tun, tunnel C.Tunnel) {
+ 		return
+ 	}
+ 
+-	lister, err := sing_tun.New(tunConf, tunnel)
++	lister, err := createTunListener(tunConf, tunnel)
+ 	if err != nil {
++		// Remember the failure as disabled so a later enable retries instead
++		// of being treated as an equal, already-applied config.
++		log.Errorln("Start TUN listening error: %s", err.Error())
++		tunConf.Enable = false
+ 		return
+ 	}
+ 	tunLister = lister
+@@ -723,5 +755,7 @@ func closeTunListener() {
+ }
+ 
+ func Cleanup() {
++	tunMux.Lock()
++	defer tunMux.Unlock()
+ 	closeTunListener()
+ }
+diff --git a/listener/tun_settings_lock_test.go b/listener/tun_settings_lock_test.go
+new file mode 100644
+index 00000000..bae40ef6
+--- /dev/null
++++ b/listener/tun_settings_lock_test.go
+@@ -0,0 +1,245 @@
++package listener
++
++import (
++	"errors"
++	"sync"
++	"testing"
++
++	C "github.com/metacubex/mihomo/constant"
++	LC "github.com/metacubex/mihomo/listener/config"
++)
++
++type recordedTun struct {
++	mu      sync.Mutex
++	options LC.Tun
++	reloads int
++	closed  bool
++}
++
++func (r *recordedTun) Config() LC.Tun {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	return r.options
++}
++
++func (r *recordedTun) OnReload() {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	r.reloads++
++}
++
++func (r *recordedTun) Close() error {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	r.closed = true
++	return nil
++}
++
++func (r *recordedTun) Address() string { return "recorded-tun" }
++
++func (r *recordedTun) snapshot() (reloads int, closed bool) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	return r.reloads, r.closed
++}
++
++// isolateTunState clears the package TUN state and restores it when the test
++// returns, so a test factory can never leak into another test.
++func isolateTunState(t *testing.T) func() {
++	t.Helper()
++	oldFactory := createTunListener
++	oldLister := tunLister
++	oldConf := LastTunConf
++
++	tunMux.Lock()
++	tunLister = nil
++	LastTunConf = LC.Tun{}
++	tunMux.Unlock()
++
++	return func() {
++		tunMux.Lock()
++		tunLister = oldLister
++		LastTunConf = oldConf
++		tunMux.Unlock()
++		createTunListener = oldFactory
++	}
++}
++
++var errNoTunDevice = errors.New("test: no tun device")
++
++func TestTunPatchStartsFromAppliedSettings(t *testing.T) {
++	restore := isolateTunState(t)
++	defer restore()
++
++	calls := 0
++	creating := make(chan struct{})
++	release := make(chan struct{})
++	createTunListener = func(conf LC.Tun, _ C.Tunnel) (tunRuntime, error) {
++		calls++
++		if calls == 2 {
++			close(creating)
++			<-release
++		}
++		return &recordedTun{options: conf}, nil
++	}
++
++	// Establish the first applied config.
++	ReCreateTun(LC.Tun{Enable: true, Device: "first", MTU: 9000}, nil)
++
++	// A second reload is in flight and holds the lock inside the factory.
++	go ReCreateTun(LC.Tun{Enable: true, Device: "second", MTU: 9000}, nil)
++	<-creating
++
++	patchStarted := make(chan struct{})
++	patchSeen := make(chan LC.Tun, 1)
++	patchDone := make(chan struct{})
++	go func() {
++		defer close(patchDone)
++		close(patchStarted)
++		PatchTun(func(conf *LC.Tun) {
++			patchSeen <- *conf
++			conf.Device = "patched"
++		}, nil)
++	}()
++	<-patchStarted
++
++	// The patch cannot observe the stale first config: it either waits for the
++	// in-flight reload or, if the lock were broken, would merge over "first".
++	close(release)
++	saw := <-patchSeen
++	<-patchDone
++
++	if saw.Device != "second" {
++		t.Fatalf("patch started from %q, want the applied %q", saw.Device, "second")
++	}
++	if !saw.Enable || saw.MTU != 9000 {
++		t.Fatalf("patch did not start from applied settings: %+v", saw)
++	}
++	if got := GetTunConf(); got.Device != "patched" {
++		t.Fatalf("GetTunConf() = %q, want patched", got.Device)
++	}
++}
++
++func TestTunEqualSettingsOnlyReloads(t *testing.T) {
++	restore := isolateTunState(t)
++	defer restore()
++
++	factoryCalls := 0
++	var live *recordedTun
++	createTunListener = func(conf LC.Tun, _ C.Tunnel) (tunRuntime, error) {
++		factoryCalls++
++		live = &recordedTun{options: conf}
++		return live, nil
++	}
++
++	first := LC.Tun{
++		Enable:    true,
++		Device:    "tun0",
++		MTU:       1500,
++		DNSHijack: []string{"0.0.0.0:53", "any:53"},
++	}
++	ReCreateTun(first, nil)
++	if factoryCalls != 1 {
++		t.Fatalf("factory calls after first apply = %d, want 1", factoryCalls)
++	}
++
++	// Same values, different order: sorting must happen before comparing.
++	second := first
++	second.DNSHijack = []string{"any:53", "0.0.0.0:53"}
++	ReCreateTun(second, nil)
++
++	// An equal patch must not recreate either.
++	PatchTun(func(conf *LC.Tun) {
++		conf.DNSHijack = []string{"any:53", "0.0.0.0:53"}
++	}, nil)
++
++	if factoryCalls != 1 {
++		t.Fatalf("factory calls = %d, want no recreation for equal settings", factoryCalls)
++	}
++	reloads, closed := live.snapshot()
++	if reloads != 2 {
++		t.Fatalf("reloads = %d, want 2 (one per equal reload)", reloads)
++	}
++	if closed {
++		t.Fatal("equal settings closed the live device")
++	}
++	if got := GetTunConf(); !got.Enable || got.Device != "tun0" {
++		t.Fatalf("GetTunConf() = %+v, want the live config", got)
++	}
++}
++
++func TestTunFailedCreationStoresDisabledAndRetries(t *testing.T) {
++	restore := isolateTunState(t)
++	defer restore()
++
++	attempts := 0
++	createTunListener = func(conf LC.Tun, _ C.Tunnel) (tunRuntime, error) {
++		attempts++
++		if attempts == 1 {
++			return nil, errNoTunDevice
++		}
++		return &recordedTun{options: conf}, nil
++	}
++
++	conf := LC.Tun{Enable: true, Device: "retry0", MTU: 1500}
++	ReCreateTun(conf, nil)
++	if attempts != 1 {
++		t.Fatalf("attempts = %d, want 1", attempts)
++	}
++	if got := GetTunConf(); got.Enable {
++		t.Fatal("failed creation was not stored as disabled")
++	}
++
++	// The same enabled config must retry instead of being treated as applied.
++	ReCreateTun(conf, nil)
++	if attempts != 2 {
++		t.Fatalf("attempts after retry = %d, want 2", attempts)
++	}
++	if got := GetTunConf(); !got.Enable {
++		t.Fatal("successful retry was not stored as enabled")
++	}
++
++	// Once applied, equal settings only reload.
++	ReCreateTun(conf, nil)
++	if attempts != 2 {
++		t.Fatalf("attempts after equal apply = %d, want 2", attempts)
++	}
++}
++
++func TestTunGetConfConcurrentWithReload(t *testing.T) {
++	restore := isolateTunState(t)
++	defer restore()
++
++	createTunListener = func(conf LC.Tun, _ C.Tunnel) (tunRuntime, error) {
++		return &recordedTun{options: conf}, nil
++	}
++
++	ReCreateTun(LC.Tun{Enable: true, Device: "tun0", MTU: 1500}, nil)
++
++	var wg sync.WaitGroup
++	stop := make(chan struct{})
++	wg.Add(1)
++	go func() {
++		defer wg.Done()
++		for {
++			select {
++			case <-stop:
++				return
++			default:
++				conf := GetTunConf()
++				_ = conf.Device
++				_ = conf.Enable
++				_ = conf.MTU
++			}
++		}
++	}()
++
++	for i := range 200 {
++		ReCreateTun(LC.Tun{Enable: true, Device: "tun0", MTU: uint32(1500 + i%2)}, nil)
++		PatchTun(func(conf *LC.Tun) {
++			conf.MTU = uint32(1500 + (i+1)%2)
++		}, nil)
++	}
++	close(stop)
++	wg.Wait()
++}
