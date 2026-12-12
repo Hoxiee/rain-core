@@ -384,6 +384,56 @@ own_fixes = []
 consolidated_from = []
 
 [[patch]]
+path = "core/0200-hysteria-fragments.patch"
+sha256 = "a1d3bb9a2d8005982f74ee749161f1895ea20b5a3dacf30f5294d5768e28c22f"
+source_claim = "own fix; the defragger kept a slot sized for the previous message, so a"
+files = ["transport/hysteria/core/frag.go", "transport/hysteria/core/frag_test.go"]
+imported_patch_revision = ""
+imported_patch_sha256 = ""
+own_fixes = []
+consolidated_from = []
+
+[[patch]]
+path = "core/0201-sniffer-evidence.patch"
+sha256 = "0da04597281c7dc9f2f4d012b7d70ecc604c5cd644069d78f58f4479e2c92ea5"
+source_claim = "own fix; a silent disconnect must not consume the per-destination skip budget."
+files = ["component/sniffer/dispatcher.go", "component/sniffer/skip_evidence_test.go"]
+imported_patch_revision = ""
+imported_patch_sha256 = ""
+own_fixes = []
+consolidated_from = []
+
+[[patch]]
+path = "core/0202-xhttp-pool-expiry.patch"
+sha256 = "119a6e46d2efab9db419baecdf8fac9647a7cd77ad690122550150cfb9717402"
+source_claim = "own fix; pool selection could hand out an entry past its reusable horizon, and the browser version generators could advertise a pre-release version when the host clock was behind the release anchor."
+files = ["transport/xhttp/browser.go", "transport/xhttp/browser_version_test.go", "transport/xhttp/reuse.go", "transport/xhttp/reuse_expiry_test.go"]
+imported_patch_revision = ""
+imported_patch_sha256 = ""
+own_fixes = []
+consolidated_from = []
+
+[[patch]]
+path = "core/0203-grpc-stream-cancel.patch"
+sha256 = "82f9fe6092d1e00930ad439896a32e4fb67d1ec3e172c9e0dc5e5f57e4b43ade"
+source_claim = "own fix; a closed gRPC stream must abort its in-flight HTTP request instead of leaving it parked, and a later stream must still initialize on the same transport."
+files = ["transport/gun/gun.go", "transport/gun/gun_stream_cancel_test.go"]
+imported_patch_revision = ""
+imported_patch_sha256 = ""
+own_fixes = []
+consolidated_from = []
+
+[[patch]]
+path = "core/0204-inbound-address-bounds.patch"
+sha256 = "703ed4ffdffd484381c0681e22a106f8f4bc328937c060114ecfad3eced84786"
+source_claim = "own fix; malformed address bytes must not be sliced before the declared length is checked."
+files = ["adapter/inbound/util.go", "adapter/inbound/util_test.go"]
+imported_patch_revision = ""
+imported_patch_sha256 = ""
+own_fixes = []
+consolidated_from = []
+
+[[patch]]
 path = "flclash/0010-host.patch"
 sha256 = "533f54c8b39d05eb8fbe92b65fadd0542a9406983dd4225bb0c88c7f5533bec0"
 source_claim = "consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json."
@@ -482,3 +532,13 @@ imported_patch_revision = ""
 imported_patch_sha256 = ""
 own_fixes = []
 consolidated_from = ["rainclash/0010-geo-digest.patch", "rainclash/0011-listener-plumbing.patch", "rainclash/0012-controller-serve-log.patch", "rainclash/0014-random-mlkem.patch", "rainclash/0017-reality-password.patch", "rainclash/0018-ping-config.patch", "rainclash/0020-trusttunnel-quic.patch", "rainclash/0022-freedom-metadata.patch", "rainclash/0024-wireguard-private-config.patch"]
+
+[[patch]]
+path = "rainclash/0081-dns-failure-response.patch"
+sha256 = "ba9bcf79daee2811825ad4b39317c940a9126b460fd84372b32e12f88943f638"
+source_claim = "own fix; a rejected or empty DNS reply must still answer the client."
+files = ["dns/server.go", "dns/server_failure_test.go"]
+imported_patch_revision = ""
+imported_patch_sha256 = ""
+own_fixes = []
+consolidated_from = []

@@ -1,0 +1,477 @@
+gRPC per-stream request cancellation
+
+Source: own fix; a closed gRPC stream must abort its in-flight HTTP request instead of leaving it parked, and a later stream must still initialize on the same transport.
+
+diff --git a/transport/gun/gun.go b/transport/gun/gun.go
+index 586b9b08..b8a3ef66 100644
+--- a/transport/gun/gun.go
++++ b/transport/gun/gun.go
+@@ -54,6 +54,10 @@ type Conn struct {
+ 	reader   io.ReadCloser
+ 	remain   int
+ 
++	// cancel releases this stream's request context. It is set by Dial and
++	// fired exactly once by Close (or by the initialization error path).
++	cancel context.CancelFunc
++
+ 	closeMutex sync.Mutex
+ 	closed     bool
+ 	onClose    func()
+@@ -73,6 +77,9 @@ func (g *Conn) initReader() {
+ 	reader, err := g.initFn(&g.NetAddr)
+ 	if err != nil {
+ 		g.initErr = err
++		if g.cancel != nil {
++			g.cancel()
++		}
+ 		if closer, ok := g.writer.(io.Closer); ok {
+ 			closer.Close()
+ 		}
+@@ -202,6 +209,12 @@ func (g *Conn) Close() error {
+ 	}
+ 	g.closed = true
+ 
++	// Abort the in-flight HTTP request first: a handler that holds the response
++	// open must not keep the request goroutine parked after this Close returns.
++	if g.cancel != nil {
++		g.cancel()
++	}
++
+ 	var errorArr []error
+ 
+ 	if closer, ok := g.writer.(io.Closer); ok {
+@@ -258,6 +271,7 @@ type Transport struct {
+ 	cancel    context.CancelFunc
+ 	closeOnce sync.Once
+ 	count     atomic.Int64
++	roundTrip func(*http.Request) (*http.Response, error)
+ }
+ 
+ func (t *Transport) Close() error {
+@@ -326,6 +340,7 @@ func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Tr
+ 		cfg:       gunCfg,
+ 		ctx:       ctx,
+ 		cancel:    cancel,
++		roundTrip: transport.RoundTrip,
+ 	}
+ 	return wrap
+ }
+@@ -346,6 +361,11 @@ func (t *Transport) Dial() (net.Conn, error) {
+ 
+ 	reader, writer := io.Pipe()
+ 
++	// Every stream owns a request context derived from the transport context.
++	// Closing the stream cancels it, which aborts an HTTP request that the
++	// server has not answered yet instead of leaving it parked forever.
++	streamCtx, streamCancel := context.WithCancel(t.ctx)
++
+ 	header := defaultHeader.Clone()
+ 	if t.cfg.UserAgent != "" {
+ 		header.Set("User-Agent", t.cfg.UserAgent)
+@@ -366,20 +386,21 @@ func (t *Transport) Dial() (net.Conn, error) {
+ 		ProtoMinor: 0,
+ 		Header:     header,
+ 	}
+-	request = request.WithContext(t.ctx)
++	request = request.WithContext(streamCtx)
+ 	initStarted := make(chan struct{})
+ 
+ 	conn := &Conn{
+ 		initFn: func(addr *httputils.NetAddr) (io.ReadCloser, error) {
+ 			close(initStarted)
+ 			request = request.WithContext(httputils.NewAddrContext(addr, request.Context()))
+-			response, err := t.transport.RoundTrip(request)
++			response, err := t.roundTrip(request)
+ 			if err != nil {
+ 				return nil, err
+ 			}
+ 			return response.Body, nil
+ 		},
+ 		writer: writer,
++		cancel: streamCancel,
+ 	}
+ 
+ 	t.count.Add(1)
+diff --git a/transport/gun/gun_stream_cancel_test.go b/transport/gun/gun_stream_cancel_test.go
+new file mode 100644
+index 00000000..e534f3f6
+--- /dev/null
++++ b/transport/gun/gun_stream_cancel_test.go
+@@ -0,0 +1,377 @@
++package gun
++
++import (
++	"bytes"
++	"context"
++	"encoding/binary"
++	"errors"
++	"io"
++	"net"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/common/httputils"
++
++	"github.com/metacubex/http"
++)
++
++// streamSettleWindow is only a deadlock guard for the channel-based assertions
++// below; every test completes through a signal, not through this timer.
++const streamSettleWindow = 10 * time.Second
++
++// scriptTransport builds a Transport whose HTTP exchange is a scripted fake, so
++// stream lifecycle tests never touch a socket.
++func scriptTransport(script func(*http.Request) (*http.Response, error)) (*Transport, context.CancelFunc) {
++	ctx, cancel := context.WithCancel(context.Background())
++	tr := &Transport{cfg: &Config{Host: "stream.test"}, ctx: ctx, cancel: cancel}
++	tr.roundTrip = script
++	return tr, cancel
++}
++
++func okStream(body io.ReadCloser) *http.Response {
++	return &http.Response{StatusCode: http.StatusOK, Body: body}
++}
++
++func waitStream(t *testing.T, ch <-chan error, what string) error {
++	t.Helper()
++	select {
++	case err := <-ch:
++		return err
++	case <-time.After(streamSettleWindow):
++		t.Fatalf("%s did not settle after close", what)
++		return nil
++	}
++}
++
++// ctxBody models a response body that only stops blocking when the request
++// context is cancelled. Close alone does not release its reader.
++type ctxBody struct {
++	ctx      context.Context
++	enter    sync.Once
++	entered  chan struct{}
++	closeOne sync.Once
++	closed   chan struct{}
++	closes   atomic.Int32
++}
++
++func newCtxBody(ctx context.Context) *ctxBody {
++	return &ctxBody{
++		ctx:     ctx,
++		entered: make(chan struct{}),
++		closed:  make(chan struct{}),
++	}
++}
++
++func (b *ctxBody) Read([]byte) (int, error) {
++	b.enter.Do(func() { close(b.entered) })
++	<-b.ctx.Done()
++	return 0, b.ctx.Err()
++}
++
++func (b *ctxBody) Close() error {
++	b.closeOne.Do(func() {
++		b.closes.Add(1)
++		close(b.closed)
++	})
++	return nil
++}
++
++// gunFrame encodes one length-prefixed gRPC message with a single payload.
++func gunFrame(payload []byte) []byte {
++	varLen := UVarintLen(uint64(len(payload)))
++	out := make([]byte, 6+varLen+len(payload))
++	out[0] = 0x00
++	binary.BigEndian.PutUint32(out[1:5], uint32(1+varLen+len(payload)))
++	out[5] = 0x0A
++	binary.PutUvarint(out[6:], uint64(len(payload)))
++	copy(out[6+varLen:], payload)
++	return out
++}
++
++// The server accepts the stream and never answers. Closing the stream must
++// abort that request, so initialization stops instead of waiting forever.
++func TestCloseAbortsUnansweredRequest(t *testing.T) {
++	entered := make(chan struct{})
++	tr, cancelTransport := scriptTransport(func(r *http.Request) (*http.Response, error) {
++		close(entered)
++		<-r.Context().Done()
++		return nil, r.Context().Err()
++	})
++	defer cancelTransport()
++
++	conn, err := tr.Dial()
++	stream := conn.(*Conn)
++	if err != nil {
++		t.Fatalf("dial: %v", err)
++	}
++	<-entered
++
++	initDone := make(chan error, 1)
++	go func() { initDone <- stream.Init() }()
++
++	if err := conn.Close(); err != nil {
++		t.Fatalf("close: %v", err)
++	}
++
++	err = waitStream(t, initDone, "pending request")
++	if !errors.Is(err, context.Canceled) {
++		t.Fatalf("initialization error = %v, want context.Canceled", err)
++	}
++	if got := tr.count.Load(); got != 0 {
++		t.Fatalf("live streams = %d, want 0", got)
++	}
++}
++
++// Cancelling one stream must not poison the transport: the next Dial opens its
++// own request and can read a response.
++func TestSecondStreamInitializesAfterFirstClose(t *testing.T) {
++	var calls atomic.Int32
++	firstEntered := make(chan struct{})
++	tr, cancelTransport := scriptTransport(func(r *http.Request) (*http.Response, error) {
++		if calls.Add(1) == 1 {
++			close(firstEntered)
++			<-r.Context().Done()
++			return nil, r.Context().Err()
++		}
++		go func() { _, _ = io.Copy(io.Discard, r.Body) }()
++		return okStream(io.NopCloser(bytes.NewReader(gunFrame([]byte("pong"))))), nil
++	})
++	defer cancelTransport()
++
++	first, err := tr.Dial()
++	if err != nil {
++		t.Fatalf("first dial: %v", err)
++	}
++	<-firstEntered
++	if err := first.Close(); err != nil {
++		t.Fatalf("first close: %v", err)
++	}
++
++	second, err := tr.Dial()
++	if err != nil {
++		t.Fatalf("second dial: %v", err)
++	}
++	if _, err := second.Write([]byte("ping")); err != nil {
++		t.Fatalf("second write: %v", err)
++	}
++	buf := make([]byte, 8)
++	n, err := second.Read(buf)
++	if err != nil {
++		t.Fatalf("second read: %v", err)
++	}
++	if string(buf[:n]) != "pong" {
++		t.Fatalf("second stream read %q, want %q", buf[:n], "pong")
++	}
++	if got := tr.count.Load(); got != 1 {
++		t.Fatalf("live streams with second open = %d, want 1", got)
++	}
++	if err := second.Close(); err != nil {
++		t.Fatalf("second close: %v", err)
++	}
++	if got := tr.count.Load(); got != 0 {
++		t.Fatalf("live streams after both closed = %d, want 0", got)
++	}
++}
++
++// A second Close is a no-op: the writer and the response body are released at
++// most once and the live-stream count cannot drift below zero.
++func TestCloseIsIdempotent(t *testing.T) {
++	body := newCtxBody(context.Background())
++	tr, cancelTransport := scriptTransport(func(*http.Request) (*http.Response, error) {
++		return okStream(body), nil
++	})
++	defer cancelTransport()
++
++	conn, err := tr.Dial()
++	stream := conn.(*Conn)
++	if err != nil {
++		t.Fatalf("dial: %v", err)
++	}
++	if err := stream.Init(); err != nil {
++		t.Fatalf("init: %v", err)
++	}
++	for i := range 3 {
++		if err := conn.Close(); err != nil {
++			t.Fatalf("close %d: %v", i, err)
++		}
++	}
++	if got := body.closes.Load(); got != 1 {
++		t.Fatalf("response body closed %d times, want 1", got)
++	}
++	if got := tr.count.Load(); got != 0 {
++		t.Fatalf("live streams = %d, want 0", got)
++	}
++}
++
++// Close before the request is initialized: the stream context is already
++// cancelled when the initializer runs, so it never blocks on the request.
++func TestCloseBeforeInitCancelsStreamContext(t *testing.T) {
++	streamCtx, streamCancel := context.WithCancel(context.Background())
++	seen := make(chan error, 1)
++	conn := &Conn{
++		writer: io.Discard,
++		cancel: streamCancel,
++		initFn: func(*httputils.NetAddr) (io.ReadCloser, error) {
++			seen <- streamCtx.Err()
++			return io.NopCloser(bytes.NewReader(nil)), streamCtx.Err()
++		},
++	}
++	stream := conn
++
++	if err := conn.Close(); err != nil {
++		t.Fatalf("close: %v", err)
++	}
++	if err := stream.Init(); !errors.Is(err, context.Canceled) {
++		t.Fatalf("init error = %v, want context.Canceled", err)
++	}
++	if err := <-seen; !errors.Is(err, context.Canceled) {
++		t.Fatalf("request context at init = %v, want context.Canceled", err)
++	}
++}
++
++// Close while the response is still pending: the late body is closed by the
++// initializer and the stream settles as closed.
++func TestCloseDiscardsLateReader(t *testing.T) {
++	entered := make(chan struct{})
++	release := make(chan struct{})
++	late := newCtxBody(context.Background())
++	tr, cancelTransport := scriptTransport(func(*http.Request) (*http.Response, error) {
++		close(entered)
++		<-release
++		return okStream(late), nil
++	})
++	defer cancelTransport()
++
++	conn, err := tr.Dial()
++	stream := conn.(*Conn)
++	if err != nil {
++		t.Fatalf("dial: %v", err)
++	}
++	<-entered
++	if err := conn.Close(); err != nil {
++		t.Fatalf("close: %v", err)
++	}
++	close(release)
++
++	if err := stream.Init(); !errors.Is(err, net.ErrClosed) {
++		t.Fatalf("init error = %v, want net.ErrClosed", err)
++	}
++	if got := late.closes.Load(); got != 1 {
++		t.Fatalf("late response body closed %d times, want 1", got)
++	}
++	if got := tr.count.Load(); got != 0 {
++		t.Fatalf("live streams = %d, want 0", got)
++	}
++}
++
++// Close after the response headers arrived: the reader blocked on the request
++// context returns once Close cancels it, and the body is released once.
++func TestCloseAfterResponseHeadersReleasesReader(t *testing.T) {
++	var body *ctxBody
++	tr, cancelTransport := scriptTransport(func(r *http.Request) (*http.Response, error) {
++		body = newCtxBody(r.Context())
++		return okStream(body), nil
++	})
++	defer cancelTransport()
++
++	conn, err := tr.Dial()
++	stream := conn.(*Conn)
++	if err != nil {
++		t.Fatalf("dial: %v", err)
++	}
++	if err := stream.Init(); err != nil {
++		t.Fatalf("init: %v", err)
++	}
++
++	readDone := make(chan error, 1)
++	go func() {
++		_, err := conn.Read(make([]byte, 8))
++		readDone <- err
++	}()
++	<-body.entered
++
++	if err := conn.Close(); err != nil {
++		t.Fatalf("close: %v", err)
++	}
++	err = waitStream(t, readDone, "blocked reader")
++	if !errors.Is(err, context.Canceled) {
++		t.Fatalf("reader error = %v, want context.Canceled", err)
++	}
++	if got := body.closes.Load(); got != 1 {
++		t.Fatalf("response body closed %d times, want 1", got)
++	}
++}
++
++// Transport-wide cancellation reaches every live stream.
++func TestTransportCancelReachesStream(t *testing.T) {
++	entered := make(chan struct{})
++	tr, cancelTransport := scriptTransport(func(r *http.Request) (*http.Response, error) {
++		close(entered)
++		<-r.Context().Done()
++		return nil, r.Context().Err()
++	})
++	defer cancelTransport()
++
++	conn, err := tr.Dial()
++	stream := conn.(*Conn)
++	if err != nil {
++		t.Fatalf("dial: %v", err)
++	}
++	<-entered
++	cancelTransport()
++
++	initDone := make(chan error, 1)
++	go func() { initDone <- stream.Init() }()
++	err = waitStream(t, initDone, "request after transport cancel")
++	if !errors.Is(err, context.Canceled) {
++		t.Fatalf("initialization error = %v, want context.Canceled", err)
++	}
++	if err := conn.Close(); err != nil {
++		t.Fatalf("close after transport cancel: %v", err)
++	}
++}
++
++// Concurrent Close and Init must settle without a panic or a stuck stream.
++func TestConcurrentCloseAndInit(t *testing.T) {
++	for i := range 32 {
++		entered := make(chan struct{})
++		tr, cancelTransport := scriptTransport(func(r *http.Request) (*http.Response, error) {
++			close(entered)
++			<-r.Context().Done()
++			return nil, r.Context().Err()
++		})
++		conn, err := tr.Dial()
++		stream := conn.(*Conn)
++		if err != nil {
++			t.Fatalf("dial %d: %v", i, err)
++		}
++		<-entered
++
++		var wg sync.WaitGroup
++		wg.Add(2)
++		go func() {
++			defer wg.Done()
++			_ = conn.Close()
++		}()
++		go func() {
++			defer wg.Done()
++			_ = stream.Init()
++		}()
++		done := make(chan struct{})
++		go func() {
++			wg.Wait()
++			close(done)
++		}()
++		select {
++		case <-done:
++		case <-time.After(streamSettleWindow):
++			t.Fatalf("concurrent close/init %d did not settle", i)
++		}
++		if got := tr.count.Load(); got != 0 {
++			t.Fatalf("live streams = %d, want 0", got)
++		}
++		cancelTransport()
++	}
++}

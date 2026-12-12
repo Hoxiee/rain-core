@@ -1,0 +1,246 @@
+Hysteria UDP fragment reassembly bounds
+
+Source: own fix; the defragger kept a slot sized for the previous message, so a
+later message with a larger declared count indexed past the slot and a smaller
+one mixed fragments of two messages.
+
+diff --git a/transport/hysteria/core/frag.go b/transport/hysteria/core/frag.go
+index fdcb1fd..f3da5f6 100644
+--- a/transport/hysteria/core/frag.go
++++ b/transport/hysteria/core/frag.go
+@@ -26,40 +26,49 @@ func fragUDPMessage(m udpMessage, maxSize int) []udpMessage {
+ 	return frags
+ }
+ 
++// defragger holds at most one partially received UDP message. The declared
++// fragment count is the length of frags, so a peer cannot change the count of
++// an in-flight message without the slot being rebuilt.
+ type defragger struct {
+ 	msgID uint16
+ 	frags []*udpMessage
+ 	count uint8
+ }
+ 
++// Feed adds one fragment and returns the assembled message once every declared
++// fragment has arrived. A message whose id or declared count differs from the
++// slot discards the slot, so a growing count cannot index past frags and a
++// shrinking count cannot mix fragments of two messages. Fragments outside the
++// declared range and repeated fragments are dropped. After assembly the slot is
++// kept, so a later message that reuses both the id and the count is
++// indistinguishable from a duplicate and is ignored until the id or count
++// changes.
+ func (d *defragger) Feed(m udpMessage) *udpMessage {
+ 	if m.FragCount <= 1 {
+ 		return &m
+ 	}
+ 	if m.FragID >= m.FragCount {
+-		// wtf is this?
+ 		return nil
+ 	}
+-	if m.MsgID != d.msgID {
+-		// new message, clear previous state
++	if m.MsgID != d.msgID || int(m.FragCount) != len(d.frags) {
+ 		d.msgID = m.MsgID
+-		d.frags = make([]*udpMessage, m.FragCount)
+-		d.count = 1
+-		d.frags[m.FragID] = &m
+-	} else if d.frags[m.FragID] == nil {
+-		d.frags[m.FragID] = &m
+-		d.count++
+-		if int(d.count) == len(d.frags) {
+-			// all fragments received, assemble
+-			var data []byte
+-			for _, frag := range d.frags {
+-				data = append(data, frag.Data...)
+-			}
+-			m.Data = data
+-			m.FragID = 0
+-			m.FragCount = 1
+-			return &m
+-		}
++		d.frags = make([]*udpMessage, int(m.FragCount))
++		d.count = 0
++	}
++	if d.frags[m.FragID] != nil {
++		return nil
++	}
++	d.frags[m.FragID] = new(m)
++	d.count++
++	if int(d.count) != len(d.frags) {
++		return nil
++	}
++	var data []byte
++	for _, frag := range d.frags {
++		data = append(data, frag.Data...)
+ 	}
+-	return nil
++	m.Data = data
++	m.FragID = 0
++	m.FragCount = 1
++	return &m
+ }
+diff --git a/transport/hysteria/core/frag_test.go b/transport/hysteria/core/frag_test.go
+index f5c05cf..900534c 100644
+--- a/transport/hysteria/core/frag_test.go
++++ b/transport/hysteria/core/frag_test.go
+@@ -2,6 +2,7 @@ package core
+ 
+ import (
+ 	"reflect"
++	"strings"
+ 	"testing"
+ )
+ 
+@@ -302,3 +303,152 @@ func Test_defragger_Feed(t *testing.T) {
+ 		})
+ 	}
+ }
++
++// udpFrag builds a fragment of one logical message. Every fragment of a
++// message shares the session, host, port and message id; only the fragment
++// index, the declared count and the payload differ.
++func udpFrag(msgID uint16, fragID, fragCount uint8, data string) udpMessage {
++	return udpMessage{
++		SessionID: 7,
++		Host:      "udp.example",
++		Port:      8443,
++		MsgID:     msgID,
++		FragID:    fragID,
++		FragCount: fragCount,
++		Data:      []byte(data),
++	}
++}
++
++// joinedUDP returns the message Feed assembles from the payloads, using the
++// completing fragment for the shared header fields.
++func joinedUDP(completed udpMessage, parts ...string) *udpMessage {
++	out := completed
++	out.FragID = 0
++	out.FragCount = 1
++	out.Data = []byte(strings.Join(parts, ""))
++	return &out
++}
++
++// Test_defragger_FeedFragmentBounds feeds scripted fragment sequences into one
++// defragger and checks the reassembly boundary: the slot must be rebuilt when
++// the declared count changes, fragments outside the declared range and repeats
++// must be dropped, and only a full set may be assembled.
++func Test_defragger_FeedFragmentBounds(t *testing.T) {
++	type feed struct {
++		frag udpMessage
++		want *udpMessage
++	}
++	tests := []struct {
++		name  string
++		feeds []feed
++	}{
++		{
++			name: "zero message id from an empty slot",
++			feeds: []feed{
++				{udpFrag(0, 1, 2, "B"), nil},
++				{udpFrag(0, 0, 2, "A"), joinedUDP(udpFrag(0, 0, 2, "A"), "A", "B")},
++			},
++		},
++		{
++			name: "growing count rebuilds the slot",
++			feeds: []feed{
++				{udpFrag(5, 0, 2, "a"), nil},
++				{udpFrag(5, 2, 3, "c"), nil},
++				{udpFrag(5, 0, 3, "a"), nil},
++				{udpFrag(5, 1, 3, "b"), joinedUDP(udpFrag(5, 1, 3, "b"), "a", "b", "c")},
++			},
++		},
++		{
++			name: "shrinking count drops the old fragments",
++			feeds: []feed{
++				{udpFrag(6, 0, 3, "AA"), nil},
++				{udpFrag(6, 2, 3, "CC"), nil},
++				{udpFrag(6, 0, 2, "xx"), nil},
++				{udpFrag(6, 1, 2, "yy"), joinedUDP(udpFrag(6, 1, 2, "yy"), "xx", "yy")},
++			},
++		},
++		{
++			name: "out of range fragment leaves the slot alone",
++			feeds: []feed{
++				{udpFrag(7, 0, 2, "a"), nil},
++				{udpFrag(7, 7, 2, "bogus"), nil},
++				{udpFrag(7, 1, 2, "b"), joinedUDP(udpFrag(7, 1, 2, "b"), "a", "b")},
++			},
++		},
++		{
++			name: "out of range fragment after a count change leaves the slot alone",
++			feeds: []feed{
++				{udpFrag(8, 0, 2, "a"), nil},
++				{udpFrag(8, 5, 3, "bogus"), nil},
++				{udpFrag(8, 1, 2, "b"), joinedUDP(udpFrag(8, 1, 2, "b"), "a", "b")},
++			},
++		},
++		{
++			name: "duplicate fragment does not count twice",
++			feeds: []feed{
++				{udpFrag(9, 0, 3, "a"), nil},
++				{udpFrag(9, 0, 3, "shadow"), nil},
++				{udpFrag(9, 1, 3, "b"), nil},
++				{udpFrag(9, 2, 3, "c"), joinedUDP(udpFrag(9, 2, 3, "c"), "a", "b", "c")},
++			},
++		},
++		{
++			name: "reused id and count after assembly looks like a duplicate",
++			feeds: []feed{
++				{udpFrag(10, 0, 2, "a"), nil},
++				{udpFrag(10, 1, 2, "b"), joinedUDP(udpFrag(10, 1, 2, "b"), "a", "b")},
++				{udpFrag(10, 0, 2, "x"), nil},
++				{udpFrag(10, 1, 2, "y"), nil},
++			},
++		},
++		{
++			name: "count change after a completed message rebuilds the slot",
++			feeds: []feed{
++				{udpFrag(11, 0, 2, "a"), nil},
++				{udpFrag(11, 1, 2, "b"), joinedUDP(udpFrag(11, 1, 2, "b"), "a", "b")},
++				{udpFrag(11, 0, 3, "c"), nil},
++				{udpFrag(11, 1, 3, "d"), nil},
++				{udpFrag(11, 2, 3, "e"), joinedUDP(udpFrag(11, 2, 3, "e"), "c", "d", "e")},
++			},
++		},
++		{
++			name: "out of order count two",
++			feeds: []feed{
++				{udpFrag(12, 1, 2, "R"), nil},
++				{udpFrag(12, 0, 2, "L"), joinedUDP(udpFrag(12, 0, 2, "L"), "L", "R")},
++			},
++		},
++		{
++			name: "only one partial message is retained",
++			feeds: []feed{
++				{udpFrag(13, 0, 2, "a"), nil},
++				{udpFrag(14, 0, 2, "b"), nil},
++				{udpFrag(14, 1, 2, "B"), joinedUDP(udpFrag(14, 1, 2, "B"), "b", "B")},
++				{udpFrag(13, 1, 2, "A"), nil},
++				{udpFrag(13, 0, 2, "a"), joinedUDP(udpFrag(13, 0, 2, "a"), "a", "A")},
++			},
++		},
++		{
++			name: "single fragment message passes through",
++			feeds: []feed{
++				{udpFrag(15, 0, 1, "hello"), new(udpFrag(15, 0, 1, "hello"))},
++			},
++		},
++		{
++			name: "zero count message passes through",
++			feeds: []feed{
++				{udpFrag(16, 0, 0, "hello"), new(udpFrag(16, 0, 0, "hello"))},
++			},
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			d := &defragger{}
++			for i, f := range tt.feeds {
++				if got := d.Feed(f.frag); !reflect.DeepEqual(got, f.want) {
++					t.Fatalf("feed %d: Feed() = %#v, want %#v", i, got, f.want)
++				}
++			}
++		})
++	}
++}

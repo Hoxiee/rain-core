@@ -60,20 +60,67 @@ go mod edit -require=github.com/metacubex/mldsa@v0.1.1
 export GOFLAGS=-mod=mod
 go mod download github.com/metacubex/mldsa
 
+# Packages whose tests live in the rainclash profile are optional elsewhere: a
+# missing directory or a package without test files is reported and compiled,
+# not treated as a gate failure.
+optional_packages=' ./component/pingconfig/ ./component/proxydialer/ ./component/dialer/ ./component/egress/ ./tunnel/statistic/ ./hub/executor/ '
+
+has_tests() {
+  local tested
+  if ! tested=$(go list -tags with_gvisor \
+    -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' "$1"); then
+    return 1
+  fi
+  [ -n "$tested" ]
+}
+
+is_optional_package() {
+  case " $optional_packages " in
+    *" $1 "*) return 0 ;;
+  esac
+  return 1
+}
+
 load_packages() {
   selected_packages=()
-  local package
-  while IFS= read -r package; do
-    if [ -d "${package%/...}" ]; then
-      selected_packages+=("$package")
-    elif [ "$package" = './component/pingconfig/' ] && [ "$profile" != rainclash ]; then
-      printf 'optional package absent from %s: %s\n' "$profile" "$package"
-    else
+  compiled_packages=()
+  local entry package compile
+  while IFS= read -r entry; do
+    case "$entry" in
+      '' | '#'*) continue ;;
+    esac
+    compile=0
+    case "$entry" in
+      compile:*) package=${entry#compile:}; compile=1 ;;
+      *) package=$entry ;;
+    esac
+    if [ ! -d "${package%/...}" ]; then
+      if [ "$profile" != rainclash ] && is_optional_package "$package"; then
+        printf 'optional package absent from %s: %s\n' "$profile" "$package"
+        continue
+      fi
       printf 'missing test package: %s\n' "$package" >&2
       return 1
     fi
+    if [ "$compile" -eq 1 ]; then
+      compiled_packages+=("$package")
+      continue
+    fi
+    if ! has_tests "$package"; then
+      if [ "$profile" != rainclash ] && is_optional_package "$package"; then
+        printf 'optional package has no tests in %s, compiling only: %s\n' "$profile" "$package"
+        compiled_packages+=("$package")
+        continue
+      fi
+      printf 'gate package has no test files: %s (mark it compile: or add tests)\n' "$package" >&2
+      return 1
+    fi
+    selected_packages+=("$package")
   done < "$1"
-  [ "${#selected_packages[@]}" -gt 0 ]
+  [ "${#selected_packages[@]}" -gt 0 ] || return 1
+  if [ "${#compiled_packages[@]}" -gt 0 ]; then
+    go build -tags with_gvisor "${compiled_packages[@]}"
+  fi
 }
 load_packages "$ROOT/tool/packages.txt"
 go test -tags with_gvisor -count=1 -timeout 600s "${selected_packages[@]}"

@@ -17,3 +17,12 @@
 ./adapter/inbound/
 ./log/
 ./transport/tlsmirror/
+./component/mmdb/
+./component/fakeip/
+./transport/tuic/...
+./common/net/
+./component/dialer/
+./component/geodata/
+./rules/provider/
+./config/
+compile:./component/egress/

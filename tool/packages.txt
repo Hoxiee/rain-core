@@ -24,7 +24,7 @@
 ./hub/route/
 ./hub/executor/
 ./listener/
-./listener/sing_tun/
+compile:./listener/sing_tun/
 ./rules/...
 ./component/fragment/
 ./component/pingconfig/
@@ -37,3 +37,9 @@
 ./transport/vless/vision/
 ./transport/tlsmirror/
 ./component/geodata/
+./component/mmdb/
+./component/fakeip/
+./transport/tuic/...
+./transport/hysteria/core/
+compile:./listener/hysteria2_realm/
+compile:./component/egress/

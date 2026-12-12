@@ -1,0 +1,113 @@
+Inbound SOCKS address length validation
+
+Source: own fix; malformed address bytes must not be sliced before the declared length is checked.
+
+diff --git a/adapter/inbound/util.go b/adapter/inbound/util.go
+index 81c3dde..f7a65b8 100644
+--- a/adapter/inbound/util.go
++++ b/adapter/inbound/util.go
+@@ -13,20 +13,37 @@ import (
+ 
+ func parseSocksAddr(target socks5.Addr) *C.Metadata {
+ 	metadata := &C.Metadata{}
++	if len(target) == 0 {
++		return metadata
++	}
+ 
+ 	switch target[0] {
+ 	case socks5.AtypDomainName:
++		if len(target) < 2 {
++			return metadata
++		}
+ 		// Convert before arithmetic so long domain lengths cannot overflow a byte.
+ 		domainEnd := 2 + int(target[1])
++		if domainEnd+2 > len(target) {
++			return metadata
++		}
+ 		// trim for FQDN
+ 		metadata.Host = strings.TrimRight(string(target[2:domainEnd]), ".")
+ 		metadata.DstPort = uint16(target[domainEnd])<<8 | uint16(target[domainEnd+1])
+ 	case socks5.AtypIPv4:
++		if len(target) < 1+net.IPv4len+2 {
++			return metadata
++		}
+ 		metadata.DstIP, _ = netip.AddrFromSlice(target[1 : 1+net.IPv4len])
+-		metadata.DstPort = uint16((int(target[1+net.IPv4len]) << 8) | int(target[1+net.IPv4len+1]))
++		metadata.DstPort = uint16(target[1+net.IPv4len])<<8 | uint16(target[1+net.IPv4len+1])
+ 	case socks5.AtypIPv6:
++		if len(target) < 1+net.IPv6len+2 {
++			return metadata
++		}
+ 		metadata.DstIP, _ = netip.AddrFromSlice(target[1 : 1+net.IPv6len])
+-		metadata.DstPort = uint16((int(target[1+net.IPv6len]) << 8) | int(target[1+net.IPv6len+1]))
++		metadata.DstPort = uint16(target[1+net.IPv6len])<<8 | uint16(target[1+net.IPv6len+1])
++	default:
++		return metadata
+ 	}
+ 	metadata.DstIP = metadata.DstIP.Unmap()
+ 
+diff --git a/adapter/inbound/util_test.go b/adapter/inbound/util_test.go
+index 7db637f..3a36687 100644
+--- a/adapter/inbound/util_test.go
++++ b/adapter/inbound/util_test.go
+@@ -2,6 +2,7 @@ package inbound
+ 
+ import (
+ 	"fmt"
++	"net"
+ 	"strings"
+ 	"testing"
+ 
+@@ -31,3 +32,52 @@ func TestParseSocksAddrFQDN(t *testing.T) {
+ 		t.Fatalf("host=%q port=%d", got.Host, got.DstPort)
+ 	}
+ }
++
++func TestParseSocksAddrRejectsMalformed(t *testing.T) {
++	for _, tc := range []struct {
++		name   string
++		target socks5.Addr
++	}{
++		{"nil", nil},
++		{"empty", socks5.Addr{}},
++		{"truncated-ipv4", socks5.Addr{socks5.AtypIPv4, 127, 0, 0, 0}},
++		{"truncated-ipv6", socks5.Addr{socks5.AtypIPv6, 0x20, 0x01}},
++		{"truncated-domain", socks5.Addr{socks5.AtypDomainName, 8, 'a', 'b'}},
++		{"domain-without-port", socks5.Addr{socks5.AtypDomainName, 2, 'a', 'b'}},
++		{"unknown-type", socks5.Addr{0x05, 0x12, 0x34}},
++		{"oversized-domain", append(socks5.Addr{socks5.AtypDomainName, 255}, make([]byte, 256)...)},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			got := parseSocksAddr(tc.target)
++			if got == nil {
++				t.Fatal("parseSocksAddr returned nil metadata")
++			}
++			if got.Host != "" || got.DstIP.IsValid() || got.DstPort != 0 {
++				t.Fatalf("malformed address produced metadata: host=%q ip=%v port=%d", got.Host, got.DstIP, got.DstPort)
++			}
++		})
++	}
++}
++
++func TestParseSocksAddrIPv4AndIPv6(t *testing.T) {
++	ipv4 := append(socks5.Addr{socks5.AtypIPv4, 192, 0, 2, 1}, 0x01, 0xbb)
++	ipv6 := append(socks5.Addr{socks5.AtypIPv6}, net.IP{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}...)
++	ipv6 = append(ipv6, 0x00, 0x35)
++
++	for _, tc := range []struct {
++		name   string
++		target socks5.Addr
++		host   string
++		port   uint16
++	}{
++		{"ipv4", ipv4, "192.0.2.1", 443},
++		{"ipv6", ipv6, "2001:db8::1", 53},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			got := parseSocksAddr(tc.target)
++			if got.DstIP.String() != tc.host || got.DstPort != tc.port {
++				t.Fatalf("ip=%v port=%d", got.DstIP, got.DstPort)
++			}
++		})
++	}
++}

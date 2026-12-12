@@ -1,0 +1,317 @@
+DNS requests rejected by their egress owner get a failure response
+
+Source: own fix; a rejected or empty DNS reply must still answer the client.
+
+diff --git a/dns/server.go b/dns/server.go
+index 0231b1a..9c16901 100644
+--- a/dns/server.go
++++ b/dns/server.go
+@@ -2,6 +2,7 @@ package dns
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"github.com/metacubex/mihomo/component/egress"
+ 	"io"
+ 	"net"
+@@ -60,26 +61,59 @@ type serverHandler struct {
+ 	isUDP bool
+ }
+ 
++// errEmptyDNSResponse marks a resolver that reported success without an
++// answer; the client still owes a definite reply, so the handler turns it
++// into SERVFAIL instead of writing nothing.
++var errEmptyDNSResponse = errors.New("dns service returned no response")
++
++func dnsQueryName(r *D.Msg) string {
++	if r == nil || len(r.Question) == 0 {
++		return "<none>"
++	}
++	return r.Question[0].Name
++}
++
++// writeFailure answers a request the handler could not serve. The message
++// keeps the request id and question so the client can match it to its query.
++func writeFailure(w D.ResponseWriter, owner egress.Domain, r *D.Msg, reason error) {
++	log.Warnln("[DNS] %s failed for egress owner %T: %v", dnsQueryName(r), owner, reason)
++	m := new(D.Msg)
++	m.SetRcode(r, D.RcodeServerFailure)
++	if err := w.WriteMsg(m); err != nil {
++		log.Warnln("[DNS] failed to send SERVFAIL for %s: %v", dnsQueryName(r), err)
++	}
++}
++
+ // ServeDNS implement D.Handler ServeDNS
+ func (s serverHandler) ServeDNS(w D.ResponseWriter, r *D.Msg) {
+-	_ = egress.Run(s.domain, func(ctx context.Context) error {
++	replied := false
++	err := egress.Run(s.domain, func(ctx context.Context) error {
+ 		s.serviceMu.RLock()
+ 		service := s.service
+ 		s.serviceMu.RUnlock()
+-		err := resolver.ServeServiceTo(egress.WithDomain(ctx, s.domain), service, r, func(msg *D.Msg) error {
++		return resolver.ServeServiceTo(egress.WithDomain(ctx, s.domain), service, r, func(msg *D.Msg) error {
++			if msg == nil {
++				return errEmptyDNSResponse
++			}
+ 			if s.isUDP {
+ 				msg.Truncate(resolver.RequestUDPSize(r))
+ 			}
+ 			msg.Compress = true
++			replied = true
+ 			return w.WriteMsg(msg)
+ 		})
+-		if err != nil {
+-			m := new(D.Msg)
+-			m.SetRcode(r, D.RcodeServerFailure)
+-			return w.WriteMsg(m)
+-		}
+-		return nil
+ 	})
++	if err == nil {
++		return
++	}
++	if replied {
++		// One query gets one answer; the write that failed is the answer.
++		return
++	}
++	// The owner/egress check can reject the work before the service runs, and
++	// an empty reply can leave the client without a message: answer SERVFAIL
++	// rather than returning silently.
++	writeFailure(w, s.domain, r, err)
+ }
+ 
+ func (s *Server) UDPHandler() D.Handler {
+diff --git a/dns/server_failure_test.go b/dns/server_failure_test.go
+new file mode 100644
+index 0000000..36fee48
+--- /dev/null
++++ b/dns/server_failure_test.go
+@@ -0,0 +1,227 @@
++package dns
++
++import (
++	"context"
++	"errors"
++	"net"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/component/egress"
++	"github.com/metacubex/mihomo/component/resolver"
++
++	D "github.com/miekg/dns"
++)
++
++// dnsReplyDeadline bounds how long a test waits for a datagram or stream
++// answer; the handler itself never waits on it.
++const dnsReplyDeadline = 3 * time.Second
++
++// inertEgress satisfies the transport half of egress.Domain; the handler
++// tests never dial from that domain.
++type inertEgress struct{}
++
++func (inertEgress) DialContext(context.Context, string, string, func(context.Context, string, string) (net.Conn, error)) (net.Conn, error) {
++	return nil, errors.New("inert egress")
++}
++
++func (inertEgress) ListenPacket(context.Context, string, string, func(context.Context, string, string) (net.PacketConn, error)) (net.PacketConn, error) {
++	return nil, errors.New("inert egress")
++}
++
++func (inertEgress) Listen(context.Context, string, string, func(context.Context, string, string) (net.Listener, error)) (net.Listener, error) {
++	return nil, errors.New("inert egress")
++}
++
++// closedEgress models an owner that rejected the work before it started.
++type closedEgress struct{ inertEgress }
++
++func (closedEgress) Run(func(context.Context) error) error {
++	return errors.New("egress owner is closed")
++}
++
++// openEgress runs the effect under a plain context.
++type openEgress struct{ inertEgress }
++
++func (openEgress) Run(effect func(context.Context) error) error {
++	return effect(context.Background())
++}
++
++// fixedReply is a resolver.Service with a scripted answer.
++type fixedReply struct {
++	reply *D.Msg
++	err   error
++	calls atomic.Int32
++}
++
++func (s *fixedReply) ServeMsg(context.Context, *D.Msg) (*D.Msg, error) {
++	s.calls.Add(1)
++	return s.reply, s.err
++}
++
++// clearWorkQueryHook keeps the resolver-level hook from changing the scripted
++// service path a test expects.
++func clearWorkQueryHook(t *testing.T) {
++	t.Helper()
++	previous := resolver.WorkQueryHook
++	resolver.WorkQueryHook = nil
++	t.Cleanup(func() { resolver.WorkQueryHook = previous })
++}
++
++// serveHandler binds a real DNS listener on loopback and returns its address.
++func serveHandler(t *testing.T, network string, s *Server) string {
++	t.Helper()
++	var server *D.Server
++	var addr net.Addr
++	switch network {
++	case "udp":
++		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
++		if err != nil {
++			t.Fatalf("bind udp listener: %v", err)
++		}
++		server = &D.Server{PacketConn: pc, Handler: s.UDPHandler()}
++		addr = pc.LocalAddr()
++	case "tcp":
++		ln, err := net.Listen("tcp", "127.0.0.1:0")
++		if err != nil {
++			t.Fatalf("bind tcp listener: %v", err)
++		}
++		server = &D.Server{Listener: ln, Handler: s.TCPHandler()}
++		addr = ln.Addr()
++	default:
++		t.Fatalf("unsupported network %q", network)
++	}
++	go func() { _ = server.ActivateAndServe() }()
++	t.Cleanup(func() { _ = server.Shutdown() })
++	return addr.String()
++}
++
++func queryA(t *testing.T, name string) *D.Msg {
++	t.Helper()
++	query := new(D.Msg)
++	query.SetQuestion(D.Fqdn(name), D.TypeA)
++	query.Id = 0x4d2
++	return query
++}
++
++func answerA(t *testing.T, query *D.Msg, address string) *D.Msg {
++	t.Helper()
++	ip := net.ParseIP(address).To4()
++	if ip == nil {
++		t.Fatalf("bad IPv4 answer %q", address)
++	}
++	reply := new(D.Msg)
++	reply.SetReply(query)
++	reply.Answer = []D.RR{&D.A{
++		Hdr: D.RR_Header{Name: query.Question[0].Name, Rrtype: D.TypeA, Class: D.ClassINET, Ttl: 60},
++		A:   ip,
++	}}
++	return reply
++}
++
++func roundTrip(t *testing.T, network, address string, query *D.Msg) *D.Msg {
++	t.Helper()
++	client := &D.Client{Net: network, Timeout: dnsReplyDeadline}
++	reply, _, err := client.Exchange(query, address)
++	if err != nil {
++		t.Fatalf("query over %s: %v", network, err)
++	}
++	if reply == nil {
++		t.Fatalf("query over %s returned no message", network)
++	}
++	return reply
++}
++
++func requireQuestion(t *testing.T, reply, query *D.Msg) {
++	t.Helper()
++	if len(reply.Question) != 1 {
++		t.Fatalf("reply carries %d questions, want 1", len(reply.Question))
++	}
++	if reply.Question[0] != query.Question[0] {
++		t.Fatalf("reply question %v, want %v", reply.Question[0], query.Question[0])
++	}
++	if reply.Id != query.Id {
++		t.Fatalf("reply id %d, want %d", reply.Id, query.Id)
++	}
++}
++
++// A closed owner must still produce a failed answer with the request identity.
++func TestClosedOwnerIsAnsweredWithFailure(t *testing.T) {
++	for _, network := range []string{"udp", "tcp"} {
++		t.Run(network, func(t *testing.T) {
++			clearWorkQueryHook(t)
++			service := &fixedReply{}
++			server := &Server{domain: closedEgress{}, service: service}
++			address := serveHandler(t, network, server)
++
++			query := queryA(t, "blocked.example.")
++			reply := roundTrip(t, network, address, query)
++
++			if reply.Rcode != D.RcodeServerFailure {
++				t.Fatalf("rcode %d, want SERVFAIL", reply.Rcode)
++			}
++			requireQuestion(t, reply, query)
++			if calls := service.calls.Load(); calls != 0 {
++				t.Fatalf("service ran %d times after the owner rejected the work", calls)
++			}
++		})
++	}
++}
++
++// A service reporting success without a message must not leave the client
++// waiting or panic the handler.
++func TestEmptyReplyIsAnsweredWithFailure(t *testing.T) {
++	for _, network := range []string{"udp", "tcp"} {
++		t.Run(network, func(t *testing.T) {
++			clearWorkQueryHook(t)
++			service := &fixedReply{}
++			server := &Server{domain: openEgress{}, service: service}
++			address := serveHandler(t, network, server)
++
++			query := queryA(t, "empty.example.")
++			reply := roundTrip(t, network, address, query)
++
++			if reply.Rcode != D.RcodeServerFailure {
++				t.Fatalf("rcode %d, want SERVFAIL", reply.Rcode)
++			}
++			requireQuestion(t, reply, query)
++			if calls := service.calls.Load(); calls != 1 {
++				t.Fatalf("service ran %d times, want 1", calls)
++			}
++		})
++	}
++}
++
++// A served request keeps its answer and identity on both transports.
++func TestServedRequestIsUnchanged(t *testing.T) {
++	for _, network := range []string{"udp", "tcp"} {
++		t.Run(network, func(t *testing.T) {
++			clearWorkQueryHook(t)
++			query := queryA(t, "answered.example.")
++			service := &fixedReply{reply: answerA(t, query, "192.0.2.45")}
++			server := &Server{domain: openEgress{}, service: service}
++			address := serveHandler(t, network, server)
++
++			reply := roundTrip(t, network, address, query)
++
++			if reply.Rcode != D.RcodeSuccess {
++				t.Fatalf("rcode %d, want success", reply.Rcode)
++			}
++			requireQuestion(t, reply, query)
++			if len(reply.Answer) != 1 {
++				t.Fatalf("answer count %d, want 1", len(reply.Answer))
++			}
++			record, ok := reply.Answer[0].(*D.A)
++			if !ok {
++				t.Fatalf("answer type %T, want *dns.A", reply.Answer[0])
++			}
++			if got := record.A.String(); got != "192.0.2.45" {
++				t.Fatalf("answer address %s, want 192.0.2.45", got)
++			}
++		})
++	}
++}
++
++// Keep egress.Domain referenced so the test fails to build if the seam moves.
++var _ egress.Domain = closedEgress{}

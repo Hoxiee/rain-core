@@ -25,6 +25,12 @@ additive=(
   core/0192-low-memory-quic.patch
   core/0193-geo-cache-lifetime.patch
   core/0072-xhttp-throughput.patch
+  core/0200-hysteria-fragments.patch
+  core/0201-sniffer-evidence.patch
+  core/0202-xhttp-pool-expiry.patch
+  core/0203-grpc-stream-cancel.patch
+  core/0204-inbound-address-bounds.patch
+  rainclash/0081-dns-failure-response.patch
 )
 
 # core/0073 moved from the RainClash layer. The historical core and flclash

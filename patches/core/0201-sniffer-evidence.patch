@@ -1,0 +1,390 @@
+Sniffer skip-list evidence for failed sniffs
+
+Source: own fix; a silent disconnect must not consume the per-destination skip budget.
+
+diff --git a/component/sniffer/dispatcher.go b/component/sniffer/dispatcher.go
+index 7d5def6..b023cba 100644
+--- a/component/sniffer/dispatcher.go
++++ b/component/sniffer/dispatcher.go
+@@ -2,10 +2,15 @@ package sniffer
+ 
+ import (
+ 	"bufio"
++	"context"
+ 	"errors"
+ 	"fmt"
++	"io"
+ 	"math"
++	"net"
+ 	"net/netip"
++	"os"
++	"syscall"
+ 	"time"
+ 
+ 	"github.com/metacubex/sing/common/metadata"
+@@ -194,17 +199,20 @@ func (sd *Dispatcher) TCPSniff(conn *N.BufferedConn, metadata *C.Metadata) bool
+ 	// known host still needs its protocol for PROTOCOL rules. A protocol-only
+ 	// match is not a domain, so the pre-handle caller keeps its verdict.
+ 	protocolAttempted := false
++	evidence := false
+ 	if !sd.skipAddress(metadata) {
+-		protocol, attempted := sd.sniffProtocolTCP(conn, metadata)
++		protocol, attempted, observed := sd.sniffProtocolTCP(conn, metadata)
+ 		protocolAttempted = attempted
++		evidence = observed
+ 		// A pure-IP destination has no host to classify; when the domain pass
+ 		// is disabled, a PROTOCOL rule still needs the sniffer's verdict.
+ 		if protocol == "" &&
+ 			(metadata.Host != "" ||
+ 				(!sd.shouldOverride(metadata) &&
+ 					sd.wantsDomain(C.TCP, metadata.DstPort))) {
+-			protocol, attempted = sd.classifyDomainProtocolTCP(conn, metadata)
++			protocol, attempted, observed = sd.classifyDomainProtocolTCP(conn, metadata)
+ 			protocolAttempted = protocolAttempted || attempted
++			evidence = evidence || observed
+ 		}
+ 		if protocol != "" {
+ 			metadata.SniffedProtocol = protocol
+@@ -214,7 +222,7 @@ func (sd *Dispatcher) TCPSniff(conn *N.BufferedConn, metadata *C.Metadata) bool
+ 	}
+ 
+ 	if !sd.shouldOverride(metadata) {
+-		if protocolAttempted && !forceSniffer {
++		if protocolAttempted && !forceSniffer && evidence {
+ 			sd.cacheSniffFailed(metadata)
+ 		}
+ 		return false
+@@ -222,7 +230,7 @@ func (sd *Dispatcher) TCPSniff(conn *N.BufferedConn, metadata *C.Metadata) bool
+ 	if !sd.wantsDomain(C.TCP, metadata.DstPort) {
+ 		// A protocol miss is a sniff failure only when no domain sniffer can
+ 		// take over, so the skip threshold bounds the repeated 20-byte waits.
+-		if protocolAttempted && !forceSniffer {
++		if protocolAttempted && !forceSniffer && evidence {
+ 			sd.cacheSniffFailed(metadata)
+ 		}
+ 		return false
+@@ -231,7 +239,7 @@ func (sd *Dispatcher) TCPSniff(conn *N.BufferedConn, metadata *C.Metadata) bool
+ 	host, config, err := sd.sniffDomain(conn, metadata)
+ 	if err != nil {
+ 		conn.ClearReadError()
+-		if !forceSniffer {
++		if !forceSniffer && sniffFailureEvidence(conn, err) {
+ 			sd.cacheSniffFailed(metadata)
+ 		}
+ 		log.Debugln("[Sniffer] All sniffing sniff failed with from [%s:%d] to [%s:%d]", metadata.SrcIP, metadata.SrcPort, metadata.String(), metadata.DstPort)
+@@ -274,21 +282,21 @@ func (sd *Dispatcher) wantsDomain(network C.NetWork, port uint16) bool {
+ 
+ // classifyDomainProtocolTCP identifies tls/http/quic for a connection whose
+ // host is already known; it never replaces the destination.
+-func (sd *Dispatcher) classifyDomainProtocolTCP(conn *N.BufferedConn, metadata *C.Metadata) (string, bool) {
++func (sd *Dispatcher) classifyDomainProtocolTCP(conn *N.BufferedConn, metadata *C.Metadata) (string, bool, bool) {
+ 	if !sd.wantsDomain(C.TCP, metadata.DstPort) {
+-		return "", false
++		return "", false, false
+ 	}
+ 	_, protocol, _, err := sd.sniffCandidates(conn, metadata, true, protocolSniffTimeout)
+ 	if err != nil {
+-		return "", true
++		return "", true, sniffFailureEvidence(conn, err)
+ 	}
+ 	metadata.SniffedProtocol = protocol
+-	return protocol, true
++	return protocol, true, true
+ }
+ 
+ // sniffProtocolTCP peeks the bytes a protocol sniffer needs and returns the
+ // first matching protocol. A miss leaves the buffered bytes for the caller.
+-func (sd *Dispatcher) sniffProtocolTCP(conn *N.BufferedConn, metadata *C.Metadata) (string, bool) {
++func (sd *Dispatcher) sniffProtocolTCP(conn *N.BufferedConn, metadata *C.Metadata) (string, bool, bool) {
+ 	candidates := make([]configuredProtocolSniffer, 0, len(sd.protocolSniffers))
+ 	for _, current := range sd.protocolSniffers {
+ 		if current.supportsNetwork(C.TCP) && current.SupportPort(metadata.DstPort) {
+@@ -296,7 +304,7 @@ func (sd *Dispatcher) sniffProtocolTCP(conn *N.BufferedConn, metadata *C.Metadat
+ 		}
+ 	}
+ 	if len(candidates) == 0 {
+-		return "", false
++		return "", false, false
+ 	}
+ 
+ 	_ = conn.SetReadDeadline(time.Now().Add(protocolSniffTimeout))
+@@ -307,15 +315,15 @@ func (sd *Dispatcher) sniffProtocolTCP(conn *N.BufferedConn, metadata *C.Metadat
+ 	conn.ClearReadError()
+ 	if err != nil {
+ 		log.Debugln("[Sniffer] [%s] protocol data length not enough, error: %v", metadata.DstIP, err)
+-		return "", true
++		return "", true, sniffFailureEvidence(conn, err)
+ 	}
+ 
+ 	for _, current := range candidates {
+ 		if err := current.SniffProtocol(data, C.TCP); err == nil {
+-			return current.Protocol(), true
++			return current.Protocol(), true, true
+ 		}
+ 	}
+-	return "", true
++	return "", true, sniffFailureEvidence(conn, nil)
+ }
+ 
+ func replaceDomain(metadata *C.Metadata, host string, overrideDest bool) {
+@@ -479,6 +487,34 @@ func (sd *Dispatcher) sniffCandidates(
+ 	return "", "", SnifferConfig{}, ErrorSniffFailed
+ }
+ 
++// skipFailed reports whether sniffing dst failed more than skipThreshold times
++// sniffFailureEvidence reports whether a failed sniff carries information
++// about the destination. A peer that closes before sending anything, or a
++// connection that is torn down locally, says nothing about the service, so it
++// must not move the destination toward the skip list. A partial payload, an
++// unrecognized payload or an unexpected read outcome does.
++func sniffFailureEvidence(conn *N.BufferedConn, err error) bool {
++	if conn.Buffered() > 0 {
++		return true
++	}
++	return !isConnectionTeardown(err)
++}
++
++// isConnectionTeardown reports errors that mean the connection ended or was
++// cancelled instead of the sniffed protocol being rejected.
++func isConnectionTeardown(err error) bool {
++	if err == nil {
++		return false
++	}
++	return errors.Is(err, io.EOF) ||
++		errors.Is(err, io.ErrUnexpectedEOF) ||
++		errors.Is(err, io.ErrClosedPipe) ||
++		errors.Is(err, net.ErrClosed) ||
++		errors.Is(err, os.ErrClosed) ||
++		errors.Is(err, context.Canceled) ||
++		errors.Is(err, syscall.ECONNRESET)
++}
++
+ // skipFailed reports whether sniffing dst failed more than skipThreshold times
+ func (sd *Dispatcher) skipFailed(dst netip.AddrPort) bool {
+ 	if sd.skipThreshold < 0 || !dst.Addr().IsValid() {
+diff --git a/component/sniffer/skip_evidence_test.go b/component/sniffer/skip_evidence_test.go
+new file mode 100644
+index 0000000..b215b21
+--- /dev/null
++++ b/component/sniffer/skip_evidence_test.go
+@@ -0,0 +1,220 @@
++package sniffer
++
++// Sniff failures must carry evidence before they count against a destination.
++// A connection that closes before delivering a single byte, or one that is
++// torn down locally, says nothing about the service on the other side and must
++// not exhaust the skip budget; payload misses and unexpected read outcomes do.
++
++import (
++	"context"
++	"io"
++	"net"
++	"net/netip"
++	"os"
++	"syscall"
++	"testing"
++	"time"
++
++	N "github.com/metacubex/mihomo/common/net"
++	C "github.com/metacubex/mihomo/constant"
++	"github.com/metacubex/mihomo/constant/sniffer"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// evidenceConn returns scripted chunks and then readErr (EOF when unset).
++// Unlike chunkedConn it does not assert that deadlines are honored: probing a
++// server-first protocol ends in a deadline error by design, so the read
++// outcome is scripted instead of waited for.
++type evidenceConn struct {
++	net.Conn
++	chunks   [][]byte
++	readErr  error
++	reads    int
++	deadline time.Time
++}
++
++func (c *evidenceConn) Read(b []byte) (int, error) {
++	c.reads++
++	if len(c.chunks) > 0 {
++		chunk := c.chunks[0]
++		c.chunks = c.chunks[1:]
++		return copy(b, chunk), nil
++	}
++	if c.readErr != nil {
++		return 0, c.readErr
++	}
++	return 0, io.EOF
++}
++
++func (c *evidenceConn) SetReadDeadline(deadline time.Time) error {
++	c.deadline = deadline
++	return nil
++}
++
++func (*evidenceConn) Write(b []byte) (int, error)      { return len(b), nil }
++func (*evidenceConn) Close() error                     { return nil }
++func (*evidenceConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
++func (*evidenceConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
++func (*evidenceConn) SetDeadline(time.Time) error      { return nil }
++func (*evidenceConn) SetWriteDeadline(time.Time) error { return nil }
++
++func evidenceDispatcher(t *testing.T, threshold int) *Dispatcher {
++	t.Helper()
++	sd, err := NewDispatcher(&Config{
++		Enable:        true,
++		ParsePureIp:   true,
++		SkipThreshold: &threshold,
++		Sniffers:      map[sniffer.Type]SnifferConfig{sniffer.TLS: {}},
++	})
++	require.NoError(t, err)
++	return sd
++}
++
++func evidenceMetadata() *C.Metadata {
++	return &C.Metadata{
++		NetWork: C.TCP,
++		DstIP:   netip.MustParseAddr("192.0.2.10"),
++		DstPort: 443,
++	}
++}
++
++func clientHelloConn(t *testing.T) *evidenceConn {
++	t.Helper()
++	records := makeTestTLSRecords(makeTestClientHello("example.com", 0))
++	return &evidenceConn{chunks: [][]byte{records}}
++}
++
++func TestSilentDisconnectIsNotEvidence(t *testing.T) {
++	cases := []struct {
++		name    string
++		readErr error
++	}{
++		{name: "end of file", readErr: nil},
++		{name: "unexpected end of file", readErr: io.ErrUnexpectedEOF},
++		{name: "connection reset", readErr: &net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("read", syscall.ECONNRESET)}},
++		{name: "closed pipe", readErr: io.ErrClosedPipe},
++		{name: "closed connection", readErr: net.ErrClosed},
++		{name: "cancelled", readErr: context.Canceled},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			sd := evidenceDispatcher(t, 0)
++			dst := evidenceMetadata().AddrPort()
++
++			for range 3 {
++				conn := &evidenceConn{readErr: tc.readErr}
++				assert.False(t, sd.TCPSniff(N.NewBufferedConn(conn), evidenceMetadata()))
++				assert.False(t, sd.skipFailed(dst), "silent disconnect must not consume the skip budget")
++				_, cached := sd.skipList.Get(dst)
++				assert.False(t, cached, "silent disconnect must not create an entry")
++			}
++
++			metadata := evidenceMetadata()
++			conn := clientHelloConn(t)
++			assert.True(t, sd.TCPSniff(N.NewBufferedConn(conn), metadata), "a following ClientHello must still be sniffed")
++			assert.Equal(t, "example.com", metadata.SniffHost)
++		})
++	}
++}
++
++func TestRepeatedSilentDisconnectsNeverReachThreshold(t *testing.T) {
++	sd, err := NewDispatcher(&Config{
++		Enable:      true,
++		ParsePureIp: true,
++		Sniffers:    map[sniffer.Type]SnifferConfig{sniffer.TLS: {}},
++	})
++	require.NoError(t, err)
++	dst := evidenceMetadata().AddrPort()
++
++	for range 2*DefaultSkipThreshold + 4 {
++		assert.False(t, sd.TCPSniff(N.NewBufferedConn(&evidenceConn{}), evidenceMetadata()))
++	}
++	assert.False(t, sd.skipFailed(dst))
++	_, cached := sd.skipList.Get(dst)
++	assert.False(t, cached)
++
++	metadata := evidenceMetadata()
++	assert.True(t, sd.TCPSniff(N.NewBufferedConn(clientHelloConn(t)), metadata))
++	assert.Equal(t, "example.com", metadata.SniffHost)
++}
++
++func TestUnrecognizedPayloadReachesThreshold(t *testing.T) {
++	sd := evidenceDispatcher(t, 0)
++	dst := evidenceMetadata().AddrPort()
++	payload := []byte("0123456789abcdefghij")
++
++	assert.False(t, sd.TCPSniff(N.NewBufferedConn(&evidenceConn{chunks: [][]byte{payload}}), evidenceMetadata()))
++	assert.True(t, sd.skipFailed(dst), "a payload miss must count")
++
++	skipped := &evidenceConn{chunks: [][]byte{payload}}
++	assert.False(t, sd.TCPSniff(N.NewBufferedConn(skipped), evidenceMetadata()))
++	assert.Zero(t, skipped.reads, "a skipped destination must not be probed again")
++}
++
++func TestReadTimeoutReachesThreshold(t *testing.T) {
++	sd := evidenceDispatcher(t, 0)
++	dst := evidenceMetadata().AddrPort()
++
++	assert.False(t, sd.TCPSniff(N.NewBufferedConn(&evidenceConn{readErr: os.ErrDeadlineExceeded}), evidenceMetadata()))
++	assert.True(t, sd.skipFailed(dst), "a server-first read timeout must count")
++
++	skipped := &evidenceConn{}
++	assert.False(t, sd.TCPSniff(N.NewBufferedConn(skipped), evidenceMetadata()))
++	assert.Zero(t, skipped.reads)
++}
++
++func TestTruncatedPayloadCounts(t *testing.T) {
++	sd := evidenceDispatcher(t, 0)
++	dst := evidenceMetadata().AddrPort()
++	// A handshake record header introduces a payload that never arrives: the
++	// partial bytes are evidence even though the read ends in EOF.
++	conn := &evidenceConn{chunks: [][]byte{{tlsRecordTypeHandshake, 0x03, 0x01, 0x00, 0x10}}}
++
++	assert.False(t, sd.TCPSniff(N.NewBufferedConn(conn), evidenceMetadata()))
++	assert.True(t, sd.skipFailed(dst))
++}
++
++func TestSuccessfulSniffClearsCollection(t *testing.T) {
++	sd := evidenceDispatcher(t, 1)
++	dst := evidenceMetadata().AddrPort()
++	payload := []byte("0123456789abcdefghij")
++
++	assert.False(t, sd.TCPSniff(N.NewBufferedConn(&evidenceConn{chunks: [][]byte{payload}}), evidenceMetadata()))
++	count, cached := sd.skipList.Get(dst)
++	require.True(t, cached)
++	assert.Equal(t, uint8(1), count)
++	assert.False(t, sd.skipFailed(dst))
++
++	metadata := evidenceMetadata()
++	assert.True(t, sd.TCPSniff(N.NewBufferedConn(clientHelloConn(t)), metadata))
++	assert.Equal(t, "example.com", metadata.SniffHost)
++	_, cached = sd.skipList.Get(dst)
++	assert.False(t, cached, "a successful sniff must clear the failure entry")
++
++	// The next miss starts a fresh count instead of resuming at the old one.
++	assert.False(t, sd.TCPSniff(N.NewBufferedConn(&evidenceConn{chunks: [][]byte{payload}}), evidenceMetadata()))
++	count, cached = sd.skipList.Get(dst)
++	require.True(t, cached)
++	assert.Equal(t, uint8(1), count)
++	assert.False(t, sd.skipFailed(dst))
++}
++
++func TestSniffFailureEvidenceClassification(t *testing.T) {
++	empty := func() *N.BufferedConn {
++		return N.NewBufferedConn(&evidenceConn{})
++	}
++	withBytes := func() *N.BufferedConn {
++		conn := N.NewBufferedConn(&evidenceConn{chunks: [][]byte{[]byte("x")}})
++		_, err := conn.Peek(1)
++		require.NoError(t, err)
++		return conn
++	}
++
++	assert.False(t, sniffFailureEvidence(empty(), io.EOF), "empty EOF has no evidence")
++	assert.True(t, sniffFailureEvidence(withBytes(), io.EOF), "buffered bytes are evidence")
++	assert.False(t, sniffFailureEvidence(empty(), net.ErrClosed))
++	assert.False(t, sniffFailureEvidence(empty(), context.Canceled))
++	assert.True(t, sniffFailureEvidence(empty(), os.ErrDeadlineExceeded), "a timeout is evidence")
++}

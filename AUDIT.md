@@ -12,7 +12,7 @@ active series adds `core/0113` (OpenVPN datagram buffers), `core/0170`
 (adaptive relay buffers), `core/0180` (MMDB reader lifetime), `core/0190`
 (FakeIP pool state), `core/0191` (engine lifecycle), `core/0192`
 (low-memory QUIC windows), `core/0193` (GEO list lifetime) and `core/0072` (XHTTP packet-up
-write slots and response window), so it has 45 patches; those components are outside the
+write slots and response window), so it has 45 patches at the tested revision; those components are outside the
 historical consolidation. `core/0073` moved from the RainClash layer because it is generic XHTTP
 engine work; it is covered by the same composition checks.
 The broad matrix below tested 139 patches; focused `0116` acceptance is

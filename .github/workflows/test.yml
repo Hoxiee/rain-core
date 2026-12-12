@@ -45,6 +45,38 @@ jobs:
       - name: Apply the profile and test the patched packages
         run: ./tool/test.sh --profile ${{ matrix.profile }} ${{ matrix.profile == 'core' && '--build' || '' }}
 
+  low-memory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GOFLAGS: -mod=mod
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - name: Apply the rainclash profile
+        run: |
+          . ./base.env
+          workdir="$RUNNER_TEMP/mihomo"
+          git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$MIHOMO_TAG" "$MIHOMO_URL" "$workdir"
+          test "$(git -C "$workdir" rev-parse HEAD)" = "$MIHOMO_COMMIT"
+          ./tool/patch.sh apply "$workdir" --profile rainclash >/dev/null
+          cd "$workdir"
+          go mod edit -require=github.com/metacubex/mldsa@v0.1.1
+          go mod download github.com/metacubex/mldsa
+          printf 'WORKDIR=%s\n' "$workdir" >> "$GITHUB_ENV"
+      - name: Compile the low-memory profile
+        run: |
+          cd "$WORKDIR"
+          go build -tags 'with_gvisor with_low_memory' ./...
+      - name: Run the low-memory transport tests
+        run: |
+          cd "$WORKDIR"
+          go test -tags 'with_gvisor with_low_memory' -count=1 -timeout 600s \
+            ./transport/xhttp/ ./adapter/outbound/ ./common/net/
+
   interop:
     runs-on: ubuntu-latest
     timeout-minutes: 20
