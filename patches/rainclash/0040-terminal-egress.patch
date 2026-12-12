@@ -3,10 +3,10 @@ Terminal egress ownership and resource domains
 Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
 
 diff --git a/adapter/adapter.go b/adapter/adapter.go
-index 9cd4fa0..454d249 100644
+index 0ca1a74..53a14ae 100644
 --- a/adapter/adapter.go
 +++ b/adapter/adapter.go
-@@ -317,3 +364,15 @@ func urlToMetadata(rawURL string) (addr C.Metadata, err error) {
+@@ -357,3 +357,15 @@ func urlToMetadata(rawURL string) (addr C.Metadata, err error) {
  	err = addr.SetRemoteAddress(net.JoinHostPort(u.Hostname(), port))
  	return
  }
@@ -23,7 +23,7 @@ index 9cd4fa0..454d249 100644
 +	return &copy
 +}
 diff --git a/adapter/outbound/base.go b/adapter/outbound/base.go
-index dfd37bf..1fbe7ba 100644
+index 6177f89..1fbe7ba 100644
 --- a/adapter/outbound/base.go
 +++ b/adapter/outbound/base.go
 @@ -12,6 +12,7 @@ import (
@@ -34,7 +34,7 @@ index dfd37bf..1fbe7ba 100644
  	"github.com/metacubex/mihomo/component/fragment"
  	"github.com/metacubex/mihomo/component/proxydialer"
  	"github.com/metacubex/mihomo/component/resolver"
-@@ -145,6 +154,9 @@ func (b *Base) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
+@@ -153,6 +154,9 @@ func (b *Base) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
  
  // DialOptions return []dialer.Option from struct
  func (b *Base) DialOptions() (opts []dialer.Option) {
@@ -44,7 +44,7 @@ index dfd37bf..1fbe7ba 100644
  	if b.iface != "" {
  		opts = append(opts, dialer.WithInterface(b.iface))
  	}
-@@ -224,6 +238,9 @@ func (b *BasicOption) NewDialer(opts []dialer.Option) C.Dialer {
+@@ -234,6 +238,9 @@ func (b *BasicOption) NewDialer(opts []dialer.Option) C.Dialer {
  	if fragmentConfig, err := b.FragmentOpts.Parse(); err == nil {
  		cDialer = fragment.NewDialer(cDialer, fragmentConfig)
  	}
@@ -55,7 +55,7 @@ index dfd37bf..1fbe7ba 100644
  }
  
 diff --git a/adapter/outbound/dns.go b/adapter/outbound/dns.go
-index 2a2d07e..fcf7424 100644
+index 7ec40f8..fcf7424 100644
 --- a/adapter/outbound/dns.go
 +++ b/adapter/outbound/dns.go
 @@ -8,6 +8,7 @@ import (
@@ -127,7 +127,7 @@ index 2a2d07e..fcf7424 100644
  		}
  	}()
 diff --git a/adapter/outbound/hysteria.go b/adapter/outbound/hysteria.go
-index 2603295..fdf1644 100644
+index 3091683..27eb346 100644
 --- a/adapter/outbound/hysteria.go
 +++ b/adapter/outbound/hysteria.go
 @@ -13,6 +13,7 @@ import (
@@ -148,7 +148,7 @@ index 2603295..fdf1644 100644
  		hyDialer: func(network string, rAddr net.Addr) (net.PacketConn, error) {
  			rAddrPort, _ := netip.ParseAddrPort(rAddr.String())
  			return h.dialer.ListenPacket(ctx, network, "", rAddrPort)
-@@ -304,7 +307,10 @@ func (c *hyPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
+@@ -306,7 +308,10 @@ func (c *hyPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
  	return
  }
  
@@ -160,7 +160,7 @@ index 2603295..fdf1644 100644
  	ctx        context.Context
  	remoteAddr func(host string) (net.Addr, error)
 diff --git a/adapter/outbound/wireguard.go b/adapter/outbound/wireguard.go
-index 54a671e..08355ff 100644
+index 329b3c2..9276c1b 100644
 --- a/adapter/outbound/wireguard.go
 +++ b/adapter/outbound/wireguard.go
 @@ -16,6 +16,7 @@ import (
@@ -179,7 +179,7 @@ index 54a671e..08355ff 100644
  	Close()
  	IpcSet(uapiConf string) error
  }
-@@ -840,6 +843,27 @@ func (w *WireGuard) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.
+@@ -841,6 +843,27 @@ func (w *WireGuard) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.
  	return NewConn(conn, w), nil
  }
  
@@ -780,10 +780,10 @@ index 8b8f115..62e941b 100644
  	ServeMsg(ctx context.Context, msg *D.Msg) (*D.Msg, error)
  }
 diff --git a/component/resource/fetcher.go b/component/resource/fetcher.go
-index 6d671c8..44cff41 100644
+index 3cb9f81..dc7ddbc 100644
 --- a/component/resource/fetcher.go
 +++ b/component/resource/fetcher.go
-@@ -9,6 +9,7 @@ import (
+@@ -10,6 +10,7 @@ import (
  	"time"
  
  	"github.com/metacubex/mihomo/common/utils"
@@ -791,7 +791,7 @@ index 6d671c8..44cff41 100644
  	"github.com/metacubex/mihomo/component/slowdown"
  	P "github.com/metacubex/mihomo/constant/provider"
  	"github.com/metacubex/mihomo/log"
-@@ -21,6 +22,7 @@ type Parser[V any] func([]byte) (V, error)
+@@ -22,6 +23,7 @@ type Parser[V any] func([]byte) (V, error)
  type BundleFile func() (fs.File, error)
  
  type Fetcher[V any] struct {
@@ -799,7 +799,7 @@ index 6d671c8..44cff41 100644
  	ctx          context.Context
  	ctxCancel    context.CancelFunc
  	resourceType string
-@@ -53,7 +55,15 @@ func (f *Fetcher[V]) UpdatedAt() time.Time {
+@@ -54,7 +56,15 @@ func (f *Fetcher[V]) UpdatedAt() time.Time {
  	return f.updatedAt
  }
  
@@ -816,7 +816,7 @@ index 6d671c8..44cff41 100644
  	if stat, fErr := os.Stat(f.vehicle.Path()); fErr == nil {
  		// local file exists, use it first
  		buf, err := os.ReadFile(f.vehicle.Path())
-@@ -113,7 +123,15 @@ func (f *Fetcher[V]) Initial() (V, error) {
+@@ -114,7 +124,15 @@ func (f *Fetcher[V]) Initial() (V, error) {
  	return contents, nil
  }
  
@@ -833,7 +833,7 @@ index 6d671c8..44cff41 100644
  	buf, hash, err := f.vehicle.Read(f.ctx, f.hash)
  	if err != nil {
  		f.backoff.AddAttempt() // add a failed attempt to backoff
-@@ -123,7 +141,14 @@ func (f *Fetcher[V]) Update() (V, bool, error) {
+@@ -124,7 +142,14 @@ func (f *Fetcher[V]) Update() (V, bool, error) {
  }
  
  func (f *Fetcher[V]) SideUpdate(buf []byte) (V, bool, error) {
@@ -849,7 +849,7 @@ index 6d671c8..44cff41 100644
  }
  
  func (f *Fetcher[V]) loadBuf(buf []byte, hash utils.HashType, updateFile bool) (V, bool, error) {
-@@ -250,12 +275,14 @@ func (f *Fetcher[V]) updateWithLog() {
+@@ -263,12 +288,14 @@ func (f *Fetcher[V]) updateWithLog() {
  }
  
  func NewFetcher[V any](name string, interval time.Duration, vehicle P.Vehicle, bundleFile BundleFile, parser Parser[V], onUpdate func(V)) *Fetcher[V] {
@@ -866,10 +866,10 @@ index 6d671c8..44cff41 100644
  		ctxCancel:  cancel,
  		name:       name,
 diff --git a/component/resource/vehicle.go b/component/resource/vehicle.go
-index 86fb394..f4c624b 100644
+index 86fb394..bac249b 100644
 --- a/component/resource/vehicle.go
 +++ b/component/resource/vehicle.go
-@@ -85,6 +99,7 @@ func NewFileVehicle(path string) *FileVehicle {
+@@ -85,6 +85,7 @@ func NewFileVehicle(path string) *FileVehicle {
  }
  
  type HTTPVehicle struct {
@@ -878,7 +878,7 @@ index 86fb394..f4c624b 100644
  	path      string
  	proxy     string
 diff --git a/component/updater/update_geo.go b/component/updater/update_geo.go
-index 2298338..717ccb5 100644
+index 9cc0b59..6c0638a 100644
 --- a/component/updater/update_geo.go
 +++ b/component/updater/update_geo.go
 @@ -10,6 +10,7 @@ import (
@@ -889,7 +889,7 @@ index 2298338..717ccb5 100644
  	"github.com/metacubex/mihomo/component/geodata"
  	_ "github.com/metacubex/mihomo/component/geodata/standard"
  	"github.com/metacubex/mihomo/component/mmdb"
-@@ -260,6 +281,10 @@ func RegisterGeoUpdater() {
+@@ -254,6 +255,10 @@ func RegisterGeoUpdater() {
  }
  
  func registerGeoUpdater(ctx context.Context) {
@@ -900,7 +900,7 @@ index 2298338..717ccb5 100644
  	if updateInterval <= 0 {
  		log.Infoln("[GEO] Invalid update interval: %d", updateInterval)
  		return
-@@ -278,7 +303,7 @@ func registerGeoUpdater(ctx context.Context) {
+@@ -272,7 +277,7 @@ func registerGeoUpdater(ctx context.Context) {
  		log.Infoln("[GEO] last update time %s", lastUpdate)
  		if lastUpdate.Add(time.Duration(updateInterval) * time.Hour).Before(time.Now()) {
  			log.Infoln("[GEO] Database has not been updated for %v, update now", time.Duration(updateInterval)*time.Hour)
@@ -909,7 +909,7 @@ index 2298338..717ccb5 100644
  				log.Infoln("[GEO] Failed to update GEO database: %s", err.Error())
  				return
  			}
-@@ -291,7 +316,7 @@ func registerGeoUpdater(ctx context.Context) {
+@@ -285,7 +290,7 @@ func registerGeoUpdater(ctx context.Context) {
  				return
  			case <-ticker.C:
  				log.Infoln("[GEO] updating database every %d hours", updateInterval)
@@ -919,7 +919,7 @@ index 2298338..717ccb5 100644
  				}
  			}
 diff --git a/constant/adapters.go b/constant/adapters.go
-index 71c59d3..e222348 100644
+index 892db7c..e222348 100644
 --- a/constant/adapters.go
 +++ b/constant/adapters.go
 @@ -12,6 +12,7 @@ import (
@@ -930,7 +930,7 @@ index 71c59d3..e222348 100644
  )
  
  // Adapter Type
-@@ -309,10 +314,19 @@ func (s *packetAdapter) Key() string {
+@@ -313,10 +314,19 @@ func (s *packetAdapter) Key() string {
  }
  
  func NewPacketAdapter(packet UDPPacket, metadata *Metadata) PacketAdapter {
@@ -1003,7 +1003,7 @@ index bae07c2..37fc9e2 100644
  		id:       utils.NewUUIDV4(),
  		metadata: metadata,
 diff --git a/dns/resolver.go b/dns/resolver.go
-index 12619fa..c424b87 100644
+index 559765c..81d46f1 100644
 --- a/dns/resolver.go
 +++ b/dns/resolver.go
 @@ -9,6 +9,7 @@ import (
@@ -1076,7 +1076,7 @@ index 12619fa..c424b87 100644
  	ch := r.group.DoChan(key, fn)
  
  	var result singleflight.Result[*D.Msg]
-@@ -585,9 +616,10 @@ func (rs Resolvers) ResetConnection() {
+@@ -592,9 +623,10 @@ func (rs Resolvers) ResetConnection() {
  
  func NewResolverFromClient(client dnsClient) *Resolver {
  	return &Resolver{
@@ -1090,7 +1090,7 @@ index 12619fa..c424b87 100644
  	}
  }
  
-@@ -703,6 +735,7 @@ func NewResolver(config Config) (rs Resolvers) {
+@@ -710,6 +742,7 @@ func NewResolver(config Config) (rs Resolvers) {
  
  	for _, res := range []*Resolver{defaultResolver, r, rs.ProxyResolver, rs.DirectResolver} {
  		if res != nil {
@@ -1099,7 +1099,7 @@ index 12619fa..c424b87 100644
  			res.serveExpiredTTL = config.ServeExpiredTTL
  			res.serveExpiredClientTimeout = config.ServeExpiredClientTimeout
 diff --git a/dns/server.go b/dns/server.go
-index d476c29..0231b1a 100644
+index d476c29..b13649e 100644
 --- a/dns/server.go
 +++ b/dns/server.go
 @@ -2,7 +2,11 @@ package dns
@@ -1114,7 +1114,7 @@ index d476c29..0231b1a 100644
  
  	"github.com/metacubex/mihomo/common/sockopt"
  	"github.com/metacubex/mihomo/component/resolver"
-@@ -32,21 +62,24 @@ type serverHandler struct {
+@@ -32,21 +36,24 @@ type serverHandler struct {
  
  // ServeDNS implement D.Handler ServeDNS
  func (s serverHandler) ServeDNS(w D.ResponseWriter, r *D.Msg) {
@@ -2027,7 +2027,7 @@ index c409a29..6f2e58b 100644
  		NetWork: C.UDP,
  		Type:    C.INNER,
 diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
-index ddcadce..6bfd02d 100644
+index 6b5a40b..03c6d8b 100644
 --- a/tunnel/tunnel.go
 +++ b/tunnel/tunnel.go
 @@ -15,6 +15,7 @@ import (
@@ -2038,7 +2038,7 @@ index ddcadce..6bfd02d 100644
  	"github.com/metacubex/mihomo/component/loopback"
  	"github.com/metacubex/mihomo/component/nat"
  	"github.com/metacubex/mihomo/component/process"
-@@ -281,6 +287,10 @@ func fixMetadata(metadata *C.Metadata) {
+@@ -293,6 +294,10 @@ func fixMetadata(metadata *C.Metadata) {
  		metadata.DstIP = ip.Unmap()
  		metadata.Host = ""
  	}
@@ -2049,7 +2049,7 @@ index ddcadce..6bfd02d 100644
  }
  
  func needLookupIP(metadata *C.Metadata) bool {
-@@ -315,14 +325,26 @@ func preHandleMetadata(metadata *C.Metadata) error {
+@@ -327,14 +332,26 @@ func preHandleMetadata(metadata *C.Metadata) error {
  	return nil
  }
  
@@ -2082,7 +2082,7 @@ index ddcadce..6bfd02d 100644
  	}
  	var (
  		resolved             bool
-@@ -483,7 +524,7 @@ func handleUDPConn(packet C.PacketAdapter) {
+@@ -514,7 +531,7 @@ func handleUDPConn(packet C.PacketAdapter) {
  			oAddrPort := dialMetadata.AddrPort()
  			writeBackProxy := nat.NewWriteBackProxy(packet)
  

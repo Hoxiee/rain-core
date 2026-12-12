@@ -3,7 +3,7 @@ OpenVPN datagram reads reuse their scratch buffer
 Source: ported from getmikan/Citrus a2d9dd22 (GPL-3.0).
 
 diff --git a/transport/openvpn/packetio.go b/transport/openvpn/packetio.go
-index c9b8b2e..f47b984 100644
+index c9b8b2e2..f47b984f 100644
 --- a/transport/openvpn/packetio.go
 +++ b/transport/openvpn/packetio.go
 @@ -56,6 +56,7 @@ type streamPacketIO struct {
@@ -39,7 +39,7 @@ index c9b8b2e..f47b984 100644
  
  func (d *datagramPacketIO) WritePacket(packet []byte) error {
 diff --git a/transport/openvpn/packetio_test.go b/transport/openvpn/packetio_test.go
-index 50a23c9..1505dcb 100644
+index 50a23c9a..1505dcb4 100644
 --- a/transport/openvpn/packetio_test.go
 +++ b/transport/openvpn/packetio_test.go
 @@ -784,3 +784,18 @@ func TestDroppedDataPacketDoesNotMarkSendActivity(t *testing.T) {

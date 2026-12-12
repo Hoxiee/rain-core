@@ -3,7 +3,7 @@ MMDB reader lifetime across GEO updates
 Source: ported from getmikan/Citrus 42cf7881, 62fdea86 and 40f695db (GPL-3.0).
 
 diff --git a/component/mmdb/mmdb.go b/component/mmdb/mmdb.go
-index 81644b0..19f249b 100644
+index 81644b00..19f249ba 100644
 --- a/component/mmdb/mmdb.go
 +++ b/component/mmdb/mmdb.go
 @@ -1,6 +1,7 @@
@@ -112,7 +112,7 @@ index 81644b0..19f249b 100644
 +}
 diff --git a/component/mmdb/mmdb_test.go b/component/mmdb/mmdb_test.go
 new file mode 100644
-index 0000000..54ffaa7
+index 00000000..54ffaa72
 --- /dev/null
 +++ b/component/mmdb/mmdb_test.go
 @@ -0,0 +1,85 @@
@@ -202,7 +202,7 @@ index 0000000..54ffaa7
 +	assert.Empty(t, snapshot.LookupCode(ip))
 +}
 diff --git a/component/mmdb/reader.go b/component/mmdb/reader.go
-index 42e500c..20f88bb 100644
+index 42e500c9..20f88bb7 100644
 --- a/component/mmdb/reader.go
 +++ b/component/mmdb/reader.go
 @@ -35,6 +35,12 @@ type IPInfo struct {
@@ -257,7 +257,7 @@ index 42e500c..20f88bb 100644
  	}
 diff --git a/component/mmdb/reader_test.go b/component/mmdb/reader_test.go
 new file mode 100644
-index 0000000..a3e03f2
+index 00000000..a3e03f20
 --- /dev/null
 +++ b/component/mmdb/reader_test.go
 @@ -0,0 +1,95 @@
@@ -357,10 +357,10 @@ index 0000000..a3e03f2
 +	assert.Empty(t, r.LookupCode(net.ParseIP("1.1.1.1")))
 +}
 diff --git a/component/updater/update_geo.go b/component/updater/update_geo.go
-index 717ccb5..5b5323e 100644
+index 63e6d150..56569f3b 100644
 --- a/component/updater/update_geo.go
 +++ b/component/updater/update_geo.go
-@@ -79,9 +79,7 @@ func UpdateMMDB() (err error) {
+@@ -67,9 +67,7 @@ func UpdateMMDB() (err error) {
  	}
  	_ = instance.Close()
  
@@ -371,7 +371,7 @@ index 717ccb5..5b5323e 100644
  		return fmt.Errorf("can't save MMDB database file: %w", err)
  	}
  	return nil
-@@ -121,9 +119,7 @@ func UpdateASN() (err error) {
+@@ -98,9 +96,7 @@ func UpdateASN() (err error) {
  	}
  	_ = instance.Close()
  
@@ -382,7 +382,7 @@ index 717ccb5..5b5323e 100644
  		return fmt.Errorf("can't save ASN database file: %w", err)
  	}
  	return nil
-@@ -240,11 +236,9 @@ var ErrGetDatabaseUpdateSkip = errors.New("GEO database is updating, skip")
+@@ -195,11 +191,9 @@ var ErrGetDatabaseUpdateSkip = errors.New("GEO database is updating, skip")
  func UpdateGeoDatabases() error {
  	log.Infoln("[GEO] Start updating GEO database")
  
@@ -396,7 +396,7 @@ index 717ccb5..5b5323e 100644
  
  	log.Infoln("[GEO] Updating GEO database")
 diff --git a/rules/common/geoip.go b/rules/common/geoip.go
-index 4eacfd7..518f47b 100644
+index 4eacfd7c..518f47b6 100644
 --- a/rules/common/geoip.go
 +++ b/rules/common/geoip.go
 @@ -83,7 +83,7 @@ func (g *GEOIP) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool, str
@@ -427,7 +427,7 @@ index 4eacfd7..518f47b 100644
  }
  
 diff --git a/rules/common/ipasn.go b/rules/common/ipasn.go
-index 651cb7c..0884a44 100644
+index 651cb7c9..0884a440 100644
 --- a/rules/common/ipasn.go
 +++ b/rules/common/ipasn.go
 @@ -28,7 +28,7 @@ func (a *ASN) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool, strin

@@ -4,7 +4,7 @@ Source: consolidated from the historical rain-core series (GPL-3.0); per-compone
 
 diff --git a/adapter/finalmask_xray_test.go b/adapter/finalmask_xray_test.go
 new file mode 100644
-index 0000000..08e518c
+index 00000000..08e518c6
 --- /dev/null
 +++ b/adapter/finalmask_xray_test.go
 @@ -0,0 +1,973 @@
@@ -983,7 +983,7 @@ index 0000000..08e518c
 +}
 diff --git a/adapter/outbound/finalmask.go b/adapter/outbound/finalmask.go
 new file mode 100644
-index 0000000..4bb6a60
+index 00000000..4bb6a601
 --- /dev/null
 +++ b/adapter/outbound/finalmask.go
 @@ -0,0 +1,176 @@
@@ -1165,7 +1165,7 @@ index 0000000..4bb6a60
 +}
 diff --git a/adapter/outbound/finalmask_test.go b/adapter/outbound/finalmask_test.go
 new file mode 100644
-index 0000000..7fba2b7
+index 00000000..7fba2b77
 --- /dev/null
 +++ b/adapter/outbound/finalmask_test.go
 @@ -0,0 +1,22 @@
@@ -1192,7 +1192,7 @@ index 0000000..7fba2b7
 +	require.Error(t, checkFinalMaskNetwork(udp, "trojan", "grpc", []string{"h3"}))
 +}
 diff --git a/adapter/outbound/trojan.go b/adapter/outbound/trojan.go
-index d581e80..d904117 100644
+index d581e80a..d9041176 100644
 --- a/adapter/outbound/trojan.go
 +++ b/adapter/outbound/trojan.go
 @@ -13,6 +13,7 @@ import (
@@ -1254,7 +1254,7 @@ index d581e80..d904117 100644
  				return nil, fmt.Errorf("%s connect error: %s", t.addr, err.Error())
  			}
 diff --git a/adapter/outbound/vless.go b/adapter/outbound/vless.go
-index 1e5b168..12010e8 100644
+index ab184be7..ac59592e 100644
 --- a/adapter/outbound/vless.go
 +++ b/adapter/outbound/vless.go
 @@ -17,6 +17,7 @@ import (
@@ -1265,7 +1265,7 @@ index 1e5b168..12010e8 100644
  	"github.com/metacubex/mihomo/transport/gun"
  	"github.com/metacubex/mihomo/transport/jls"
  	"github.com/metacubex/mihomo/transport/restls"
-@@ -80,6 +90,7 @@ type VlessOption struct {
+@@ -89,6 +90,7 @@ type VlessOption struct {
  	GrpcOpts          GrpcOptions       `proxy:"grpc-opts,omitempty"`
  	WSOpts            WSOptions         `proxy:"ws-opts,omitempty"`
  	XHTTPOpts         XHTTPOptions      `proxy:"xhttp-opts,omitempty"`
@@ -1273,7 +1273,7 @@ index 1e5b168..12010e8 100644
  	WSHeaders         map[string]string `proxy:"ws-headers,omitempty"`
  	SkipCertVerify    bool              `proxy:"skip-cert-verify,omitempty"`
  	NameCertVerify    string            `proxy:"name-cert-verify,omitempty"`
-@@ -343,13 +357,47 @@ func (v *Vless) dialContext(ctx context.Context) (c net.Conn, err error) {
+@@ -374,13 +376,47 @@ func (v *Vless) dialContext(ctx context.Context) (c net.Conn, err error) {
  		return v.gunClient.Dial()
  	case "xhttp":
  		return v.xhttpClient.Dial(ctx)
@@ -1322,7 +1322,7 @@ index 1e5b168..12010e8 100644
  	c, err := v.dialContext(ctx)
  	if err != nil {
  		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
-@@ -508,6 +579,9 @@ func NewVless(option VlessOption) (*Vless, error) {
+@@ -562,6 +598,9 @@ func NewVless(option VlessOption) (*Vless, error) {
  	}
  	v.dialer = option.NewDialer(v.DialOptions())
  
@@ -1332,7 +1332,7 @@ index 1e5b168..12010e8 100644
  	v.encryption, err = encryption.NewClient(option.Encryption)
  	if err != nil {
  		return nil, err
-@@ -668,7 +751,7 @@ func NewVless(option VlessOption) (*Vless, error) {
+@@ -735,7 +774,7 @@ func NewVless(option VlessOption) (*Vless, error) {
  		makeTransport := func() http.RoundTripper {
  			return xhttp.NewTransport(
  				func(ctx context.Context) (net.Conn, error) {
@@ -1341,7 +1341,7 @@ index 1e5b168..12010e8 100644
  				},
  				func(ctx context.Context, raw net.Conn, isH2 bool) (net.Conn, error) {
  					return v.streamTLSConn(ctx, raw, isH2)
-@@ -705,11 +788,7 @@ func NewVless(option VlessOption) (*Vless, error) {
+@@ -772,11 +811,7 @@ func NewVless(option VlessOption) (*Vless, error) {
  					if err != nil {
  						return nil, err
  					}
@@ -1354,7 +1354,7 @@ index 1e5b168..12010e8 100644
  				},
  				v.option.ALPN,
  				hKeepAlivePeriod,
-@@ -829,7 +908,7 @@ func NewVless(option VlessOption) (*Vless, error) {
+@@ -902,7 +937,7 @@ func NewVless(option VlessOption) (*Vless, error) {
  			makeDownloadTransport = func() http.RoundTripper {
  				return xhttp.NewTransport(
  					func(ctx context.Context) (net.Conn, error) {
@@ -1363,7 +1363,7 @@ index 1e5b168..12010e8 100644
  					},
  					func(ctx context.Context, conn net.Conn, isH2 bool) (net.Conn, error) {
  						if downloadTLS {
-@@ -896,11 +975,7 @@ func NewVless(option VlessOption) (*Vless, error) {
+@@ -969,11 +1004,7 @@ func NewVless(option VlessOption) (*Vless, error) {
  						if err != nil {
  							return nil, err
  						}
@@ -1378,7 +1378,7 @@ index 1e5b168..12010e8 100644
  					downloadHKeepAlivePeriod,
 diff --git a/adapter/parser_finalmask_test.go b/adapter/parser_finalmask_test.go
 new file mode 100644
-index 0000000..7dbf075
+index 00000000..7dbf075f
 --- /dev/null
 +++ b/adapter/parser_finalmask_test.go
 @@ -0,0 +1,135 @@
@@ -1519,7 +1519,7 @@ index 0000000..7dbf075
 +}
 diff --git a/config/finalmask_test.go b/config/finalmask_test.go
 new file mode 100644
-index 0000000..742b37d
+index 00000000..742b37d3
 --- /dev/null
 +++ b/config/finalmask_test.go
 @@ -0,0 +1,198 @@
@@ -1722,7 +1722,7 @@ index 0000000..742b37d
 +	}
 +}
 diff --git a/listener/config/trojan.go b/listener/config/trojan.go
-index e3a75bc..68c21e5 100644
+index e3a75bc9..68c21e5b 100644
 --- a/listener/config/trojan.go
 +++ b/listener/config/trojan.go
 @@ -5,6 +5,7 @@ import (
@@ -1742,7 +1742,7 @@ index e3a75bc..68c21e5 100644
  
  // TrojanSSOption from https://github.com/p4gefau1t/trojan-go/blob/v0.10.6/tunnel/shadowsocks/config.go#L5
 diff --git a/listener/config/vless.go b/listener/config/vless.go
-index f16470b..83f664d 100644
+index f16470bd..83f664d4 100644
 --- a/listener/config/vless.go
 +++ b/listener/config/vless.go
 @@ -5,6 +5,7 @@ import (
@@ -1763,7 +1763,7 @@ index f16470b..83f664d 100644
  type XHTTPConfig struct {
 diff --git a/listener/inbound/finalmask_test.go b/listener/inbound/finalmask_test.go
 new file mode 100644
-index 0000000..177ea60
+index 00000000..177ea603
 --- /dev/null
 +++ b/listener/inbound/finalmask_test.go
 @@ -0,0 +1,206 @@
@@ -1974,7 +1974,7 @@ index 0000000..177ea60
 +	testInboundTrojan(t, inboundOptions, outboundOptions)
 +}
 diff --git a/listener/inbound/trojan.go b/listener/inbound/trojan.go
-index 526b7c7..86ae29b 100644
+index 526b7c74..86ae29be 100644
 --- a/listener/inbound/trojan.go
 +++ b/listener/inbound/trojan.go
 @@ -7,6 +7,7 @@ import (
@@ -2002,7 +2002,7 @@ index 526b7c7..86ae29b 100644
  	}, nil
  }
 diff --git a/listener/inbound/vless.go b/listener/inbound/vless.go
-index 503caf5..a8e532f 100644
+index 503caf5e..a8e532f6 100644
 --- a/listener/inbound/vless.go
 +++ b/listener/inbound/vless.go
 @@ -7,6 +7,7 @@ import (
@@ -2030,7 +2030,7 @@ index 503caf5..a8e532f 100644
  	}, nil
  }
 diff --git a/listener/sing_vless/server.go b/listener/sing_vless/server.go
-index f9d6a0b..16cea6a 100644
+index ca8a8271..8090bc8e 100644
 --- a/listener/sing_vless/server.go
 +++ b/listener/sing_vless/server.go
 @@ -18,6 +18,7 @@ import (
@@ -2056,7 +2056,7 @@ index f9d6a0b..16cea6a 100644
  	sl.decryption, err = encryption.NewServer(config.Decryption)
  	if err != nil {
  		return nil, err
-@@ -262,6 +271,8 @@ func New(config LC.VlessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
+@@ -266,6 +275,8 @@ func New(config LC.VlessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
  		if err != nil {
  			return nil, err
  		}
@@ -2066,7 +2066,7 @@ index f9d6a0b..16cea6a 100644
  			l = shadowTLSBuilder.NewListener(l)
  		} else if restlsBuilder != nil {
 diff --git a/listener/trojan/server.go b/listener/trojan/server.go
-index ff2fbd7..84d5579 100644
+index a0f0e31c..64e1aed0 100644
 --- a/listener/trojan/server.go
 +++ b/listener/trojan/server.go
 @@ -21,6 +21,7 @@ import (
@@ -2092,7 +2092,7 @@ index ff2fbd7..84d5579 100644
  	httpServer := http.Server{
  		IdleTimeout: 30 * time.Second,
  		Protocols:   new(http.Protocols),
-@@ -202,6 +211,8 @@ func New(config LC.TrojanServer, lc C.InboundListenConfig, tunnel C.Tunnel, addi
+@@ -206,6 +215,8 @@ func New(config LC.TrojanServer, lc C.InboundListenConfig, tunnel C.Tunnel, addi
  		if err != nil {
  			return nil, err
  		}
@@ -2103,7 +2103,7 @@ index ff2fbd7..84d5579 100644
  		} else if restlsBuilder != nil {
 diff --git a/transport/finalmask/custom/config.go b/transport/finalmask/custom/config.go
 new file mode 100644
-index 0000000..0d90413
+index 00000000..0d90413c
 --- /dev/null
 +++ b/transport/finalmask/custom/config.go
 @@ -0,0 +1,67 @@
@@ -2176,7 +2176,7 @@ index 0000000..0d90413
 +}
 diff --git a/transport/finalmask/custom/custom_test.go b/transport/finalmask/custom/custom_test.go
 new file mode 100644
-index 0000000..1843c3d
+index 00000000..1843c3d6
 --- /dev/null
 +++ b/transport/finalmask/custom/custom_test.go
 @@ -0,0 +1,390 @@
@@ -2572,7 +2572,7 @@ index 0000000..1843c3d
 +}
 diff --git a/transport/finalmask/custom/evaluator.go b/transport/finalmask/custom/evaluator.go
 new file mode 100644
-index 0000000..886b7b6
+index 00000000..886b7b61
 --- /dev/null
 +++ b/transport/finalmask/custom/evaluator.go
 @@ -0,0 +1,614 @@
@@ -3192,7 +3192,7 @@ index 0000000..886b7b6
 +}
 diff --git a/transport/finalmask/custom/option.go b/transport/finalmask/custom/option.go
 new file mode 100644
-index 0000000..2a88b5f
+index 00000000..2a88b5f5
 --- /dev/null
 +++ b/transport/finalmask/custom/option.go
 @@ -0,0 +1,362 @@
@@ -3560,7 +3560,7 @@ index 0000000..2a88b5f
 +}
 diff --git a/transport/finalmask/custom/state.go b/transport/finalmask/custom/state.go
 new file mode 100644
-index 0000000..477a95a
+index 00000000..477a95a0
 --- /dev/null
 +++ b/transport/finalmask/custom/state.go
 @@ -0,0 +1,59 @@
@@ -3625,7 +3625,7 @@ index 0000000..477a95a
 +}
 diff --git a/transport/finalmask/custom/tcp.go b/transport/finalmask/custom/tcp.go
 new file mode 100644
-index 0000000..6b30945
+index 00000000..6b309457
 --- /dev/null
 +++ b/transport/finalmask/custom/tcp.go
 @@ -0,0 +1,297 @@
@@ -3928,7 +3928,7 @@ index 0000000..6b30945
 +}
 diff --git a/transport/finalmask/custom/udp.go b/transport/finalmask/custom/udp.go
 new file mode 100644
-index 0000000..ceaa350
+index 00000000..ceaa3505
 --- /dev/null
 +++ b/transport/finalmask/custom/udp.go
 @@ -0,0 +1,545 @@
@@ -4479,7 +4479,7 @@ index 0000000..ceaa350
 +}
 diff --git a/transport/finalmask/finalmask.go b/transport/finalmask/finalmask.go
 new file mode 100644
-index 0000000..92f7ddd
+index 00000000..92f7ddd2
 --- /dev/null
 +++ b/transport/finalmask/finalmask.go
 @@ -0,0 +1,269 @@
@@ -4754,7 +4754,7 @@ index 0000000..92f7ddd
 +}
 diff --git a/transport/finalmask/finalmask_test.go b/transport/finalmask/finalmask_test.go
 new file mode 100644
-index 0000000..3a25993
+index 00000000..3a259934
 --- /dev/null
 +++ b/transport/finalmask/finalmask_test.go
 @@ -0,0 +1,194 @@
@@ -4954,7 +4954,7 @@ index 0000000..3a25993
 +}
 diff --git a/transport/finalmask/fragment/fragment.go b/transport/finalmask/fragment/fragment.go
 new file mode 100644
-index 0000000..95131c1
+index 00000000..95131c19
 --- /dev/null
 +++ b/transport/finalmask/fragment/fragment.go
 @@ -0,0 +1,101 @@
@@ -5061,7 +5061,7 @@ index 0000000..95131c1
 +}
 diff --git a/transport/finalmask/noise/noise.go b/transport/finalmask/noise/noise.go
 new file mode 100644
-index 0000000..f684bf8
+index 00000000..f684bf8f
 --- /dev/null
 +++ b/transport/finalmask/noise/noise.go
 @@ -0,0 +1,249 @@
@@ -5316,7 +5316,7 @@ index 0000000..f684bf8
 +}
 diff --git a/transport/finalmask/noise/noise_test.go b/transport/finalmask/noise/noise_test.go
 new file mode 100644
-index 0000000..00e4a75
+index 00000000..00e4a75c
 --- /dev/null
 +++ b/transport/finalmask/noise/noise_test.go
 @@ -0,0 +1,257 @@
@@ -5579,7 +5579,7 @@ index 0000000..00e4a75
 +}
 diff --git a/transport/finalmask/noise/option.go b/transport/finalmask/noise/option.go
 new file mode 100644
-index 0000000..c0b0a86
+index 00000000..c0b0a86c
 --- /dev/null
 +++ b/transport/finalmask/noise/option.go
 @@ -0,0 +1,211 @@
@@ -5796,7 +5796,7 @@ index 0000000..c0b0a86
 +}
 diff --git a/transport/finalmask/option/option.go b/transport/finalmask/option/option.go
 new file mode 100644
-index 0000000..d66842e
+index 00000000..d66842e2
 --- /dev/null
 +++ b/transport/finalmask/option/option.go
 @@ -0,0 +1,284 @@
@@ -6086,7 +6086,7 @@ index 0000000..d66842e
 +}
 diff --git a/transport/finalmask/option/option_test.go b/transport/finalmask/option/option_test.go
 new file mode 100644
-index 0000000..85c2b72
+index 00000000..85c2b72d
 --- /dev/null
 +++ b/transport/finalmask/option/option_test.go
 @@ -0,0 +1,185 @@
@@ -6277,7 +6277,7 @@ index 0000000..85c2b72
 +}
 diff --git a/transport/finalmask/sudoku/codec.go b/transport/finalmask/sudoku/codec.go
 new file mode 100644
-index 0000000..cd36fdd
+index 00000000..cd36fdd1
 --- /dev/null
 +++ b/transport/finalmask/sudoku/codec.go
 @@ -0,0 +1,165 @@
@@ -6448,7 +6448,7 @@ index 0000000..cd36fdd
 +}
 diff --git a/transport/finalmask/sudoku/config.go b/transport/finalmask/sudoku/config.go
 new file mode 100644
-index 0000000..e429c10
+index 00000000..e429c102
 --- /dev/null
 +++ b/transport/finalmask/sudoku/config.go
 @@ -0,0 +1,71 @@
@@ -6525,7 +6525,7 @@ index 0000000..e429c10
 +}
 diff --git a/transport/finalmask/sudoku/conn_tcp.go b/transport/finalmask/sudoku/conn_tcp.go
 new file mode 100644
-index 0000000..648db7d
+index 00000000..648db7d6
 --- /dev/null
 +++ b/transport/finalmask/sudoku/conn_tcp.go
 @@ -0,0 +1,213 @@
@@ -6744,7 +6744,7 @@ index 0000000..648db7d
 +}
 diff --git a/transport/finalmask/sudoku/conn_tcp_packed.go b/transport/finalmask/sudoku/conn_tcp_packed.go
 new file mode 100644
-index 0000000..4a4d86b
+index 00000000..4a4d86b0
 --- /dev/null
 +++ b/transport/finalmask/sudoku/conn_tcp_packed.go
 @@ -0,0 +1,186 @@
@@ -6936,7 +6936,7 @@ index 0000000..4a4d86b
 +}
 diff --git a/transport/finalmask/sudoku/conn_udp.go b/transport/finalmask/sudoku/conn_udp.go
 new file mode 100644
-index 0000000..e67c3c1
+index 00000000..e67c3c1e
 --- /dev/null
 +++ b/transport/finalmask/sudoku/conn_udp.go
 @@ -0,0 +1,104 @@
@@ -7046,7 +7046,7 @@ index 0000000..e67c3c1
 +}
 diff --git a/transport/finalmask/sudoku/sudoku_test.go b/transport/finalmask/sudoku/sudoku_test.go
 new file mode 100644
-index 0000000..fba027f
+index 00000000..fba027f8
 --- /dev/null
 +++ b/transport/finalmask/sudoku/sudoku_test.go
 @@ -0,0 +1,172 @@
@@ -7224,7 +7224,7 @@ index 0000000..fba027f
 +}
 diff --git a/transport/finalmask/sudoku/table.go b/transport/finalmask/sudoku/table.go
 new file mode 100644
-index 0000000..45ce526
+index 00000000..45ce5269
 --- /dev/null
 +++ b/transport/finalmask/sudoku/table.go
 @@ -0,0 +1,567 @@
@@ -7797,7 +7797,7 @@ index 0000000..45ce526
 +}
 diff --git a/transport/finalmask/udphop/udphop.go b/transport/finalmask/udphop/udphop.go
 new file mode 100644
-index 0000000..e0123ad
+index 00000000..e0123ade
 --- /dev/null
 +++ b/transport/finalmask/udphop/udphop.go
 @@ -0,0 +1,458 @@
@@ -8261,7 +8261,7 @@ index 0000000..e0123ad
 +}
 diff --git a/transport/finalmask/udphop/udphop_test.go b/transport/finalmask/udphop/udphop_test.go
 new file mode 100644
-index 0000000..25bf521
+index 00000000..25bf5215
 --- /dev/null
 +++ b/transport/finalmask/udphop/udphop_test.go
 @@ -0,0 +1,220 @@
@@ -8487,7 +8487,7 @@ index 0000000..25bf521
 +}
 diff --git a/transport/finalmask/util.go b/transport/finalmask/util.go
 new file mode 100644
-index 0000000..f9328e5
+index 00000000..f9328e59
 --- /dev/null
 +++ b/transport/finalmask/util.go
 @@ -0,0 +1,86 @@
@@ -8579,7 +8579,7 @@ index 0000000..f9328e5
 +}
 diff --git a/transport/finalmask/xdns/client.go b/transport/finalmask/xdns/client.go
 new file mode 100644
-index 0000000..205e07c
+index 00000000..205e07c2
 --- /dev/null
 +++ b/transport/finalmask/xdns/client.go
 @@ -0,0 +1,467 @@
@@ -9052,7 +9052,7 @@ index 0000000..205e07c
 +}
 diff --git a/transport/finalmask/xdns/compact.go b/transport/finalmask/xdns/compact.go
 new file mode 100644
-index 0000000..01f4d3b
+index 00000000..01f4d3bc
 --- /dev/null
 +++ b/transport/finalmask/xdns/compact.go
 @@ -0,0 +1,134 @@
@@ -9192,7 +9192,7 @@ index 0000000..01f4d3b
 +}
 diff --git a/transport/finalmask/xdns/compact_test.go b/transport/finalmask/xdns/compact_test.go
 new file mode 100644
-index 0000000..4359941
+index 00000000..4359941a
 --- /dev/null
 +++ b/transport/finalmask/xdns/compact_test.go
 @@ -0,0 +1,210 @@
@@ -9408,7 +9408,7 @@ index 0000000..4359941
 +}
 diff --git a/transport/finalmask/xdns/config.go b/transport/finalmask/xdns/config.go
 new file mode 100644
-index 0000000..4cd7c13
+index 00000000..4cd7c13a
 --- /dev/null
 +++ b/transport/finalmask/xdns/config.go
 @@ -0,0 +1,156 @@
@@ -9570,7 +9570,7 @@ index 0000000..4cd7c13
 +}
 diff --git a/transport/finalmask/xdns/domain.go b/transport/finalmask/xdns/domain.go
 new file mode 100644
-index 0000000..73c5b84
+index 00000000..73c5b849
 --- /dev/null
 +++ b/transport/finalmask/xdns/domain.go
 @@ -0,0 +1,249 @@
@@ -9825,7 +9825,7 @@ index 0000000..73c5b84
 +}
 diff --git a/transport/finalmask/xdns/frag.go b/transport/finalmask/xdns/frag.go
 new file mode 100644
-index 0000000..37e0618
+index 00000000..37e06189
 --- /dev/null
 +++ b/transport/finalmask/xdns/frag.go
 @@ -0,0 +1,171 @@
@@ -10002,7 +10002,7 @@ index 0000000..37e0618
 +}
 diff --git a/transport/finalmask/xdns/legacy.go b/transport/finalmask/xdns/legacy.go
 new file mode 100644
-index 0000000..b1517a6
+index 00000000..b1517a68
 --- /dev/null
 +++ b/transport/finalmask/xdns/legacy.go
 @@ -0,0 +1,441 @@
@@ -10449,7 +10449,7 @@ index 0000000..b1517a6
 +}
 diff --git a/transport/finalmask/xdns/resolver.go b/transport/finalmask/xdns/resolver.go
 new file mode 100644
-index 0000000..3417627
+index 00000000..34176273
 --- /dev/null
 +++ b/transport/finalmask/xdns/resolver.go
 @@ -0,0 +1,339 @@
@@ -10794,7 +10794,7 @@ index 0000000..3417627
 +}
 diff --git a/transport/finalmask/xdns/resp.go b/transport/finalmask/xdns/resp.go
 new file mode 100644
-index 0000000..e825634
+index 00000000..e8256347
 --- /dev/null
 +++ b/transport/finalmask/xdns/resp.go
 @@ -0,0 +1,411 @@
@@ -11211,7 +11211,7 @@ index 0000000..e825634
 +}
 diff --git a/transport/finalmask/xdns/server.go b/transport/finalmask/xdns/server.go
 new file mode 100644
-index 0000000..a498986
+index 00000000..a498986f
 --- /dev/null
 +++ b/transport/finalmask/xdns/server.go
 @@ -0,0 +1,476 @@
@@ -11693,7 +11693,7 @@ index 0000000..a498986
 +func (c *xdnsServer) SetWriteDeadline(t time.Time) error { c.writeDeadline.Set(t); return nil }
 diff --git a/transport/finalmask/xdns/xdns_test.go b/transport/finalmask/xdns/xdns_test.go
 new file mode 100644
-index 0000000..edab10f
+index 00000000..edab10fd
 --- /dev/null
 +++ b/transport/finalmask/xdns/xdns_test.go
 @@ -0,0 +1,282 @@
@@ -11981,7 +11981,7 @@ index 0000000..edab10f
 +}
 diff --git a/transport/finalmask/xicmp/xicmp.go b/transport/finalmask/xicmp/xicmp.go
 new file mode 100644
-index 0000000..4b7568c
+index 00000000..4b7568c0
 --- /dev/null
 +++ b/transport/finalmask/xicmp/xicmp.go
 @@ -0,0 +1,406 @@
@@ -12393,7 +12393,7 @@ index 0000000..4b7568c
 +}
 diff --git a/transport/finalmask/xicmp/xicmp_test.go b/transport/finalmask/xicmp/xicmp_test.go
 new file mode 100644
-index 0000000..4eafbe6
+index 00000000..4eafbe61
 --- /dev/null
 +++ b/transport/finalmask/xicmp/xicmp_test.go
 @@ -0,0 +1,169 @@
@@ -12568,7 +12568,7 @@ index 0000000..4eafbe6
 +}
 diff --git a/transport/finalmask/xmc/cfb8.go b/transport/finalmask/xmc/cfb8.go
 new file mode 100644
-index 0000000..ed9cc1c
+index 00000000..ed9cc1c5
 --- /dev/null
 +++ b/transport/finalmask/xmc/cfb8.go
 @@ -0,0 +1,138 @@
@@ -12712,7 +12712,7 @@ index 0000000..ed9cc1c
 +}
 diff --git a/transport/finalmask/xmc/client.go b/transport/finalmask/xmc/client.go
 new file mode 100644
-index 0000000..93e935d
+index 00000000..93e935d0
 --- /dev/null
 +++ b/transport/finalmask/xmc/client.go
 @@ -0,0 +1,304 @@
@@ -13022,7 +13022,7 @@ index 0000000..93e935d
 +func (c *clientConn) Splice() bool { return false }
 diff --git a/transport/finalmask/xmc/config.go b/transport/finalmask/xmc/config.go
 new file mode 100644
-index 0000000..f8fbdcf
+index 00000000..f8fbdcf4
 --- /dev/null
 +++ b/transport/finalmask/xmc/config.go
 @@ -0,0 +1,136 @@
@@ -13164,7 +13164,7 @@ index 0000000..f8fbdcf
 +}
 diff --git a/transport/finalmask/xmc/deadline.go b/transport/finalmask/xmc/deadline.go
 new file mode 100644
-index 0000000..e26aaf4
+index 00000000..e26aaf4e
 --- /dev/null
 +++ b/transport/finalmask/xmc/deadline.go
 @@ -0,0 +1,87 @@
@@ -13257,7 +13257,7 @@ index 0000000..e26aaf4
 +}
 diff --git a/transport/finalmask/xmc/derivation.go b/transport/finalmask/xmc/derivation.go
 new file mode 100644
-index 0000000..b4e712b
+index 00000000..b4e712b1
 --- /dev/null
 +++ b/transport/finalmask/xmc/derivation.go
 @@ -0,0 +1,104 @@
@@ -13367,7 +13367,7 @@ index 0000000..b4e712b
 +}
 diff --git a/transport/finalmask/xmc/packet_stream.go b/transport/finalmask/xmc/packet_stream.go
 new file mode 100644
-index 0000000..bb4f937
+index 00000000..bb4f937e
 --- /dev/null
 +++ b/transport/finalmask/xmc/packet_stream.go
 @@ -0,0 +1,184 @@
@@ -13557,7 +13557,7 @@ index 0000000..bb4f937
 +}
 diff --git a/transport/finalmask/xmc/padding.go b/transport/finalmask/xmc/padding.go
 new file mode 100644
-index 0000000..1ec8747
+index 00000000..1ec8747d
 --- /dev/null
 +++ b/transport/finalmask/xmc/padding.go
 @@ -0,0 +1,453 @@
@@ -14016,7 +14016,7 @@ index 0000000..1ec8747
 +}
 diff --git a/transport/finalmask/xmc/padding_preset.go b/transport/finalmask/xmc/padding_preset.go
 new file mode 100644
-index 0000000..b210155
+index 00000000..b2101554
 --- /dev/null
 +++ b/transport/finalmask/xmc/padding_preset.go
 @@ -0,0 +1,282 @@
@@ -14304,7 +14304,7 @@ index 0000000..b210155
 +}
 diff --git a/transport/finalmask/xmc/profile.go b/transport/finalmask/xmc/profile.go
 new file mode 100644
-index 0000000..9179e72
+index 00000000..9179e729
 --- /dev/null
 +++ b/transport/finalmask/xmc/profile.go
 @@ -0,0 +1,69 @@
@@ -14379,7 +14379,7 @@ index 0000000..9179e72
 +}
 diff --git a/transport/finalmask/xmc/protocol.go b/transport/finalmask/xmc/protocol.go
 new file mode 100644
-index 0000000..f8c8f64
+index 00000000..f8c8f64e
 --- /dev/null
 +++ b/transport/finalmask/xmc/protocol.go
 @@ -0,0 +1,445 @@
@@ -14830,7 +14830,7 @@ index 0000000..f8c8f64
 +}
 diff --git a/transport/finalmask/xmc/server.go b/transport/finalmask/xmc/server.go
 new file mode 100644
-index 0000000..67be3a7
+index 00000000..67be3a74
 --- /dev/null
 +++ b/transport/finalmask/xmc/server.go
 @@ -0,0 +1,379 @@
@@ -15215,7 +15215,7 @@ index 0000000..67be3a7
 +}
 diff --git a/transport/finalmask/xmc/stream.go b/transport/finalmask/xmc/stream.go
 new file mode 100644
-index 0000000..e447469
+index 00000000..e4474694
 --- /dev/null
 +++ b/transport/finalmask/xmc/stream.go
 @@ -0,0 +1,79 @@
@@ -15300,7 +15300,7 @@ index 0000000..e447469
 +}
 diff --git a/transport/finalmask/xmc/xmc_test.go b/transport/finalmask/xmc/xmc_test.go
 new file mode 100644
-index 0000000..489cab4
+index 00000000..489cab40
 --- /dev/null
 +++ b/transport/finalmask/xmc/xmc_test.go
 @@ -0,0 +1,285 @@

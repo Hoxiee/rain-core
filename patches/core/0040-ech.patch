@@ -3,7 +3,7 @@ Xray ECH PEM and query forms
 Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
 
 diff --git a/adapter/outbound/ech.go b/adapter/outbound/ech.go
-index 151a849..95958db 100644
+index 151a8498..95958dbc 100644
 --- a/adapter/outbound/ech.go
 +++ b/adapter/outbound/ech.go
 @@ -3,17 +3,29 @@ package outbound
@@ -121,7 +121,7 @@ index 151a849..95958db 100644
 +}
 diff --git a/adapter/outbound/ech_test.go b/adapter/outbound/ech_test.go
 new file mode 100644
-index 0000000..0792335
+index 00000000..07923358
 --- /dev/null
 +++ b/adapter/outbound/ech_test.go
 @@ -0,0 +1,161 @@

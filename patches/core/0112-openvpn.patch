@@ -3,7 +3,7 @@ OpenVPN server identity comparison
 Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
 
 diff --git a/adapter/outbound/openvpn.go b/adapter/outbound/openvpn.go
-index 3c7b1e6..34604ac 100644
+index 3c7b1e63..34604ac2 100644
 --- a/adapter/outbound/openvpn.go
 +++ b/adapter/outbound/openvpn.go
 @@ -63,6 +63,10 @@ type OpenVPNOption struct {
@@ -36,7 +36,7 @@ index 3c7b1e6..34604ac 100644
  	outbound := &OpenVPN{
  		Base: NewBase(BaseOption{
 diff --git a/transport/openvpn/client.go b/transport/openvpn/client.go
-index 053b0bf..76a70e7 100644
+index 053b0bf9..76a70e7c 100644
 --- a/transport/openvpn/client.go
 +++ b/transport/openvpn/client.go
 @@ -1759,7 +1759,10 @@ func (c *Client) tlsConfig() (*tls.Config, error) {
@@ -60,7 +60,7 @@ index 053b0bf..76a70e7 100644
  	certPEM := bytes.TrimSpace(c.config.Cert)
  	keyPEM := bytes.TrimSpace(c.config.Key)
 diff --git a/transport/openvpn/config.go b/transport/openvpn/config.go
-index 51690c3..0c304ee 100644
+index 51690c3d..0c304ee7 100644
 --- a/transport/openvpn/config.go
 +++ b/transport/openvpn/config.go
 @@ -10,6 +10,8 @@ import (
@@ -133,7 +133,7 @@ index 51690c3..0c304ee 100644
  	for _, raw := range strings.Split(string(block), "\n") {
 diff --git a/transport/openvpn/identity.go b/transport/openvpn/identity.go
 new file mode 100644
-index 0000000..2da338a
+index 00000000..2da338aa
 --- /dev/null
 +++ b/transport/openvpn/identity.go
 @@ -0,0 +1,214 @@
@@ -353,7 +353,7 @@ index 0000000..2da338a
 +}
 diff --git a/transport/openvpn/identity_test.go b/transport/openvpn/identity_test.go
 new file mode 100644
-index 0000000..d59caf1
+index 00000000..d59caf1e
 --- /dev/null
 +++ b/transport/openvpn/identity_test.go
 @@ -0,0 +1,190 @@

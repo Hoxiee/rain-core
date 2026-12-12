@@ -3,7 +3,7 @@ FakeIP pool state under the pool lock
 Source: ported from getmikan/Citrus 316d8026 (GPL-3.0).
 
 diff --git a/component/fakeip/pool.go b/component/fakeip/pool.go
-index 5392869..ad58e56 100644
+index 53928696..ad58e56b 100644
 --- a/component/fakeip/pool.go
 +++ b/component/fakeip/pool.go
 @@ -119,6 +119,14 @@ func (p *Pool) get(host string) netip.Addr {
@@ -45,7 +45,7 @@ index 5392869..ad58e56 100644
  	}
  }
 diff --git a/component/fakeip/pool_test.go b/component/fakeip/pool_test.go
-index fe478e4..974cf2a 100644
+index fe478e48..974cf2aa 100644
 --- a/component/fakeip/pool_test.go
 +++ b/component/fakeip/pool_test.go
 @@ -4,6 +4,7 @@ import (

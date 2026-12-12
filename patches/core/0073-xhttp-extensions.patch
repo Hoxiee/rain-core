@@ -3,20 +3,69 @@ XHTTP H2 flow, session bounds and dial coalescing
 Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
 
 diff --git a/adapter/outbound/vless.go b/adapter/outbound/vless.go
-index 12010e8..8dee003 100644
+index 46cdb7c0..ab184be7 100644
 --- a/adapter/outbound/vless.go
 +++ b/adapter/outbound/vless.go
-@@ -125,10 +125,27 @@ type XHTTPOptions struct {
- 	UplinkChunkSize      string                 `proxy:"uplink-chunk-size,omitempty"`
- 	ScMaxEachPostBytes   string                 `proxy:"sc-max-each-post-bytes,omitempty"`
- 	ScMinPostsIntervalMs string                 `proxy:"sc-min-posts-interval-ms,omitempty"`
--	ReuseSettings        *XHTTPReuseSettings    `proxy:"reuse-settings,omitempty"` // aka XMUX
-+	H2Flow               *xhttp.H2FlowOptions   `proxy:"h2-flow,omitempty"`
-+	H2FlowControl        bool                   `proxy:"h2-flow-control,omitempty"` // shorthand for h2-flow.enabled
-+	ReuseSettings        *XHTTPReuseSettings    `proxy:"reuse-settings,omitempty"`  // aka XMUX
- 	DownloadSettings     *XHTTPDownloadSettings `proxy:"download-settings,omitempty"`
+@@ -100,32 +100,49 @@ type VlessOption struct {
  }
  
+ type XHTTPOptions struct {
+-	Path                        string                 `proxy:"path,omitempty"`
+-	Host                        string                 `proxy:"host,omitempty"`
+-	Mode                        string                 `proxy:"mode,omitempty"`
+-	Headers                     map[string]string      `proxy:"headers,omitempty"`
+-	NoGRPCHeader                bool                   `proxy:"no-grpc-header,omitempty"`
+-	XPaddingBytes               string                 `proxy:"x-padding-bytes,omitempty"`
+-	XPaddingObfsMode            bool                   `proxy:"x-padding-obfs-mode,omitempty"`
+-	XPaddingKey                 string                 `proxy:"x-padding-key,omitempty"`
+-	XPaddingHeader              string                 `proxy:"x-padding-header,omitempty"`
+-	XPaddingPlacement           string                 `proxy:"x-padding-placement,omitempty"`
+-	XPaddingMethod              string                 `proxy:"x-padding-method,omitempty"`
+-	UplinkHTTPMethod            string                 `proxy:"uplink-http-method,omitempty"`
+-	SessionPlacement            string                 `proxy:"session-placement,omitempty"`
+-	SessionKey                  string                 `proxy:"session-key,omitempty"`
+-	SessionTable                string                 `proxy:"session-table,omitempty"`
+-	SessionLength               string                 `proxy:"session-length,omitempty"`
+-	SeqPlacement                string                 `proxy:"seq-placement,omitempty"`
+-	SeqKey                      string                 `proxy:"seq-key,omitempty"`
+-	UplinkDataPlacement         string                 `proxy:"uplink-data-placement,omitempty"`
+-	UplinkDataKey               string                 `proxy:"uplink-data-key,omitempty"`
+-	UplinkChunkSize             string                 `proxy:"uplink-chunk-size,omitempty"`
+-	ScMaxEachPostBytes          string                 `proxy:"sc-max-each-post-bytes,omitempty"`
+-	ScMinPostsIntervalMs        string                 `proxy:"sc-min-posts-interval-ms,omitempty"`
+-	MaxReceiveBufferPerStream   int                    `proxy:"max-receive-buffer-per-stream,omitempty"`
+-	ReuseSettings               *XHTTPReuseSettings    `proxy:"reuse-settings,omitempty"` // aka XMUX
+-	DownloadSettings            *XHTTPDownloadSettings `proxy:"download-settings,omitempty"`
++	Path                      string                 `proxy:"path,omitempty"`
++	Host                      string                 `proxy:"host,omitempty"`
++	Mode                      string                 `proxy:"mode,omitempty"`
++	Headers                   map[string]string      `proxy:"headers,omitempty"`
++	NoGRPCHeader              bool                   `proxy:"no-grpc-header,omitempty"`
++	XPaddingBytes             string                 `proxy:"x-padding-bytes,omitempty"`
++	XPaddingObfsMode          bool                   `proxy:"x-padding-obfs-mode,omitempty"`
++	XPaddingKey               string                 `proxy:"x-padding-key,omitempty"`
++	XPaddingHeader            string                 `proxy:"x-padding-header,omitempty"`
++	XPaddingPlacement         string                 `proxy:"x-padding-placement,omitempty"`
++	XPaddingMethod            string                 `proxy:"x-padding-method,omitempty"`
++	UplinkHTTPMethod          string                 `proxy:"uplink-http-method,omitempty"`
++	SessionPlacement          string                 `proxy:"session-placement,omitempty"`
++	SessionKey                string                 `proxy:"session-key,omitempty"`
++	SessionTable              string                 `proxy:"session-table,omitempty"`
++	SessionLength             string                 `proxy:"session-length,omitempty"`
++	SeqPlacement              string                 `proxy:"seq-placement,omitempty"`
++	SeqKey                    string                 `proxy:"seq-key,omitempty"`
++	UplinkDataPlacement       string                 `proxy:"uplink-data-placement,omitempty"`
++	UplinkDataKey             string                 `proxy:"uplink-data-key,omitempty"`
++	UplinkChunkSize           string                 `proxy:"uplink-chunk-size,omitempty"`
++	ScMaxEachPostBytes        string                 `proxy:"sc-max-each-post-bytes,omitempty"`
++	ScMinPostsIntervalMs      string                 `proxy:"sc-min-posts-interval-ms,omitempty"`
++	MaxReceiveBufferPerStream int                    `proxy:"max-receive-buffer-per-stream,omitempty"`
++	H2Flow                    *xhttp.H2FlowOptions   `proxy:"h2-flow,omitempty"`
++	H2FlowControl             bool                   `proxy:"h2-flow-control,omitempty"` // shorthand for h2-flow.enabled
++	ReuseSettings             *XHTTPReuseSettings    `proxy:"reuse-settings,omitempty"`  // aka XMUX
++	DownloadSettings          *XHTTPDownloadSettings `proxy:"download-settings,omitempty"`
++}
++
 +// h2Flow is the h2-flow block with h2-flow-control folded in: h2-flow-control
 +// turns the governor on unless h2-flow sets enabled itself.
 +func (o XHTTPOptions) h2Flow() *xhttp.H2FlowOptions {
@@ -30,30 +79,28 @@ index 12010e8..8dee003 100644
 +	enabled := true
 +	h2Flow.Enabled = &enabled
 +	return &h2Flow
-+}
-+
+ }
+ 
  type XHTTPReuseSettings struct {
- 	MaxConcurrency   string `proxy:"max-concurrency,omitempty"`
- 	MaxConnections   string `proxy:"max-connections,omitempty"`
-@@ -792,6 +810,7 @@ func NewVless(option VlessOption) (*Vless, error) {
- 				},
+@@ -764,6 +781,7 @@ func NewVless(option VlessOption) (*Vless, error) {
  				v.option.ALPN,
  				hKeepAlivePeriod,
+ 				h2ReceiveWindow,
 +				v.option.XHTTPOpts.h2Flow(),
  			)
  		}
  		var makeDownloadTransport func() http.RoundTripper
-@@ -979,6 +998,7 @@ func NewVless(option VlessOption) (*Vless, error) {
- 					},
+@@ -960,6 +978,7 @@ func NewVless(option VlessOption) (*Vless, error) {
  					downloadALPN,
  					downloadHKeepAlivePeriod,
+ 					downloadH2ReceiveWindow,
 +					v.option.XHTTPOpts.h2Flow(),
  				)
  			}
  		}
 diff --git a/common/convert/convert_h2flow.go b/common/convert/convert_h2flow.go
 new file mode 100644
-index 0000000..df6d3a2
+index 00000000..df6d3a2e
 --- /dev/null
 +++ b/common/convert/convert_h2flow.go
 @@ -0,0 +1,38 @@
@@ -97,7 +144,7 @@ index 0000000..df6d3a2
 +}
 diff --git a/common/convert/convert_h2flow_test.go b/common/convert/convert_h2flow_test.go
 new file mode 100644
-index 0000000..7fd6ab6
+index 00000000..7fd6ab6c
 --- /dev/null
 +++ b/common/convert/convert_h2flow_test.go
 @@ -0,0 +1,47 @@
@@ -149,10 +196,10 @@ index 0000000..7fd6ab6
 +	}
 +}
 diff --git a/common/convert/v.go b/common/convert/v.go
-index 90e13f3..928f719 100644
+index 0c31e539..f5a24bfe 100644
 --- a/common/convert/v.go
 +++ b/common/convert/v.go
-@@ -179,6 +179,7 @@ func handleVShareLink(names map[string]int, url *url.URL, scheme string, proxy m
+@@ -163,6 +163,7 @@ func handleVShareLink(names map[string]int, url *url.URL, scheme string, proxy m
  			var extraMap map[string]any
  			if err := json.Unmarshal([]byte(extra), &extraMap); err == nil {
  				parseXHTTPExtra(extraMap, xhttpOpts)
@@ -161,15 +208,15 @@ index 90e13f3..928f719 100644
  		}
  
 diff --git a/transport/xhttp/client.go b/transport/xhttp/client.go
-index 20e4c07..00aa995 100644
+index c8405679..f7bf26d7 100644
 --- a/transport/xhttp/client.go
 +++ b/transport/xhttp/client.go
-@@ -371,7 +371,11 @@ func isHTTP1Transport(rt http.RoundTripper) bool {
+@@ -429,7 +429,11 @@ func isHTTP1Transport(rt http.RoundTripper) bool {
  	}
  }
  
--func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFunc, alpn []string, keepAlivePeriod time.Duration) http.RoundTripper {
-+func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFunc, alpn []string, keepAlivePeriod time.Duration, h2FlowOptions ...*H2FlowOptions) http.RoundTripper {
+-func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFunc, alpn []string, keepAlivePeriod time.Duration, h2MaxReceiveBufferPerStream int) http.RoundTripper {
++func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFunc, alpn []string, keepAlivePeriod time.Duration, h2MaxReceiveBufferPerStream int, h2FlowOptions ...*H2FlowOptions) http.RoundTripper {
 +	var h2Flow *H2FlowOptions
 +	if len(h2FlowOptions) > 0 {
 +		h2Flow = h2FlowOptions[0]
@@ -177,12 +224,13 @@ index 20e4c07..00aa995 100644
  	if len(alpn) == 1 && alpn[0] == "h3" { // `alpn: [h3]` means using h3 mode
  		if keepAlivePeriod == 0 {
  			keepAlivePeriod = QuicgoH3KeepAlivePeriod
-@@ -423,24 +427,33 @@ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFun
+@@ -483,25 +487,34 @@ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFun
  	// see: https://github.com/golang/go/issues/79293#issuecomment-4426393534
  	protocols := new(http.Protocols)
  	protocols.SetUnencryptedHTTP2(true)
 +	http2Config := &http.HTTP2Config{
-+		SendPingTimeout: keepAlivePeriod,
++		MaxReceiveBufferPerStream: h2MaxReceiveBufferPerStream,
++		SendPingTimeout:           keepAlivePeriod,
 +	}
 +	h2Flow.apply(http2Config)
 +	governed := h2Flow.governed()
@@ -206,7 +254,8 @@ index 20e4c07..00aa995 100644
  		IdleConnTimeout: ConnIdleTimeout,
 -		Protocols:       protocols,
 -		HTTP2: &http.HTTP2Config{
--			SendPingTimeout: keepAlivePeriod,
+-			MaxReceiveBufferPerStream: h2MaxReceiveBufferPerStream,
+-			SendPingTimeout:           keepAlivePeriod,
 -		},
 +		// Requests that start together share one dial through CoalesceDials,
 +		// which NewClient puts on this transport (XTLS/Xray-core#6797).
@@ -215,7 +264,7 @@ index 20e4c07..00aa995 100644
  	}
  }
  
-@@ -459,6 +472,10 @@ type Client struct {
+@@ -520,6 +533,10 @@ type Client struct {
  }
  
  func NewClient(cfg *Config, makeTransport TransportMaker, makeDownloadTransport TransportMaker, hasReality bool) (*Client, error) {
@@ -228,7 +277,7 @@ index 20e4c07..00aa995 100644
  	case "stream-one", "stream-up", "packet-up":
 diff --git a/transport/xhttp/client_dial_test.go b/transport/xhttp/client_dial_test.go
 new file mode 100644
-index 0000000..3d8d038
+index 00000000..61c33cb8
 --- /dev/null
 +++ b/transport/xhttp/client_dial_test.go
 @@ -0,0 +1,141 @@
@@ -253,7 +302,7 @@ index 0000000..3d8d038
 +// CoalesceDials on.
 +func h2CoalescedTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc) http.RoundTripper {
 +	return CoalesceDials(func() http.RoundTripper {
-+		return NewTransport(dialRaw, wrapTLS, nil, nil, 0, nil)
++		return NewTransport(dialRaw, wrapTLS, nil, nil, 0, 0)
 +	})()
 +}
 +
@@ -375,7 +424,7 @@ index 0000000..3d8d038
 +}
 diff --git a/transport/xhttp/dial_coalesce.go b/transport/xhttp/dial_coalesce.go
 new file mode 100644
-index 0000000..cfd924b
+index 00000000..cfd924bc
 --- /dev/null
 +++ b/transport/xhttp/dial_coalesce.go
 @@ -0,0 +1,675 @@
@@ -1056,7 +1105,7 @@ index 0000000..cfd924b
 +}
 diff --git a/transport/xhttp/h2flow.go b/transport/xhttp/h2flow.go
 new file mode 100644
-index 0000000..9013286
+index 00000000..9013286b
 --- /dev/null
 +++ b/transport/xhttp/h2flow.go
 @@ -0,0 +1,2393 @@
@@ -3455,7 +3504,7 @@ index 0000000..9013286
 +}
 diff --git a/transport/xhttp/h2flow_effect.go b/transport/xhttp/h2flow_effect.go
 new file mode 100644
-index 0000000..db3dd31
+index 00000000..db3dd31b
 --- /dev/null
 +++ b/transport/xhttp/h2flow_effect.go
 @@ -0,0 +1,152 @@
@@ -3613,7 +3662,7 @@ index 0000000..db3dd31
 +}
 diff --git a/transport/xhttp/h2flow_group.go b/transport/xhttp/h2flow_group.go
 new file mode 100644
-index 0000000..05bdfc0
+index 00000000..05bdfc03
 --- /dev/null
 +++ b/transport/xhttp/h2flow_group.go
 @@ -0,0 +1,140 @@
@@ -3759,7 +3808,7 @@ index 0000000..05bdfc0
 +}
 diff --git a/transport/xhttp/h2flow_options.go b/transport/xhttp/h2flow_options.go
 new file mode 100644
-index 0000000..21e400d
+index 00000000..21e400de
 --- /dev/null
 +++ b/transport/xhttp/h2flow_options.go
 @@ -0,0 +1,56 @@
@@ -3821,7 +3870,7 @@ index 0000000..21e400d
 +}
 diff --git a/transport/xhttp/h2flow_options_test.go b/transport/xhttp/h2flow_options_test.go
 new file mode 100644
-index 0000000..d4deec4
+index 00000000..d4deec43
 --- /dev/null
 +++ b/transport/xhttp/h2flow_options_test.go
 @@ -0,0 +1,27 @@
@@ -3854,7 +3903,7 @@ index 0000000..d4deec4
 +}
 diff --git a/transport/xhttp/h2flow_tcpinfo_linux.go b/transport/xhttp/h2flow_tcpinfo_linux.go
 new file mode 100644
-index 0000000..be264c7
+index 00000000..be264c74
 --- /dev/null
 +++ b/transport/xhttp/h2flow_tcpinfo_linux.go
 @@ -0,0 +1,78 @@
@@ -3938,7 +3987,7 @@ index 0000000..be264c7
 +}
 diff --git a/transport/xhttp/h2flow_tcpinfo_other.go b/transport/xhttp/h2flow_tcpinfo_other.go
 new file mode 100644
-index 0000000..f7690cb
+index 00000000..f7690cb7
 --- /dev/null
 +++ b/transport/xhttp/h2flow_tcpinfo_other.go
 @@ -0,0 +1,12 @@
@@ -3956,7 +4005,7 @@ index 0000000..f7690cb
 +func readTCPStats(syscall.RawConn) (tcpStats, bool) { return tcpStats{}, false }
 diff --git a/transport/xhttp/session_bounds_test.go b/transport/xhttp/session_bounds_test.go
 new file mode 100644
-index 0000000..7096a01
+index 00000000..7096a01d
 --- /dev/null
 +++ b/transport/xhttp/session_bounds_test.go
 @@ -0,0 +1,30 @@

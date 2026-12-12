@@ -12,7 +12,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parent.parent
 AUDITED_REVISION = '97c6d3ee76c83b50ecf9795d7aad5d1b15acc30f'
 SOURCES = [
-    ('mihomo', 'MetaCubeX/mihomo', '0455d0d28c4526937380505153e65a843d8612e8'),
+    ('mihomo', 'MetaCubeX/mihomo', 'af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0'),
     ('prizrak', 'legiz-ru/Prizrak-Core', '2c12a6860d436fa150eaac74ca2a35b3f80cb5d9'),
     ('clashfest', 'Nemu-x/ClashFest', 'edf138eab56c7cf7475492cfc87707eae4796e68'),
     ('citrus', 'getmikan/Citrus', '648e4eb79b78069541f1381ebf746a0b82300ffb'),

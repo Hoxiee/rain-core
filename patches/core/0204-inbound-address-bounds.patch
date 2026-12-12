@@ -3,7 +3,7 @@ Inbound SOCKS address length validation
 Source: own fix; malformed address bytes must not be sliced before the declared length is checked.
 
 diff --git a/adapter/inbound/util.go b/adapter/inbound/util.go
-index 81c3dde..f7a65b8 100644
+index 81c3dde6..f7a65b8c 100644
 --- a/adapter/inbound/util.go
 +++ b/adapter/inbound/util.go
 @@ -13,20 +13,37 @@ import (
@@ -47,7 +47,7 @@ index 81c3dde..f7a65b8 100644
  	metadata.DstIP = metadata.DstIP.Unmap()
  
 diff --git a/adapter/inbound/util_test.go b/adapter/inbound/util_test.go
-index 7db637f..3a36687 100644
+index 7db637fd..3a36687f 100644
 --- a/adapter/inbound/util_test.go
 +++ b/adapter/inbound/util_test.go
 @@ -2,6 +2,7 @@ package inbound

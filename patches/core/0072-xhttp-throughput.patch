@@ -3,7 +3,7 @@ XHTTP upload throughput: write slots, response window and low-memory bounds
 Source: ported from Rerowros/veles 02c91175365c94b1758649598413473132e27c6c (GPL-3.0) transport/xhttp/client.go and low_memory.go, adapted to rain-core lifecycle gates and response ordering; its direct Conn and H2 MaxConnsPerHost change are not taken.
 
 diff --git a/transport/xhttp/client.go b/transport/xhttp/client.go
-index 20e4c07..be2cf98 100644
+index 2302b804..c8405679 100644
 --- a/transport/xhttp/client.go
 +++ b/transport/xhttp/client.go
 @@ -40,32 +40,46 @@ type DialQUICFunc func(ctx context.Context, cfg *quic.Config) (*quic.Conn, error
@@ -261,7 +261,7 @@ index 20e4c07..be2cf98 100644
  			Dial: func(ctx context.Context, addr string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
  				return dialQUIC(ctx, cfg)
  			},
-@@ -886,7 +946,9 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
+@@ -887,7 +947,9 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
  		return nil, err
  	}
  
@@ -274,7 +274,7 @@ index 20e4c07..be2cf98 100644
  		// uploadTransport already closed by writer
 diff --git a/transport/xhttp/low_memory.go b/transport/xhttp/low_memory.go
 new file mode 100644
-index 0000000..b569cb4
+index 00000000..b569cb4f
 --- /dev/null
 +++ b/transport/xhttp/low_memory.go
 @@ -0,0 +1,61 @@
@@ -341,7 +341,7 @@ index 0000000..b569cb4
 +}
 diff --git a/transport/xhttp/low_memory_build_test.go b/transport/xhttp/low_memory_build_test.go
 new file mode 100644
-index 0000000..6794f77
+index 00000000..6794f77e
 --- /dev/null
 +++ b/transport/xhttp/low_memory_build_test.go
 @@ -0,0 +1,22 @@
@@ -369,7 +369,7 @@ index 0000000..6794f77
 +}
 diff --git a/transport/xhttp/low_memory_test.go b/transport/xhttp/low_memory_test.go
 new file mode 100644
-index 0000000..6c6f583
+index 00000000..6c6f5833
 --- /dev/null
 +++ b/transport/xhttp/low_memory_test.go
 @@ -0,0 +1,29 @@
@@ -403,7 +403,7 @@ index 0000000..6c6f583
 +	}
 +}
 diff --git a/transport/xhttp/packet_up_pipelining_test.go b/transport/xhttp/packet_up_pipelining_test.go
-index dea0732..5c96e97 100644
+index 9a9e9f5f..4f52b2c7 100644
 --- a/transport/xhttp/packet_up_pipelining_test.go
 +++ b/transport/xhttp/packet_up_pipelining_test.go
 @@ -196,13 +196,22 @@ func pipeCases() []pipeCase {
@@ -436,7 +436,7 @@ index dea0732..5c96e97 100644
 @@ -210,7 +219,8 @@ func newPipeWriter(t *testing.T, cfg *Config, addr string, alpn []string, maxEac
  		},
  		func(ctx context.Context, conn net.Conn, isH2 bool) (net.Conn, error) { return conn, nil },
- 		nil, alpn, 0)
+ 		nil, alpn, 0, 0)
 -	return newPacketUpWriter(context.Background(), cfg, maxEachPostBytes, interval, "test-session", transport)
 +	return newPacketUpWriterWithWindow(context.Background(), cfg, maxEachPostBytes, interval,
 +		"test-session", transport, maxInFlight, maxUnacked)
@@ -497,7 +497,7 @@ index dea0732..5c96e97 100644
  }
 diff --git a/transport/xhttp/upload_bench_test.go b/transport/xhttp/upload_bench_test.go
 new file mode 100644
-index 0000000..9bf87f8
+index 00000000..9bf87f8c
 --- /dev/null
 +++ b/transport/xhttp/upload_bench_test.go
 @@ -0,0 +1,100 @@

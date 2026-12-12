@@ -3,10 +3,10 @@ Policy hooks, site lock, direct split and UDP/443 rejection
 Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
 
 diff --git a/adapter/outbound/base.go b/adapter/outbound/base.go
-index dfd37bf..1fbe7ba 100644
+index 8c7fa2b..6177f89 100644
 --- a/adapter/outbound/base.go
 +++ b/adapter/outbound/base.go
-@@ -198,6 +210,7 @@ type BasicOption struct {
+@@ -206,6 +206,7 @@ type BasicOption struct {
  	RoutingMark int         `proxy:"routing-mark,omitempty"`
  	IPVersion   C.DNSPrefer `proxy:"ip-version,omitempty"`
  	DialerProxy string      `proxy:"dialer-proxy,omitempty"` // don't apply this option into groups, but can set a group name in a proxy
@@ -356,10 +356,10 @@ index 0000000..cc91030
 +	require.Equal(t, 1, calls)
 +}
 diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
-index ddcadce..6bfd02d 100644
+index cf81c68..6b5a40b 100644
 --- a/tunnel/tunnel.go
 +++ b/tunnel/tunnel.go
-@@ -255,6 +258,9 @@ func Mode() TunnelMode {
+@@ -264,6 +264,9 @@ func Mode() TunnelMode {
  
  // SetMode change the mode of tunnel
  func SetMode(m TunnelMode) {
@@ -369,7 +369,7 @@ index ddcadce..6bfd02d 100644
  	mode = m
  }
  
-@@ -378,6 +400,9 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
+@@ -387,6 +390,9 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
  			}
  		},
  		CheckPassRule: func(adapterName string) bool {
@@ -379,7 +379,7 @@ index ddcadce..6bfd02d 100644
  			adapter, ok := proxies[adapterName]
  			if !ok {
  				return false
-@@ -399,6 +424,15 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
+@@ -408,6 +414,15 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
  		helper.FindProcess = nil
  	}
  
@@ -395,7 +395,7 @@ index ddcadce..6bfd02d 100644
  	switch mode {
  	case Direct:
  		proxy = proxies["DIRECT"]
-@@ -664,6 +713,15 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
+@@ -688,6 +703,15 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
  		for _, rule := range getRules(metadata) {
  			if matched, ada := rule.Match(metadata, helper); matched {
  				adapter, ok := proxies[ada]
@@ -411,7 +411,7 @@ index ddcadce..6bfd02d 100644
  				if !ok {
  					continue
  				}
-@@ -687,6 +745,9 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
+@@ -711,6 +735,9 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
  					continue
  				}
  
@@ -421,7 +421,7 @@ index ddcadce..6bfd02d 100644
  				return adapter, rule, nil
  			}
  		}
-@@ -722,6 +783,9 @@ func getRules(metadata *C.Metadata) []C.Rule {
+@@ -746,6 +773,9 @@ func getRules(metadata *C.Metadata) []C.Rule {
  }
  
  func shouldStopRetry(err error) bool {

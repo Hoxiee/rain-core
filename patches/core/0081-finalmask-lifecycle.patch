@@ -4,7 +4,7 @@ Source: consolidated from the historical rain-core series (GPL-3.0); per-compone
 
 diff --git a/transport/finalmask/custom/lifecycle.go b/transport/finalmask/custom/lifecycle.go
 new file mode 100644
-index 0000000..e2b5f92
+index 00000000..e2b5f92a
 --- /dev/null
 +++ b/transport/finalmask/custom/lifecycle.go
 @@ -0,0 +1,169 @@
@@ -179,7 +179,7 @@ index 0000000..e2b5f92
 +}
 diff --git a/transport/finalmask/custom/lifecycle_test.go b/transport/finalmask/custom/lifecycle_test.go
 new file mode 100644
-index 0000000..1747c16
+index 00000000..1747c16a
 --- /dev/null
 +++ b/transport/finalmask/custom/lifecycle_test.go
 @@ -0,0 +1,202 @@
@@ -387,7 +387,7 @@ index 0000000..1747c16
 +}
 diff --git a/transport/finalmask/internal/contract/packet.go b/transport/finalmask/internal/contract/packet.go
 new file mode 100644
-index 0000000..16f6584
+index 00000000..16f65847
 --- /dev/null
 +++ b/transport/finalmask/internal/contract/packet.go
 @@ -0,0 +1,65 @@
@@ -458,7 +458,7 @@ index 0000000..16f6584
 +}
 diff --git a/transport/finalmask/packet_contract_test.go b/transport/finalmask/packet_contract_test.go
 new file mode 100644
-index 0000000..699b6e6
+index 00000000..699b6e66
 --- /dev/null
 +++ b/transport/finalmask/packet_contract_test.go
 @@ -0,0 +1,35 @@
@@ -499,7 +499,7 @@ index 0000000..699b6e6
 +}
 diff --git a/transport/finalmask/packet_deadline.go b/transport/finalmask/packet_deadline.go
 new file mode 100644
-index 0000000..3e5ca58
+index 00000000..3e5ca582
 --- /dev/null
 +++ b/transport/finalmask/packet_deadline.go
 @@ -0,0 +1,114 @@
@@ -619,7 +619,7 @@ index 0000000..3e5ca58
 +}
 diff --git a/transport/finalmask/xdns/lifecycle_contract_test.go b/transport/finalmask/xdns/lifecycle_contract_test.go
 new file mode 100644
-index 0000000..7edbe99
+index 00000000..7edbe99a
 --- /dev/null
 +++ b/transport/finalmask/xdns/lifecycle_contract_test.go
 @@ -0,0 +1,35 @@

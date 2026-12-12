@@ -3,10 +3,10 @@ Low-memory QUIC receive windows
 Source: ported from Rerowros/veles 02c91175 adapter/outbound/quic_window.go and its tests (GPL-3.0).
 
 diff --git a/adapter/outbound/hysteria.go b/adapter/outbound/hysteria.go
-index fdf1644..27eb346 100644
+index 26032953..fdb6cbcd 100644
 --- a/adapter/outbound/hysteria.go
 +++ b/adapter/outbound/hysteria.go
-@@ -209,6 +209,7 @@ func NewHysteria(option HysteriaOption) (*Hysteria, error) {
+@@ -207,6 +207,7 @@ func NewHysteria(option HysteriaOption) (*Hysteria, error) {
  		quicConfig.InitialConnectionReceiveWindow = DefaultConnectionReceiveWindow / 10
  		quicConfig.MaxConnectionReceiveWindow = DefaultConnectionReceiveWindow
  	}
@@ -15,10 +15,10 @@ index fdf1644..27eb346 100644
  		log.Infoln("hysteria: Path MTU Discovery is not yet supported on this platform")
  	}
 diff --git a/adapter/outbound/hysteria2.go b/adapter/outbound/hysteria2.go
-index 559f2d0..002baf0 100644
+index a574f52c..885bff7a 100644
 --- a/adapter/outbound/hysteria2.go
 +++ b/adapter/outbound/hysteria2.go
-@@ -206,6 +206,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
+@@ -205,6 +205,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
  		InitialConnectionReceiveWindow: option.InitialConnectionReceiveWindow,
  		MaxConnectionReceiveWindow:     option.MaxConnectionReceiveWindow,
  	}
@@ -28,7 +28,7 @@ index 559f2d0..002baf0 100644
  		Context:            context.TODO(),
 diff --git a/adapter/outbound/quic_window.go b/adapter/outbound/quic_window.go
 new file mode 100644
-index 0000000..91e10a3
+index 00000000..91e10a34
 --- /dev/null
 +++ b/adapter/outbound/quic_window.go
 @@ -0,0 +1,62 @@
@@ -96,7 +96,7 @@ index 0000000..91e10a3
 +}
 diff --git a/adapter/outbound/quic_window_lowmem_test.go b/adapter/outbound/quic_window_lowmem_test.go
 new file mode 100644
-index 0000000..0a47092
+index 00000000..0a47092c
 --- /dev/null
 +++ b/adapter/outbound/quic_window_lowmem_test.go
 @@ -0,0 +1,29 @@
@@ -131,7 +131,7 @@ index 0000000..0a47092
 +}
 diff --git a/adapter/outbound/quic_window_standard_test.go b/adapter/outbound/quic_window_standard_test.go
 new file mode 100644
-index 0000000..2d2892a
+index 00000000..2d2892a5
 --- /dev/null
 +++ b/adapter/outbound/quic_window_standard_test.go
 @@ -0,0 +1,18 @@
@@ -155,7 +155,7 @@ index 0000000..2d2892a
 +}
 diff --git a/adapter/outbound/quic_window_test.go b/adapter/outbound/quic_window_test.go
 new file mode 100644
-index 0000000..3fc0fec
+index 00000000..3fc0fecf
 --- /dev/null
 +++ b/adapter/outbound/quic_window_test.go
 @@ -0,0 +1,50 @@
@@ -210,7 +210,7 @@ index 0000000..3fc0fec
 +	}
 +}
 diff --git a/adapter/outbound/shadowquic.go b/adapter/outbound/shadowquic.go
-index 7abba4b..8e975c7 100644
+index 8fefe367..81cde2e3 100644
 --- a/adapter/outbound/shadowquic.go
 +++ b/adapter/outbound/shadowquic.go
 @@ -156,6 +156,8 @@ func NewShadowQuic(option ShadowQuicOption) (*ShadowQuic, error) {
@@ -223,10 +223,10 @@ index 7abba4b..8e975c7 100644
  	outbound := &ShadowQuic{
  		Base: NewBase(BaseOption{
 diff --git a/adapter/outbound/tuic.go b/adapter/outbound/tuic.go
-index d2a8ab0..8de228b 100644
+index d445a116..1a3cf71a 100644
 --- a/adapter/outbound/tuic.go
 +++ b/adapter/outbound/tuic.go
-@@ -216,6 +216,7 @@ func NewTuic(option TuicOption) (*Tuic, error) {
+@@ -223,6 +223,7 @@ func NewTuic(option TuicOption) (*Tuic, error) {
  		quicConfig.InitialConnectionReceiveWindow = tuic.DefaultConnectionReceiveWindow / 10
  		quicConfig.MaxConnectionReceiveWindow = tuic.DefaultConnectionReceiveWindow
  	}

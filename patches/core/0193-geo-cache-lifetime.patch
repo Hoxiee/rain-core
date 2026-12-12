@@ -3,9 +3,10 @@ GEO list lifetime: verification must not pin a list
 Source: own fix; measured with the Citrus-style load harness.
 
 diff --git a/component/geodata/utils.go b/component/geodata/utils.go
+index ee7946a6..23cdc345 100644
 --- a/component/geodata/utils.go
 +++ b/component/geodata/utils.go
-@@ -54,6 +54,10 @@
+@@ -54,6 +54,10 @@ func Verify(name string) error {
  	switch name {
  	case C.GeositeName:
  		_, err := LoadGeoSiteMatcher("CN")
@@ -16,7 +17,7 @@ diff --git a/component/geodata/utils.go b/component/geodata/utils.go
  		return err
  	case C.GeoipName:
  		_, err := LoadGeoIPMatcher("CN")
-@@ -134,11 +138,19 @@
+@@ -134,11 +138,19 @@ func LoadGeoSiteMatcher(countryCode string) (router.DomainMatcher, error) {
  		matcher, err := router.NewDomainMatcher(domains)
  		mph：minimal perfect hash algorithm
  		*/
@@ -40,6 +41,7 @@ diff --git a/component/geodata/utils.go b/component/geodata/utils.go
  		if !shared {
 diff --git a/component/geodata/verify_lifetime_test.go b/component/geodata/verify_lifetime_test.go
 new file mode 100644
+index 00000000..ebc70ea2
 --- /dev/null
 +++ b/component/geodata/verify_lifetime_test.go
 @@ -0,0 +1,59 @@

@@ -3,10 +3,10 @@ External adapter registry, proxy metadata and dial hooks
 Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
 
 diff --git a/adapter/adapter.go b/adapter/adapter.go
-index 9cd4fa0..454d249 100644
+index 9cd4fa0..0ca1a74 100644
 --- a/adapter/adapter.go
 +++ b/adapter/adapter.go
-@@ -32,12 +33,22 @@ type internalProxyState struct {
+@@ -32,12 +32,22 @@ type internalProxyState struct {
  }
  
  type Proxy struct {
@@ -29,7 +29,7 @@ index 9cd4fa0..454d249 100644
  // Adapter implements C.Proxy
  func (p *Proxy) Adapter() C.ProxyAdapter {
  	return p.ProxyAdapter
-@@ -54,13 +65,43 @@ func (p *Proxy) AliveForTestUrl(url string) bool {
+@@ -54,13 +64,43 @@ func (p *Proxy) AliveForTestUrl(url string) bool {
  
  // DialContext implements C.ProxyAdapter
  func (p *Proxy) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
@@ -88,10 +88,10 @@ index 9978661..a3343f7 100644
  			TFO:          option.TFO,
  			MPTCP:        option.MPTCP,
 diff --git a/adapter/outbound/base.go b/adapter/outbound/base.go
-index dfd37bf..1fbe7ba 100644
+index dfd37bf..8c7fa2b 100644
 --- a/adapter/outbound/base.go
 +++ b/adapter/outbound/base.go
-@@ -28,19 +29,21 @@ type ProxyAdapter interface {
+@@ -28,19 +28,21 @@ type ProxyAdapter interface {
  }
  
  type Base struct {
@@ -126,7 +126,7 @@ index dfd37bf..1fbe7ba 100644
  }
  
  type BaseOption struct {
-@@ -48,6 +51,7 @@ type BaseOption struct {
+@@ -48,6 +50,7 @@ type BaseOption struct {
  	Addr         string
  	Type         C.AdapterType
  	ProviderName string
@@ -134,7 +134,7 @@ index dfd37bf..1fbe7ba 100644
  	UDP          bool
  	XUDP         bool
  	TFO          bool
-@@ -59,22 +63,26 @@ type BaseOption struct {
+@@ -59,22 +62,26 @@ type BaseOption struct {
  
  func NewBase(opt BaseOption) *Base {
  	return &Base{
@@ -173,7 +173,7 @@ index dfd37bf..1fbe7ba 100644
  func (b *Base) Name() string {
  	return b.name
  }
-@@ -117,6 +125,7 @@ func (b *Base) ProxyInfo() (info C.ProxyInfo) {
+@@ -117,6 +124,7 @@ func (b *Base) ProxyInfo() (info C.ProxyInfo) {
  	info.Interface = b.iface
  	info.RoutingMark = b.rmark
  	info.ProviderName = b.pdName
@@ -181,7 +181,7 @@ index dfd37bf..1fbe7ba 100644
  	return
  }
  
-@@ -209,6 +222,7 @@ type BasicOption struct {
+@@ -209,6 +217,7 @@ type BasicOption struct {
  	DialerForAPI C.Dialer `proxy:"-"` // the dialer used for API usage has higher priority than all the above configurations.
  	TunnelForAPI C.Tunnel `proxy:"-"`
  	ProviderName string   `proxy:"-"`
@@ -190,10 +190,10 @@ index dfd37bf..1fbe7ba 100644
  
  func (b *BasicOption) NewDialer(opts []dialer.Option) C.Dialer {
 diff --git a/adapter/outbound/direct.go b/adapter/outbound/direct.go
-index a204647..9418baf 100644
+index f3d995f..162422b 100644
 --- a/adapter/outbound/direct.go
 +++ b/adapter/outbound/direct.go
-@@ -70,6 +70,7 @@ func NewDirectWithOption(option DirectOption) *Direct {
+@@ -87,6 +87,7 @@ func NewDirectWithOption(option DirectOption) *Direct {
  			Name:         option.Name,
  			Type:         C.Direct,
  			ProviderName: option.ProviderName,
@@ -202,10 +202,10 @@ index a204647..9418baf 100644
  			TFO:          option.TFO,
  			MPTCP:        option.MPTCP,
 diff --git a/adapter/outbound/dns.go b/adapter/outbound/dns.go
-index 2a2d07e..fcf7424 100644
+index 2a2d07e..7ec40f8 100644
 --- a/adapter/outbound/dns.go
 +++ b/adapter/outbound/dns.go
-@@ -159,6 +169,7 @@ func NewDnsWithOption(option DnsOption) *Dns {
+@@ -159,6 +159,7 @@ func NewDnsWithOption(option DnsOption) *Dns {
  			Name:         option.Name,
  			Type:         C.Dns,
  			ProviderName: option.ProviderName,
@@ -257,10 +257,10 @@ index 0000000..98e4f53
 +	return factory, ok
 +}
 diff --git a/adapter/outbound/gost_relay.go b/adapter/outbound/gost_relay.go
-index b6b6674..28f9708 100644
+index 2eb92c8..26eb152 100644
 --- a/adapter/outbound/gost_relay.go
 +++ b/adapter/outbound/gost_relay.go
-@@ -81,6 +81,7 @@ func NewGostRelay(option GostRelayOption) (*GostRelay, error) {
+@@ -88,6 +88,7 @@ func NewGostRelay(option GostRelayOption) (*GostRelay, error) {
  			Addr:         addr,
  			Type:         C.GostRelay,
  			ProviderName: option.ProviderName,
@@ -281,10 +281,10 @@ index b5972c5..6fd58fb 100644
  			MPTCP:        option.MPTCP,
  			Interface:    option.Interface,
 diff --git a/adapter/outbound/hysteria.go b/adapter/outbound/hysteria.go
-index 2603295..fdf1644 100644
+index fdb6cbc..3091683 100644
 --- a/adapter/outbound/hysteria.go
 +++ b/adapter/outbound/hysteria.go
-@@ -247,6 +249,7 @@ func NewHysteria(option HysteriaOption) (*Hysteria, error) {
+@@ -248,6 +248,7 @@ func NewHysteria(option HysteriaOption) (*Hysteria, error) {
  			Addr:         addr,
  			Type:         C.Hysteria,
  			ProviderName: option.ProviderName,
@@ -293,7 +293,7 @@ index 2603295..fdf1644 100644
  			TFO:          option.FastOpen,
  			Interface:    option.Interface,
 diff --git a/adapter/outbound/hysteria2.go b/adapter/outbound/hysteria2.go
-index a574f52..559f2d0 100644
+index 885bff7..002baf0 100644
 --- a/adapter/outbound/hysteria2.go
 +++ b/adapter/outbound/hysteria2.go
 @@ -135,6 +135,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
@@ -353,10 +353,10 @@ index 247b6c5..cccdca4 100644
  		}),
  		targetRematchName: option.TargetRematchName,
 diff --git a/adapter/outbound/shadowquic.go b/adapter/outbound/shadowquic.go
-index 8fefe36..7abba4b 100644
+index 81cde2e..8e975c7 100644
 --- a/adapter/outbound/shadowquic.go
 +++ b/adapter/outbound/shadowquic.go
-@@ -163,6 +163,7 @@ func NewShadowQuic(option ShadowQuicOption) (*ShadowQuic, error) {
+@@ -165,6 +165,7 @@ func NewShadowQuic(option ShadowQuicOption) (*ShadowQuic, error) {
  			Addr:         addr,
  			Type:         C.ShadowQuic,
  			ProviderName: option.ProviderName,
@@ -365,10 +365,10 @@ index 8fefe36..7abba4b 100644
  			Interface:    option.Interface,
  			RoutingMark:  option.RoutingMark,
 diff --git a/adapter/outbound/shadowsocks.go b/adapter/outbound/shadowsocks.go
-index 8c562a8..08125de 100644
+index 9ca0bdc..fc3cbb3 100644
 --- a/adapter/outbound/shadowsocks.go
 +++ b/adapter/outbound/shadowsocks.go
-@@ -501,6 +501,7 @@ func NewShadowSocks(option ShadowSocksOption) (*ShadowSocks, error) {
+@@ -502,6 +502,7 @@ func NewShadowSocks(option ShadowSocksOption) (*ShadowSocks, error) {
  			Addr:         addr,
  			Type:         C.Shadowsocks,
  			ProviderName: option.ProviderName,
@@ -389,10 +389,10 @@ index fd386a8..374ac47 100644
  			TFO:          option.TFO,
  			MPTCP:        option.MPTCP,
 diff --git a/adapter/outbound/snell.go b/adapter/outbound/snell.go
-index 0974f4c..7228dea 100644
+index 297bd9e..f572ced 100644
 --- a/adapter/outbound/snell.go
 +++ b/adapter/outbound/snell.go
-@@ -297,6 +297,7 @@ func NewSnell(option SnellOption) (*Snell, error) {
+@@ -306,6 +306,7 @@ func NewSnell(option SnellOption) (*Snell, error) {
  			Addr:         addr,
  			Type:         C.Snell,
  			ProviderName: option.ProviderName,
@@ -437,7 +437,7 @@ index 2b8a92b..dac7fab 100644
  			TFO:          option.TFO,
  			MPTCP:        option.MPTCP,
 diff --git a/adapter/outbound/tailscale.go b/adapter/outbound/tailscale.go
-index 2d487da..2b9871a 100644
+index 3f862a3..939f4c5 100644
 --- a/adapter/outbound/tailscale.go
 +++ b/adapter/outbound/tailscale.go
 @@ -134,6 +134,7 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
@@ -473,10 +473,10 @@ index 81f784d..f9292d2 100644
  			TFO:          option.TFO,
  			MPTCP:        option.MPTCP,
 diff --git a/adapter/outbound/tuic.go b/adapter/outbound/tuic.go
-index ed54d99..d2a8ab0 100644
+index 1a3cf71..325e33e 100644
 --- a/adapter/outbound/tuic.go
 +++ b/adapter/outbound/tuic.go
-@@ -244,6 +244,7 @@ func NewTuic(option TuicOption) (*Tuic, error) {
+@@ -252,6 +252,7 @@ func NewTuic(option TuicOption) (*Tuic, error) {
  			Addr:         addr,
  			Type:         C.Tuic,
  			ProviderName: option.ProviderName,
@@ -485,10 +485,10 @@ index ed54d99..d2a8ab0 100644
  			TFO:          option.FastOpen,
  			Interface:    option.Interface,
 diff --git a/adapter/outbound/vless.go b/adapter/outbound/vless.go
-index 12010e8..8dee003 100644
+index ac59592..9c8ada1 100644
 --- a/adapter/outbound/vless.go
 +++ b/adapter/outbound/vless.go
-@@ -566,6 +583,7 @@ func NewVless(option VlessOption) (*Vless, error) {
+@@ -585,6 +585,7 @@ func NewVless(option VlessOption) (*Vless, error) {
  			Addr:         net.JoinHostPort(option.Server, strconv.Itoa(option.Port)),
  			Type:         C.Vless,
  			ProviderName: option.ProviderName,
@@ -509,10 +509,10 @@ index 04a53af..0b08b7c 100644
  			XUDP:         option.XUDP,
  			TFO:          option.TFO,
 diff --git a/adapter/outbound/wireguard.go b/adapter/outbound/wireguard.go
-index 54a671e..08355ff 100644
+index 54a671e..329b3c2 100644
 --- a/adapter/outbound/wireguard.go
 +++ b/adapter/outbound/wireguard.go
-@@ -358,6 +360,7 @@ func NewWireGuard(option WireGuardOption) (*WireGuard, error) {
+@@ -358,6 +358,7 @@ func NewWireGuard(option WireGuardOption) (*WireGuard, error) {
  			Addr:         net.JoinHostPort(option.Server, strconv.Itoa(option.Port)),
  			Type:         C.WireGuard,
  			ProviderName: option.ProviderName,
@@ -533,7 +533,7 @@ index deca249..d446a2e 100644
  			Interface:    option.Interface,
  			RoutingMark:  option.RoutingMark,
 diff --git a/adapter/parser.go b/adapter/parser.go
-index 4a09450..599c405 100644
+index c0d6464..700e272 100644
 --- a/adapter/parser.go
 +++ b/adapter/parser.go
 @@ -1,6 +1,8 @@
@@ -566,7 +566,7 @@ index 4a09450..599c405 100644
  	}
  
  	if err != nil {
-@@ -292,7 +299,102 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
+@@ -294,7 +301,102 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
  	}
  
  	proxy = outbound.NewAutoCloseProxyAdapter(proxy)
@@ -950,10 +950,10 @@ index 0000000..6e3f645
 +	}
 +}
 diff --git a/constant/adapters.go b/constant/adapters.go
-index 71c59d3..e222348 100644
+index 71c59d3..892db7c 100644
 --- a/constant/adapters.go
 +++ b/constant/adapters.go
-@@ -56,6 +57,7 @@ const (
+@@ -56,6 +56,7 @@ const (
  	ZeroTier
  	EasyTier
  	GostRelay
@@ -961,7 +961,7 @@ index 71c59d3..e222348 100644
  )
  
  const (
-@@ -115,14 +117,15 @@ type Dialer interface {
+@@ -115,14 +116,15 @@ type Dialer interface {
  }
  
  type ProxyInfo struct {
@@ -985,7 +985,7 @@ index 71c59d3..e222348 100644
  }
  
  type ProxyAdapter interface {
-@@ -246,6 +249,8 @@ func (at AdapterType) String() string {
+@@ -246,6 +248,8 @@ func (at AdapterType) String() string {
  		return "EasyTier"
  	case GostRelay:
  		return "GostRelay"

@@ -6,17 +6,15 @@ client for Android, Windows, macOS and Linux. It is a reviewable patch series th
 mihomo checkout into the proxy engine the application ships, adding client-side Xray compatibility
 (VLESS REALITY, Vision, XHTTP, mux.cool), diagnostics and RainClash host integration. The upstream
 tree stays unmodified and every behaviour is a component patch that can be rebased or deleted on
-its own. The active series is 51 patches: 37 consolidated from the historical 152-patch
+its own. The active series is 48 patches: 37 consolidated from the historical 152-patch
 development series (tag `series-152`), plus `core/0113` for OpenVPN datagram buffers,
 `core/0170` for adaptive relay buffers, `core/0180` for MMDB reader lifetime,
 `core/0190` for FakeIP pool state, `core/0191` for TUN, provider, TUIC and
 Hysteria2 Realm lifecycle, `core/0192` for low-memory QUIC windows,
 `core/0193` for GEO list lifetime and `core/0072` for the XHTTP packet-up window.
-The post-consolidation stability components add `core/0200` for Hysteria UDP
-reassembly, `core/0201` for sniffer skip evidence, `core/0202` for XHTTP pool
-expiry and version floors, `core/0203` for gRPC stream cancellation,
-`core/0204` for inbound address bounds and `rainclash/0081` for DNS failure
-responses.
+The post-consolidation stability components add `core/0203` for gRPC stream
+cancellation, `core/0204` for inbound address bounds and `rainclash/0081` for
+DNS failure responses.
 `core/0073` (HTTP/2 flow governor, session bounds and dial coalescing) is generic XHTTP engine
 work and now lives in the core layer instead of the RainClash layer. `consolidation.json` maps
 the 37 consolidated components back to their sources.
@@ -26,7 +24,7 @@ the 37 consolidated components back to their sources.
 | What it is | A patch series on a pinned mihomo base, not an unmergeable fork |
 | Consumed by | RainClash; the `core` profile also applies to any mihomo host |
 | Verified by | the [rain-lab](https://github.com/Hoxiee/RainClash/tree/dev/tool/rain_lab) harness: import -> Core parse/apply -> TCP and UDP against stock Xray and sing-box peers |
-| Upstream base | mihomo `v1.19.34`; the exact commit is pinned in `base.env` |
+| Upstream base | mihomo `v1.19.35`; the exact commit is pinned in `base.env` |
 | Update cadence | A new upstream tag is rebased, tested and released within 1–3 days |
 | License | GPL-3.0, like mihomo |
 
@@ -52,8 +50,8 @@ never appended after a host patch.
 `base.env` is the only source of truth:
 
 ```
-MIHOMO_TAG=v1.19.34
-MIHOMO_COMMIT=0455d0d28c4526937380505153e65a843d8612e8
+MIHOMO_TAG=v1.19.35
+MIHOMO_COMMIT=af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0
 ```
 
 All patches are generated against that tag. A core bump starts by changing `base.env`, replaying

@@ -4,7 +4,7 @@ Source: consolidated from the historical rain-core series (GPL-3.0); per-compone
 
 diff --git a/adapter/outbound/muxcool_stats_test.go b/adapter/outbound/muxcool_stats_test.go
 new file mode 100644
-index 0000000..b55cecd
+index 00000000..b55cecd9
 --- /dev/null
 +++ b/adapter/outbound/muxcool_stats_test.go
 @@ -0,0 +1,59 @@
@@ -69,7 +69,7 @@ index 0000000..b55cecd
 +}
 diff --git a/third_party/smux/LICENSE b/third_party/smux/LICENSE
 new file mode 100644
-index 0000000..d072f02
+index 00000000..d072f023
 --- /dev/null
 +++ b/third_party/smux/LICENSE
 @@ -0,0 +1,21 @@
@@ -96,7 +96,7 @@ index 0000000..d072f02
 +SOFTWARE.
 diff --git a/third_party/smux/alloc.go b/third_party/smux/alloc.go
 new file mode 100644
-index 0000000..564e4e4
+index 00000000..564e4e4d
 --- /dev/null
 +++ b/third_party/smux/alloc.go
 @@ -0,0 +1,46 @@
@@ -148,7 +148,7 @@ index 0000000..564e4e4
 +}
 diff --git a/third_party/smux/frame.go b/third_party/smux/frame.go
 new file mode 100644
-index 0000000..902b655
+index 00000000..902b655d
 --- /dev/null
 +++ b/third_party/smux/frame.go
 @@ -0,0 +1,106 @@
@@ -260,7 +260,7 @@ index 0000000..902b655
 +}
 diff --git a/third_party/smux/go.mod b/third_party/smux/go.mod
 new file mode 100644
-index 0000000..f3e8ba1
+index 00000000..f3e8ba11
 --- /dev/null
 +++ b/third_party/smux/go.mod
 @@ -0,0 +1,7 @@
@@ -273,7 +273,7 @@ index 0000000..f3e8ba1
 +require golang.org/x/sys v0.21.0 // indirect
 diff --git a/third_party/smux/go.sum b/third_party/smux/go.sum
 new file mode 100644
-index 0000000..d1cc5eb
+index 00000000..d1cc5eb5
 --- /dev/null
 +++ b/third_party/smux/go.sum
 @@ -0,0 +1,8 @@
@@ -287,7 +287,7 @@ index 0000000..d1cc5eb
 +gopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=
 diff --git a/third_party/smux/mux.go b/third_party/smux/mux.go
 new file mode 100644
-index 0000000..f25f723
+index 00000000..f25f723e
 --- /dev/null
 +++ b/third_party/smux/mux.go
 @@ -0,0 +1,131 @@
@@ -424,7 +424,7 @@ index 0000000..f25f723
 +}
 diff --git a/third_party/smux/ownership_test.go b/third_party/smux/ownership_test.go
 new file mode 100644
-index 0000000..e8aff20
+index 00000000..e8aff203
 --- /dev/null
 +++ b/third_party/smux/ownership_test.go
 @@ -0,0 +1,209 @@
@@ -639,7 +639,7 @@ index 0000000..e8aff20
 +}
 diff --git a/third_party/smux/pkg.go b/third_party/smux/pkg.go
 new file mode 100644
-index 0000000..7f45d91
+index 00000000..7f45d919
 --- /dev/null
 +++ b/third_party/smux/pkg.go
 @@ -0,0 +1,6 @@
@@ -651,7 +651,7 @@ index 0000000..7f45d91
 +package smux
 diff --git a/third_party/smux/session.go b/third_party/smux/session.go
 new file mode 100644
-index 0000000..8f23ae9
+index 00000000..8f23ae9e
 --- /dev/null
 +++ b/third_party/smux/session.go
 @@ -0,0 +1,706 @@
@@ -1363,7 +1363,7 @@ index 0000000..8f23ae9
 +}
 diff --git a/third_party/smux/shaper.go b/third_party/smux/shaper.go
 new file mode 100644
-index 0000000..b53fb88
+index 00000000..b53fb889
 --- /dev/null
 +++ b/third_party/smux/shaper.go
 @@ -0,0 +1,172 @@
@@ -1541,7 +1541,7 @@ index 0000000..b53fb88
 +}
 diff --git a/third_party/smux/stream.go b/third_party/smux/stream.go
 new file mode 100644
-index 0000000..ede72f2
+index 00000000..ede72f2a
 --- /dev/null
 +++ b/third_party/smux/stream.go
 @@ -0,0 +1,700 @@
@@ -2247,7 +2247,7 @@ index 0000000..ede72f2
 +}
 diff --git a/transport/muxcool/audit_test.go b/transport/muxcool/audit_test.go
 new file mode 100644
-index 0000000..150cbf3
+index 00000000..150cbf37
 --- /dev/null
 +++ b/transport/muxcool/audit_test.go
 @@ -0,0 +1,134 @@
@@ -2387,7 +2387,7 @@ index 0000000..150cbf3
 +func (o *recordingOwner) removeSession(uint16)     {}
 diff --git a/transport/muxcool/backpressure_test.go b/transport/muxcool/backpressure_test.go
 new file mode 100644
-index 0000000..c48d5ee
+index 00000000..c48d5ee3
 --- /dev/null
 +++ b/transport/muxcool/backpressure_test.go
 @@ -0,0 +1,236 @@
@@ -2629,7 +2629,7 @@ index 0000000..c48d5ee
 +}
 diff --git a/transport/muxcool/deadline_test.go b/transport/muxcool/deadline_test.go
 new file mode 100644
-index 0000000..95cbe43
+index 00000000..95cbe43c
 --- /dev/null
 +++ b/transport/muxcool/deadline_test.go
 @@ -0,0 +1,223 @@
@@ -2858,7 +2858,7 @@ index 0000000..95cbe43
 +func (c *partialWriteConn) SetWriteDeadline(time.Time) error { return nil }
 diff --git a/transport/muxcool/drain_test.go b/transport/muxcool/drain_test.go
 new file mode 100644
-index 0000000..8c45300
+index 00000000..8c453000
 --- /dev/null
 +++ b/transport/muxcool/drain_test.go
 @@ -0,0 +1,32 @@
@@ -2896,7 +2896,7 @@ index 0000000..8c45300
 +}
 diff --git a/transport/muxcool/fault_carrier_test.go b/transport/muxcool/fault_carrier_test.go
 new file mode 100644
-index 0000000..3c6f600
+index 00000000..3c6f6000
 --- /dev/null
 +++ b/transport/muxcool/fault_carrier_test.go
 @@ -0,0 +1,277 @@
@@ -3179,7 +3179,7 @@ index 0000000..3c6f600
 +}
 diff --git a/transport/muxcool/fault_injection_test.go b/transport/muxcool/fault_injection_test.go
 new file mode 100644
-index 0000000..2136cd3
+index 00000000..2136cd37
 --- /dev/null
 +++ b/transport/muxcool/fault_injection_test.go
 @@ -0,0 +1,565 @@
@@ -3750,7 +3750,7 @@ index 0000000..2136cd3
 +}
 diff --git a/transport/muxcool/goroutine_leak_test.go b/transport/muxcool/goroutine_leak_test.go
 new file mode 100644
-index 0000000..29580ab
+index 00000000..29580ab6
 --- /dev/null
 +++ b/transport/muxcool/goroutine_leak_test.go
 @@ -0,0 +1,121 @@
@@ -3877,7 +3877,7 @@ index 0000000..29580ab
 +}
 diff --git a/transport/muxcool/lifecycle_test.go b/transport/muxcool/lifecycle_test.go
 new file mode 100644
-index 0000000..4c38517
+index 00000000..4c385177
 --- /dev/null
 +++ b/transport/muxcool/lifecycle_test.go
 @@ -0,0 +1,186 @@
@@ -4069,7 +4069,7 @@ index 0000000..4c38517
 +}
 diff --git a/transport/muxcool/pool.go b/transport/muxcool/pool.go
 new file mode 100644
-index 0000000..6c99b5f
+index 00000000..6c99b5f6
 --- /dev/null
 +++ b/transport/muxcool/pool.go
 @@ -0,0 +1,568 @@
@@ -4643,7 +4643,7 @@ index 0000000..6c99b5f
 +}
 diff --git a/transport/muxcool/queue.go b/transport/muxcool/queue.go
 new file mode 100644
-index 0000000..717dbeb
+index 00000000..717dbeb6
 --- /dev/null
 +++ b/transport/muxcool/queue.go
 @@ -0,0 +1,181 @@
@@ -4830,7 +4830,7 @@ index 0000000..717dbeb
 +}
 diff --git a/transport/muxcool/soak_test.go b/transport/muxcool/soak_test.go
 new file mode 100644
-index 0000000..2fd3646
+index 00000000..2fd36465
 --- /dev/null
 +++ b/transport/muxcool/soak_test.go
 @@ -0,0 +1,426 @@
@@ -5262,7 +5262,7 @@ index 0000000..2fd3646
 +}
 diff --git a/transport/muxcool/stats_test.go b/transport/muxcool/stats_test.go
 new file mode 100644
-index 0000000..b844155
+index 00000000..b8441555
 --- /dev/null
 +++ b/transport/muxcool/stats_test.go
 @@ -0,0 +1,105 @@
@@ -5373,7 +5373,7 @@ index 0000000..b844155
 +}
 diff --git a/transport/muxcool/worker.go b/transport/muxcool/worker.go
 new file mode 100644
-index 0000000..40da0e0
+index 00000000..40da0e00
 --- /dev/null
 +++ b/transport/muxcool/worker.go
 @@ -0,0 +1,416 @@

@@ -3,7 +3,7 @@ Runtime policy snapshots
 Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
 
 diff --git a/adapter/inbound/auth.go b/adapter/inbound/auth.go
-index 8317274..fea6fab 100644
+index 83172746..fea6fab2 100644
 --- a/adapter/inbound/auth.go
 +++ b/adapter/inbound/auth.go
 @@ -3,18 +3,36 @@ package inbound
@@ -54,7 +54,7 @@ index 8317274..fea6fab 100644
 +	return prefixesContains(skipAuthPrefixes.load(), addr)
  }
 diff --git a/adapter/inbound/ipfilter.go b/adapter/inbound/ipfilter.go
-index 872d0c8..ad67a10 100644
+index 872d0c85..ad67a10e 100644
 --- a/adapter/inbound/ipfilter.go
 +++ b/adapter/inbound/ipfilter.go
 @@ -3,27 +3,28 @@ package inbound
@@ -106,7 +106,7 @@ index 872d0c8..ad67a10 100644
  }
 diff --git a/adapter/inbound/prefix_concurrency_test.go b/adapter/inbound/prefix_concurrency_test.go
 new file mode 100644
-index 0000000..3f77e8c
+index 00000000..3f77e8c6
 --- /dev/null
 +++ b/adapter/inbound/prefix_concurrency_test.go
 @@ -0,0 +1,51 @@
@@ -163,7 +163,7 @@ index 0000000..3f77e8c
 +}
 diff --git a/log/level_concurrency_test.go b/log/level_concurrency_test.go
 new file mode 100644
-index 0000000..ffe9d92
+index 00000000..ffe9d928
 --- /dev/null
 +++ b/log/level_concurrency_test.go
 @@ -0,0 +1,25 @@
@@ -193,7 +193,7 @@ index 0000000..ffe9d92
 +	wg.Wait()
 +}
 diff --git a/log/log.go b/log/log.go
-index f1c68b4..aabfc90 100644
+index f1c68b42..aabfc900 100644
 --- a/log/log.go
 +++ b/log/log.go
 @@ -3,6 +3,7 @@ package log

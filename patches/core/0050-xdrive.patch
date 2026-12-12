@@ -3,10 +3,10 @@ XDRIVE transport: protocol, storage, lifecycle, VLESS integration and license he
 Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
 
 diff --git a/adapter/outbound/vless.go b/adapter/outbound/vless.go
-index 1e5b168..12010e8 100644
+index 6baddf64..b5c9ea1f 100644
 --- a/adapter/outbound/vless.go
 +++ b/adapter/outbound/vless.go
-@@ -24,7 +25,9 @@ import (
+@@ -24,7 +24,9 @@ import (
  	"github.com/metacubex/mihomo/transport/tuic/common"
  	"github.com/metacubex/mihomo/transport/vless"
  	"github.com/metacubex/mihomo/transport/vless/encryption"
@@ -16,7 +16,7 @@ index 1e5b168..12010e8 100644
  	"github.com/metacubex/mihomo/transport/xhttp"
  
  	"github.com/metacubex/http"
-@@ -47,6 +50,12 @@ type Vless struct {
+@@ -47,6 +49,12 @@ type Vless struct {
  	gunClient *gun.Client
  	// for xhttp
  	xhttpClient *xhttp.Client
@@ -29,7 +29,7 @@ index 1e5b168..12010e8 100644
  
  	echConfig       *ech.Config
  	shadowTLSConfig *shadowtls.Config
-@@ -56,6 +65,7 @@ type Vless struct {
+@@ -56,6 +64,7 @@ type Vless struct {
  }
  
  type VlessOption struct {
@@ -37,7 +37,7 @@ index 1e5b168..12010e8 100644
  	BasicOption
  	Name              string            `proxy:"name"`
  	Server            string            `proxy:"server"`
-@@ -253,7 +264,7 @@ func (v *Vless) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.M
+@@ -255,7 +264,7 @@ func (v *Vless) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.M
  		c, err = vmess.StreamH2Conn(ctx, c, h2Opts)
  	case "grpc":
  		break // already handle in dialContext
@@ -46,7 +46,7 @@ index 1e5b168..12010e8 100644
  		break // already handle in dialContext
  	default:
  		// default tcp network
-@@ -418,6 +466,12 @@ func (v *Vless) ProxyInfo() C.ProxyInfo {
+@@ -420,6 +429,12 @@ func (v *Vless) ProxyInfo() C.ProxyInfo {
  // Close implements C.ProxyAdapter
  func (v *Vless) Close() error {
  	var errs []error
@@ -59,7 +59,7 @@ index 1e5b168..12010e8 100644
  	if v.gunClient != nil {
  		if err := v.gunClient.Close(); err != nil {
  			errs = append(errs, err)
-@@ -460,6 +514,23 @@ func parseVlessAddr(metadata *C.Metadata, xudp bool) *vless.DstAddr {
+@@ -462,6 +477,23 @@ func parseVlessAddr(metadata *C.Metadata, xudp bool) *vless.DstAddr {
  }
  
  func NewVless(option VlessOption) (*Vless, error) {
@@ -83,7 +83,7 @@ index 1e5b168..12010e8 100644
  	var addons *vless.Addons
  	if len(option.Flow) >= 16 {
  		option.Flow = option.Flow[:16]
-@@ -558,13 +632,22 @@ func NewVless(option VlessOption) (*Vless, error) {
+@@ -560,13 +592,22 @@ func NewVless(option VlessOption) (*Vless, error) {
  	}
  
  	switch option.Network {
@@ -109,7 +109,7 @@ index 1e5b168..12010e8 100644
  			}
 diff --git a/adapter/outbound/vless_xdrive.go b/adapter/outbound/vless_xdrive.go
 new file mode 100644
-index 0000000..65de112
+index 00000000..65de112e
 --- /dev/null
 +++ b/adapter/outbound/vless_xdrive.go
 @@ -0,0 +1,104 @@
@@ -219,7 +219,7 @@ index 0000000..65de112
 +}
 diff --git a/adapter/outbound/vless_xdrive_http_test.go b/adapter/outbound/vless_xdrive_http_test.go
 new file mode 100644
-index 0000000..0c1b44e
+index 00000000..0c1b44ec
 --- /dev/null
 +++ b/adapter/outbound/vless_xdrive_http_test.go
 @@ -0,0 +1,48 @@
@@ -273,7 +273,7 @@ index 0000000..0c1b44e
 +}
 diff --git a/adapter/outbound/vless_xdrive_test.go b/adapter/outbound/vless_xdrive_test.go
 new file mode 100644
-index 0000000..e80dd4d
+index 00000000..e80dd4df
 --- /dev/null
 +++ b/adapter/outbound/vless_xdrive_test.go
 @@ -0,0 +1,34 @@
@@ -312,10 +312,10 @@ index 0000000..e80dd4d
 +	}
 +}
 diff --git a/adapter/parser.go b/adapter/parser.go
-index 68bccdb..4a09450 100644
+index 065bcc27..f23bdd70 100644
 --- a/adapter/parser.go
 +++ b/adapter/parser.go
-@@ -238,6 +280,10 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
+@@ -238,6 +238,10 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
  			return nil, err
  		}
  		if muxOption.Enabled {
@@ -323,12 +323,12 @@ index 68bccdb..4a09450 100644
 +				_ = proxy.Close()
 +				return nil, fmt.Errorf("xdrive uses Mux.Cool internally and cannot be wrapped in smux")
 +			}
- 			proxy, err = outbound.NewSingMux(*muxOption, proxy)
+ 			wrapped, err := outbound.NewSingMux(*muxOption, proxy)
  			if err != nil {
- 				return nil, err
+ 				_ = proxy.Close()
 diff --git a/adapter/xdrive_test.go b/adapter/xdrive_test.go
 new file mode 100644
-index 0000000..b13c5de
+index 00000000..b13c5def
 --- /dev/null
 +++ b/adapter/xdrive_test.go
 @@ -0,0 +1,17 @@
@@ -351,7 +351,7 @@ index 0000000..b13c5de
 +}
 diff --git a/transport/vless/muxcool/client.go b/transport/vless/muxcool/client.go
 new file mode 100644
-index 0000000..4cce064
+index 00000000..4cce064b
 --- /dev/null
 +++ b/transport/vless/muxcool/client.go
 @@ -0,0 +1,499 @@
@@ -856,7 +856,7 @@ index 0000000..4cce064
 +}
 diff --git a/transport/vless/muxcool/client_test.go b/transport/vless/muxcool/client_test.go
 new file mode 100644
-index 0000000..51a1e9d
+index 00000000..51a1e9d9
 --- /dev/null
 +++ b/transport/vless/muxcool/client_test.go
 @@ -0,0 +1,366 @@
@@ -1228,7 +1228,7 @@ index 0000000..51a1e9d
 +}
 diff --git a/transport/xdrive/LICENSE b/transport/xdrive/LICENSE
 new file mode 100644
-index 0000000..a612ad9
+index 00000000..a612ad98
 --- /dev/null
 +++ b/transport/xdrive/LICENSE
 @@ -0,0 +1,373 @@
@@ -1607,7 +1607,7 @@ index 0000000..a612ad9
 +  defined by the Mozilla Public License, v. 2.0.
 diff --git a/transport/xdrive/accept_close_test.go b/transport/xdrive/accept_close_test.go
 new file mode 100644
-index 0000000..e520b0f
+index 00000000..e520b0f9
 --- /dev/null
 +++ b/transport/xdrive/accept_close_test.go
 @@ -0,0 +1,26 @@
@@ -1639,7 +1639,7 @@ index 0000000..e520b0f
 +}
 diff --git a/transport/xdrive/client.go b/transport/xdrive/client.go
 new file mode 100644
-index 0000000..f59ddd4
+index 00000000..f59ddd43
 --- /dev/null
 +++ b/transport/xdrive/client.go
 @@ -0,0 +1,223 @@
@@ -1868,7 +1868,7 @@ index 0000000..f59ddd4
 +}
 diff --git a/transport/xdrive/client_ca_test.go b/transport/xdrive/client_ca_test.go
 new file mode 100644
-index 0000000..19b7e9f
+index 00000000..19b7e9f2
 --- /dev/null
 +++ b/transport/xdrive/client_ca_test.go
 @@ -0,0 +1,50 @@
@@ -1924,7 +1924,7 @@ index 0000000..19b7e9f
 +}
 diff --git a/transport/xdrive/close_contract_test.go b/transport/xdrive/close_contract_test.go
 new file mode 100644
-index 0000000..2e3ca98
+index 00000000..2e3ca981
 --- /dev/null
 +++ b/transport/xdrive/close_contract_test.go
 @@ -0,0 +1,311 @@
@@ -2241,7 +2241,7 @@ index 0000000..2e3ca98
 +}
 diff --git a/transport/xdrive/close_grace_test.go b/transport/xdrive/close_grace_test.go
 new file mode 100644
-index 0000000..fb60332
+index 00000000..fb60332d
 --- /dev/null
 +++ b/transport/xdrive/close_grace_test.go
 @@ -0,0 +1,41 @@
@@ -2288,7 +2288,7 @@ index 0000000..fb60332
 +}
 diff --git a/transport/xdrive/config.go b/transport/xdrive/config.go
 new file mode 100644
-index 0000000..4b52039
+index 00000000..4b520396
 --- /dev/null
 +++ b/transport/xdrive/config.go
 @@ -0,0 +1,89 @@
@@ -2383,7 +2383,7 @@ index 0000000..4b52039
 +func (e *storageError) Unwrap() error { return e.cause }
 diff --git a/transport/xdrive/config_local_test.go b/transport/xdrive/config_local_test.go
 new file mode 100644
-index 0000000..5f1e60c
+index 00000000..5f1e60cf
 --- /dev/null
 +++ b/transport/xdrive/config_local_test.go
 @@ -0,0 +1,56 @@
@@ -2445,7 +2445,7 @@ index 0000000..5f1e60c
 +}
 diff --git a/transport/xdrive/conn.go b/transport/xdrive/conn.go
 new file mode 100644
-index 0000000..22856e2
+index 00000000..22856e22
 --- /dev/null
 +++ b/transport/xdrive/conn.go
 @@ -0,0 +1,155 @@
@@ -2606,7 +2606,7 @@ index 0000000..22856e2
 +func (c *Conn) SetWriteDeadline(t time.Time) error { c.writeDeadline.Set(t); return nil }
 diff --git a/transport/xdrive/drive.go b/transport/xdrive/drive.go
 new file mode 100644
-index 0000000..c7eba4f
+index 00000000..c7eba4ff
 --- /dev/null
 +++ b/transport/xdrive/drive.go
 @@ -0,0 +1,616 @@
@@ -3228,7 +3228,7 @@ index 0000000..c7eba4f
 +}
 diff --git a/transport/xdrive/drive_cache_test.go b/transport/xdrive/drive_cache_test.go
 new file mode 100644
-index 0000000..00b6add
+index 00000000..00b6add3
 --- /dev/null
 +++ b/transport/xdrive/drive_cache_test.go
 @@ -0,0 +1,30 @@
@@ -3264,7 +3264,7 @@ index 0000000..00b6add
 +}
 diff --git a/transport/xdrive/drive_pages_test.go b/transport/xdrive/drive_pages_test.go
 new file mode 100644
-index 0000000..99927cf
+index 00000000..99927cff
 --- /dev/null
 +++ b/transport/xdrive/drive_pages_test.go
 @@ -0,0 +1,46 @@
@@ -3316,7 +3316,7 @@ index 0000000..99927cf
 +}
 diff --git a/transport/xdrive/drive_test.go b/transport/xdrive/drive_test.go
 new file mode 100644
-index 0000000..677b941
+index 00000000..677b941d
 --- /dev/null
 +++ b/transport/xdrive/drive_test.go
 @@ -0,0 +1,627 @@
@@ -3949,7 +3949,7 @@ index 0000000..677b941
 +}
 diff --git a/transport/xdrive/drive_token_test.go b/transport/xdrive/drive_token_test.go
 new file mode 100644
-index 0000000..9d789e9
+index 00000000..9d789e95
 --- /dev/null
 +++ b/transport/xdrive/drive_token_test.go
 @@ -0,0 +1,68 @@
@@ -4023,7 +4023,7 @@ index 0000000..9d789e9
 +}
 diff --git a/transport/xdrive/jsonpath.go b/transport/xdrive/jsonpath.go
 new file mode 100644
-index 0000000..4206ed8
+index 00000000..4206ed88
 --- /dev/null
 +++ b/transport/xdrive/jsonpath.go
 @@ -0,0 +1,43 @@
@@ -4072,7 +4072,7 @@ index 0000000..4206ed8
 +}
 diff --git a/transport/xdrive/lifecycle_test.go b/transport/xdrive/lifecycle_test.go
 new file mode 100644
-index 0000000..813ccd0
+index 00000000..813ccd09
 --- /dev/null
 +++ b/transport/xdrive/lifecycle_test.go
 @@ -0,0 +1,230 @@
@@ -4308,7 +4308,7 @@ index 0000000..813ccd0
 +}
 diff --git a/transport/xdrive/listing_budget_test.go b/transport/xdrive/listing_budget_test.go
 new file mode 100644
-index 0000000..2b798a5
+index 00000000..2b798a5f
 --- /dev/null
 +++ b/transport/xdrive/listing_budget_test.go
 @@ -0,0 +1,79 @@
@@ -4393,7 +4393,7 @@ index 0000000..2b798a5
 +}
 diff --git a/transport/xdrive/listing_integration_test.go b/transport/xdrive/listing_integration_test.go
 new file mode 100644
-index 0000000..4b4b183
+index 00000000..4b4b183a
 --- /dev/null
 +++ b/transport/xdrive/listing_integration_test.go
 @@ -0,0 +1,55 @@
@@ -4454,7 +4454,7 @@ index 0000000..4b4b183
 +}
 diff --git a/transport/xdrive/local.go b/transport/xdrive/local.go
 new file mode 100644
-index 0000000..cf60db2
+index 00000000..cf60db2e
 --- /dev/null
 +++ b/transport/xdrive/local.go
 @@ -0,0 +1,201 @@
@@ -4661,7 +4661,7 @@ index 0000000..cf60db2
 +}
 diff --git a/transport/xdrive/local_legacy.go b/transport/xdrive/local_legacy.go
 new file mode 100644
-index 0000000..4298fad
+index 00000000..4298fad8
 --- /dev/null
 +++ b/transport/xdrive/local_legacy.go
 @@ -0,0 +1,12 @@
@@ -4679,7 +4679,7 @@ index 0000000..4298fad
 +}
 diff --git a/transport/xdrive/local_limit_test.go b/transport/xdrive/local_limit_test.go
 new file mode 100644
-index 0000000..1bb943b
+index 00000000..1bb943b4
 --- /dev/null
 +++ b/transport/xdrive/local_limit_test.go
 @@ -0,0 +1,33 @@
@@ -4718,7 +4718,7 @@ index 0000000..1bb943b
 +}
 diff --git a/transport/xdrive/local_listing_budget_test.go b/transport/xdrive/local_listing_budget_test.go
 new file mode 100644
-index 0000000..b01e003
+index 00000000..b01e0038
 --- /dev/null
 +++ b/transport/xdrive/local_listing_budget_test.go
 @@ -0,0 +1,39 @@
@@ -4763,7 +4763,7 @@ index 0000000..b01e003
 +}
 diff --git a/transport/xdrive/local_root_test.go b/transport/xdrive/local_root_test.go
 new file mode 100644
-index 0000000..ca38618
+index 00000000..ca386183
 --- /dev/null
 +++ b/transport/xdrive/local_root_test.go
 @@ -0,0 +1,70 @@
@@ -4839,7 +4839,7 @@ index 0000000..ca38618
 +}
 diff --git a/transport/xdrive/params.go b/transport/xdrive/params.go
 new file mode 100644
-index 0000000..d0caf19
+index 00000000..d0caf19a
 --- /dev/null
 +++ b/transport/xdrive/params.go
 @@ -0,0 +1,73 @@
@@ -4918,7 +4918,7 @@ index 0000000..d0caf19
 +}
 diff --git a/transport/xdrive/read_deadline_test.go b/transport/xdrive/read_deadline_test.go
 new file mode 100644
-index 0000000..f1a56f1
+index 00000000..f1a56f1c
 --- /dev/null
 +++ b/transport/xdrive/read_deadline_test.go
 @@ -0,0 +1,23 @@
@@ -4947,7 +4947,7 @@ index 0000000..f1a56f1
 +}
 diff --git a/transport/xdrive/session.go b/transport/xdrive/session.go
 new file mode 100644
-index 0000000..7ad8654
+index 00000000..7ad8654d
 --- /dev/null
 +++ b/transport/xdrive/session.go
 @@ -0,0 +1,323 @@
@@ -5276,7 +5276,7 @@ index 0000000..7ad8654
 +}
 diff --git a/transport/xdrive/stall_timer_test.go b/transport/xdrive/stall_timer_test.go
 new file mode 100644
-index 0000000..083fb17
+index 00000000..083fb173
 --- /dev/null
 +++ b/transport/xdrive/stall_timer_test.go
 @@ -0,0 +1,28 @@
@@ -5310,7 +5310,7 @@ index 0000000..083fb17
 +}
 diff --git a/transport/xdrive/storage.go b/transport/xdrive/storage.go
 new file mode 100644
-index 0000000..6712583
+index 00000000..67125834
 --- /dev/null
 +++ b/transport/xdrive/storage.go
 @@ -0,0 +1,100 @@
@@ -5416,7 +5416,7 @@ index 0000000..6712583
 +func (disabledLocalStorage) Close() error { return nil }
 diff --git a/transport/xdrive/template.go b/transport/xdrive/template.go
 new file mode 100644
-index 0000000..f3a4725
+index 00000000..f3a4725a
 --- /dev/null
 +++ b/transport/xdrive/template.go
 @@ -0,0 +1,488 @@
@@ -5910,7 +5910,7 @@ index 0000000..f3a4725
 +}
 diff --git a/transport/xdrive/template_test.go b/transport/xdrive/template_test.go
 new file mode 100644
-index 0000000..753657a
+index 00000000..753657a8
 --- /dev/null
 +++ b/transport/xdrive/template_test.go
 @@ -0,0 +1,273 @@
@@ -6189,7 +6189,7 @@ index 0000000..753657a
 +}
 diff --git a/transport/xdrive/template_token_test.go b/transport/xdrive/template_token_test.go
 new file mode 100644
-index 0000000..52f646a
+index 00000000..52f646a5
 --- /dev/null
 +++ b/transport/xdrive/template_token_test.go
 @@ -0,0 +1,62 @@
@@ -6257,7 +6257,7 @@ index 0000000..52f646a
 +}
 diff --git a/transport/xdrive/wal.go b/transport/xdrive/wal.go
 new file mode 100644
-index 0000000..947bf42
+index 00000000..947bf424
 --- /dev/null
 +++ b/transport/xdrive/wal.go
 @@ -0,0 +1,312 @@
@@ -6575,7 +6575,7 @@ index 0000000..947bf42
 +}
 diff --git a/transport/xdrive/wal_conflict_test.go b/transport/xdrive/wal_conflict_test.go
 new file mode 100644
-index 0000000..69957b6
+index 00000000..69957b6e
 --- /dev/null
 +++ b/transport/xdrive/wal_conflict_test.go
 @@ -0,0 +1,30 @@
@@ -6611,7 +6611,7 @@ index 0000000..69957b6
 +}
 diff --git a/transport/xdrive/writer.go b/transport/xdrive/writer.go
 new file mode 100644
-index 0000000..9e32782
+index 00000000..9e32782b
 --- /dev/null
 +++ b/transport/xdrive/writer.go
 @@ -0,0 +1,177 @@
@@ -6794,7 +6794,7 @@ index 0000000..9e32782
 +}
 diff --git a/transport/xdrive/xdrive_test.go b/transport/xdrive/xdrive_test.go
 new file mode 100644
-index 0000000..15de067
+index 00000000..15de067e
 --- /dev/null
 +++ b/transport/xdrive/xdrive_test.go
 @@ -0,0 +1,393 @@

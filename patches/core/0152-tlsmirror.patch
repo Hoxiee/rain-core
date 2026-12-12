@@ -3,7 +3,7 @@ TLSMirror control watcher and body bounds
 Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
 
 diff --git a/transport/tlsmirror/enrollment.go b/transport/tlsmirror/enrollment.go
-index e2c4ccc..217eb3d 100644
+index e2c4cccf..217eb3d5 100644
 --- a/transport/tlsmirror/enrollment.go
 +++ b/transport/tlsmirror/enrollment.go
 @@ -20,6 +20,21 @@ import (
@@ -138,7 +138,7 @@ index e2c4ccc..217eb3d 100644
  	}
 diff --git a/transport/tlsmirror/enrollment_lifecycle_test.go b/transport/tlsmirror/enrollment_lifecycle_test.go
 new file mode 100644
-index 0000000..a8335a3
+index 00000000..a8335a3b
 --- /dev/null
 +++ b/transport/tlsmirror/enrollment_lifecycle_test.go
 @@ -0,0 +1,22 @@
@@ -166,7 +166,7 @@ index 0000000..a8335a3
 +}
 diff --git a/transport/tlsmirror/enrollment_resource_test.go b/transport/tlsmirror/enrollment_resource_test.go
 new file mode 100644
-index 0000000..6ddc113
+index 00000000..6ddc113e
 --- /dev/null
 +++ b/transport/tlsmirror/enrollment_resource_test.go
 @@ -0,0 +1,208 @@

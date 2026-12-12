@@ -192,10 +192,10 @@ index 0000000..e66c05f
 +	}
 +}
 diff --git a/dns/server.go b/dns/server.go
-index d476c29..0231b1a 100644
+index b13649e..0231b1a 100644
 --- a/dns/server.go
 +++ b/dns/server.go
-@@ -13,16 +17,42 @@ import (
+@@ -17,16 +17,42 @@ import (
  )
  
  var (
@@ -242,7 +242,7 @@ index d476c29..0231b1a 100644
  }
  
  type serverHandler struct {
-@@ -58,73 +91,105 @@ func (s *Server) TCPHandler() D.Handler {
+@@ -65,73 +91,105 @@ func (s *Server) TCPHandler() D.Handler {
  }
  
  func (s *Server) SetService(service resolver.Service) {
@@ -264,10 +264,7 @@ index d476c29..0231b1a 100644
 +	done   chan struct{}
 +	once   sync.Once
 +}
- 
--	if server.tcpServer != nil {
--		_ = server.tcpServer.Shutdown()
--		server.tcpServer = nil
++
 +func (l *listener) serve(domain egress.Domain, release func()) {
 +	defer close(l.done)
 +	_ = egress.Run(domain, func(context.Context) error { return l.server.ActivateAndServe() })
@@ -290,7 +287,10 @@ index d476c29..0231b1a 100644
 +	})
 +	return err
 +}
-+
+ 
+-	if server.tcpServer != nil {
+-		_ = server.tcpServer.Shutdown()
+-		server.tcpServer = nil
 +func (l *listener) finished() bool {
 +	select {
 +	case <-l.done:

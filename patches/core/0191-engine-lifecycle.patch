@@ -3,7 +3,7 @@ Engine lifecycle fixes for TUN, providers, TUIC and Hysteria2 Realm
 Source: ported from getmikan/Citrus 4a70b143, 60ff8ba9, 14469de5, f6dbe324 and f290ad2e (GPL-3.0).
 
 diff --git a/component/resource/fetcher.go b/component/resource/fetcher.go
-index 44cff41..dc7ddbc 100644
+index 464af2e7..69c0e093 100644
 --- a/component/resource/fetcher.go
 +++ b/component/resource/fetcher.go
 @@ -2,6 +2,7 @@ package resource
@@ -14,7 +14,7 @@ index 44cff41..dc7ddbc 100644
  	"io"
  	"io/fs"
  	"os"
-@@ -169,7 +170,7 @@ func (f *Fetcher[V]) loadBuf(buf []byte, hash utils.HashType, updateFile bool) (
+@@ -144,7 +145,7 @@ func (f *Fetcher[V]) loadBuf(buf []byte, hash utils.HashType, updateFile bool) (
  		return lo.Empty[V](), true, nil
  	}
  
@@ -23,7 +23,7 @@ index 44cff41..dc7ddbc 100644
  	if err != nil {
  		f.backoff.AddAttempt() // add a failed attempt to backoff
  		return lo.Empty[V](), false, err
-@@ -191,6 +192,18 @@ func (f *Fetcher[V]) loadBuf(buf []byte, hash utils.HashType, updateFile bool) (
+@@ -166,6 +167,18 @@ func (f *Fetcher[V]) loadBuf(buf []byte, hash utils.HashType, updateFile bool) (
  	return contents, false, nil
  }
  
@@ -44,7 +44,7 @@ index 44cff41..dc7ddbc 100644
  	if f.watcher != nil {
 diff --git a/component/resource/fetcher_test.go b/component/resource/fetcher_test.go
 new file mode 100644
-index 0000000..48f1918
+index 00000000..48f19182
 --- /dev/null
 +++ b/component/resource/fetcher_test.go
 @@ -0,0 +1,21 @@
@@ -70,7 +70,7 @@ index 0000000..48f1918
 +	}
 +}
 diff --git a/listener/hysteria2_realm/server.go b/listener/hysteria2_realm/server.go
-index 50b3c9e..595660e 100644
+index 50b3c9e4..595660e5 100644
 --- a/listener/hysteria2_realm/server.go
 +++ b/listener/hysteria2_realm/server.go
 @@ -105,6 +105,9 @@ func New(config LC.Hysteria2RealmServer, lc C.InboundListenConfig, tunnel C.Tunn
@@ -84,10 +84,10 @@ index 50b3c9e..595660e 100644
  
  		go srv.Serve(l)
 diff --git a/listener/sing_tun/server.go b/listener/sing_tun/server.go
-index 9b5d5c4..5f6a0d7 100644
+index db36b7f7..30173825 100644
 --- a/listener/sing_tun/server.go
 +++ b/listener/sing_tun/server.go
-@@ -509,11 +509,10 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
+@@ -515,11 +515,10 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
  		return
  	}
  
@@ -100,7 +100,7 @@ index 9b5d5c4..5f6a0d7 100644
  
  	if l.autoRedirect != nil {
  		if len(l.options.RouteAddressSet) > 0 && len(l.routeAddressSet) == 0 {
-@@ -550,6 +549,13 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
+@@ -556,6 +555,13 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
  	return
  }
  
@@ -115,7 +115,7 @@ index 9b5d5c4..5f6a0d7 100644
  	name := ruleProvider.Name()
  	if slices.Contains(l.options.RouteAddressSet, name) {
 diff --git a/transport/tuic/v5/client.go b/transport/tuic/v5/client.go
-index 402dba6..7bfa709 100644
+index 402dba65..7bfa709d 100644
 --- a/transport/tuic/v5/client.go
 +++ b/transport/tuic/v5/client.go
 @@ -61,6 +61,9 @@ func (t *clientImpl) SetLastVisited(last time.Time) {
@@ -159,7 +159,7 @@ index 402dba6..7bfa709 100644
  		},
 diff --git a/transport/tuic/v5/client_test.go b/transport/tuic/v5/client_test.go
 new file mode 100644
-index 0000000..2a66758
+index 00000000..2a66758d
 --- /dev/null
 +++ b/transport/tuic/v5/client_test.go
 @@ -0,0 +1,26 @@

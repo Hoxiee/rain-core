@@ -3,7 +3,7 @@ Xray share-link fields, validation and log redaction
 Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
 
 diff --git a/common/convert/converter.go b/common/convert/converter.go
-index 3861c79..bebdad4 100644
+index 2ae31320..04e9bfbb 100644
 --- a/common/convert/converter.go
 +++ b/common/convert/converter.go
 @@ -53,7 +53,7 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
@@ -15,7 +15,7 @@ index 3861c79..bebdad4 100644
  			hysteria["protocol"] = query.Get("protocol")
  			up := query.Get("up")
  			down := query.Get("down")
-@@ -155,6 +155,11 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
+@@ -160,6 +160,11 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
  			if udpRelayMode := query.Get("udp_relay_mode"); udpRelayMode != "" {
  				tuic["udp-relay-mode"] = udpRelayMode
  			}
@@ -27,7 +27,7 @@ index 3861c79..bebdad4 100644
  
  			proxies = append(proxies, tuic)
  
-@@ -165,11 +170,14 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
+@@ -170,11 +175,14 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
  			}
  
  			query := urlTrojan.Query()
@@ -45,7 +45,7 @@ index 3861c79..bebdad4 100644
  			trojan["type"] = scheme
  			trojan["server"] = urlTrojan.Hostname()
  			trojan["port"] = urlTrojan.Port()
-@@ -185,6 +193,10 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
+@@ -190,6 +198,10 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
  			}
  
  			network := strings.ToLower(query.Get("type"))
@@ -56,7 +56,7 @@ index 3861c79..bebdad4 100644
  			if network != "" {
  				trojan["network"] = network
  			}
-@@ -220,6 +232,29 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
+@@ -225,6 +237,29 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
  			if pcs := query.Get("pcs"); pcs != "" {
  				trojan["fingerprint"] = pcs
  			}
@@ -86,7 +86,7 @@ index 3861c79..bebdad4 100644
  
  			proxies = append(proxies, trojan)
  
-@@ -235,7 +270,9 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
+@@ -240,7 +275,9 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
  			vless := make(map[string]any, 20)
  			err = handleVShareLink(names, urlVLess, scheme, vless)
  			if err != nil {
@@ -97,7 +97,7 @@ index 3861c79..bebdad4 100644
  				continue
  			}
  			if flow := query.Get("flow"); flow != "" {
-@@ -260,7 +297,9 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
+@@ -265,7 +302,9 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
  				vmess := make(map[string]any, 20)
  				err = handleVShareLink(names, urlVMess, scheme, vmess)
  				if err != nil {
@@ -108,7 +108,7 @@ index 3861c79..bebdad4 100644
  					continue
  				}
  				vmess["alterId"] = 0
-@@ -278,9 +317,9 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
+@@ -283,9 +322,9 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
  			if jsonDc.Decode(&values) != nil {
  				continue
  			}
@@ -121,7 +121,7 @@ index 3861c79..bebdad4 100644
  			}
  			name := uniqueName(names, tempName)
  			vmess := make(map[string]any, 20)
-@@ -330,7 +369,19 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
+@@ -335,7 +374,19 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
  					vmess["alpn"] = strings.Split(alpn, ",")
  				}
  			}
@@ -141,7 +141,7 @@ index 3861c79..bebdad4 100644
  			switch network {
  			case "http":
  				headers := make(map[string]any)
-@@ -432,19 +483,27 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
+@@ -437,19 +488,27 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
  				password  string
  			)
  			cipher = cipherRaw
@@ -180,7 +180,7 @@ index 3861c79..bebdad4 100644
  				}
  			}
  
-@@ -596,7 +655,12 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
+@@ -601,7 +660,12 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
  			socks["port"] = portStr
  			socks["username"] = username
  			socks["password"] = password
@@ -195,10 +195,10 @@ index 3861c79..bebdad4 100644
  				socks["tls"] = true
  			}
 diff --git a/common/convert/converter_test.go b/common/convert/converter_test.go
-index b2df735..33503c9 100644
+index c49c671f..f7796e4f 100644
 --- a/common/convert/converter_test.go
 +++ b/common/convert/converter_test.go
-@@ -208,7 +208,6 @@ func TestConvertsV2RayRealityMLKEM768(t *testing.T) {
+@@ -251,7 +251,6 @@ func TestConvertsV2RayRealityMLKEM768(t *testing.T) {
  		{"false", "&support-x25519mlkem768=false", publicKey, false},
  		{"zero", "&support-x25519mlkem768=0", publicKey, false},
  		{"invalid", "&support-x25519mlkem768=invalid", publicKey, nil},
@@ -208,7 +208,7 @@ index b2df735..33503c9 100644
  		for _, tt := range tests {
 diff --git a/common/convert/link_validation.go b/common/convert/link_validation.go
 new file mode 100644
-index 0000000..5f9fb28
+index 00000000..5f9fb28b
 --- /dev/null
 +++ b/common/convert/link_validation.go
 @@ -0,0 +1,115 @@
@@ -329,7 +329,7 @@ index 0000000..5f9fb28
 +}
 diff --git a/common/convert/link_validation_test.go b/common/convert/link_validation_test.go
 new file mode 100644
-index 0000000..e6986fc
+index 00000000..e6986fcf
 --- /dev/null
 +++ b/common/convert/link_validation_test.go
 @@ -0,0 +1,104 @@
@@ -439,7 +439,7 @@ index 0000000..e6986fc
 +}
 diff --git a/common/convert/redact_test.go b/common/convert/redact_test.go
 new file mode 100644
-index 0000000..137c93f
+index 00000000..137c93fc
 --- /dev/null
 +++ b/common/convert/redact_test.go
 @@ -0,0 +1,63 @@
@@ -507,7 +507,7 @@ index 0000000..137c93f
 +	}
 +}
 diff --git a/common/convert/v.go b/common/convert/v.go
-index 2024383..90e13f3 100644
+index f5a24bfe..2390a15e 100644
 --- a/common/convert/v.go
 +++ b/common/convert/v.go
 @@ -13,7 +13,7 @@ func handleVShareLink(names map[string]int, url *url.URL, scheme string, proxy m
@@ -582,7 +582,7 @@ index 2024383..90e13f3 100644
  	proxy["network"] = network
  	switch network {
  	case "tcp":
-@@ -169,6 +185,9 @@ func handleVShareLink(names map[string]int, url *url.URL, scheme string, proxy m
+@@ -170,6 +186,9 @@ func handleVShareLink(names map[string]int, url *url.URL, scheme string, proxy m
  		proxy["xhttp-opts"] = xhttpOpts
  	}
  
@@ -594,7 +594,7 @@ index 2024383..90e13f3 100644
  
 diff --git a/common/convert/xray_params.go b/common/convert/xray_params.go
 new file mode 100644
-index 0000000..de57046
+index 00000000..de570464
 --- /dev/null
 +++ b/common/convert/xray_params.go
 @@ -0,0 +1,96 @@
@@ -696,7 +696,7 @@ index 0000000..de57046
 +}
 diff --git a/common/convert/xray_params_test.go b/common/convert/xray_params_test.go
 new file mode 100644
-index 0000000..40a0c3e
+index 00000000..40a0c3ef
 --- /dev/null
 +++ b/common/convert/xray_params_test.go
 @@ -0,0 +1,112 @@

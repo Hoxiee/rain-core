@@ -3,7 +3,7 @@ Fragment options on any proxy and dialer-proxy hops
 Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
 
 diff --git a/adapter/outbound/base.go b/adapter/outbound/base.go
-index d6942ba..dfd37bf 100644
+index d6942ba0..dfd37bfd 100644
 --- a/adapter/outbound/base.go
 +++ b/adapter/outbound/base.go
 @@ -12,6 +12,7 @@ import (
@@ -38,7 +38,7 @@ index d6942ba..dfd37bf 100644
  
 diff --git a/adapter/outbound/fragment_test.go b/adapter/outbound/fragment_test.go
 new file mode 100644
-index 0000000..02f4fe7
+index 00000000..02f4fe78
 --- /dev/null
 +++ b/adapter/outbound/fragment_test.go
 @@ -0,0 +1,36 @@
@@ -80,7 +80,7 @@ index 0000000..02f4fe7
 +}
 diff --git a/common/convert/fragment_test.go b/common/convert/fragment_test.go
 new file mode 100644
-index 0000000..69432f2
+index 00000000..69432f2f
 --- /dev/null
 +++ b/common/convert/fragment_test.go
 @@ -0,0 +1,37 @@
@@ -123,7 +123,7 @@ index 0000000..69432f2
 +}
 diff --git a/component/fragment/dpifilter/dpifilter.go b/component/fragment/dpifilter/dpifilter.go
 new file mode 100644
-index 0000000..d996000
+index 00000000..d996000f
 --- /dev/null
 +++ b/component/fragment/dpifilter/dpifilter.go
 @@ -0,0 +1,181 @@
@@ -310,7 +310,7 @@ index 0000000..d996000
 +}
 diff --git a/component/fragment/fragment.go b/component/fragment/fragment.go
 new file mode 100644
-index 0000000..5e7bc89
+index 00000000..5e7bc899
 --- /dev/null
 +++ b/component/fragment/fragment.go
 @@ -0,0 +1,352 @@
@@ -668,7 +668,7 @@ index 0000000..5e7bc89
 +}
 diff --git a/component/fragment/fragment_test.go b/component/fragment/fragment_test.go
 new file mode 100644
-index 0000000..fb19059
+index 00000000..fb19059d
 --- /dev/null
 +++ b/component/fragment/fragment_test.go
 @@ -0,0 +1,330 @@

@@ -4,7 +4,7 @@ Source: consolidated from the historical rain-core series (GPL-3.0); per-compone
 
 diff --git a/adapter/outbound/muxcool.go b/adapter/outbound/muxcool.go
 new file mode 100644
-index 0000000..8354684
+index 00000000..83546846
 --- /dev/null
 +++ b/adapter/outbound/muxcool.go
 @@ -0,0 +1,228 @@
@@ -238,7 +238,7 @@ index 0000000..8354684
 +}
 diff --git a/adapter/outbound/muxcool_interop_test.go b/adapter/outbound/muxcool_interop_test.go
 new file mode 100644
-index 0000000..b25a2a0
+index 00000000..b25a2a03
 --- /dev/null
 +++ b/adapter/outbound/muxcool_interop_test.go
 @@ -0,0 +1,549 @@
@@ -793,7 +793,7 @@ index 0000000..b25a2a0
 +}
 diff --git a/adapter/outbound/muxcool_test.go b/adapter/outbound/muxcool_test.go
 new file mode 100644
-index 0000000..00db14a
+index 00000000..00db14a0
 --- /dev/null
 +++ b/adapter/outbound/muxcool_test.go
 @@ -0,0 +1,729 @@
@@ -1527,10 +1527,10 @@ index 0000000..00db14a
 +	}
 +}
 diff --git a/adapter/outbound/vless.go b/adapter/outbound/vless.go
-index 1e5b168..12010e8 100644
+index b5c9ea1f..46cdb7c0 100644
 --- a/adapter/outbound/vless.go
 +++ b/adapter/outbound/vless.go
-@@ -295,7 +306,10 @@ func (v *Vless) streamConnContext(ctx context.Context, c net.Conn, metadata *C.M
+@@ -306,7 +306,10 @@ func (v *Vless) streamConnContext(ctx context.Context, c net.Conn, metadata *C.M
  		}
  		conn, err = v.client.StreamConn(c, parseVlessAddr(metadata, v.option.XUDP))
  	} else {
@@ -1544,7 +1544,7 @@ index 1e5b168..12010e8 100644
  		conn = nil
 diff --git a/adapter/outbound/vless_muxcool_test.go b/adapter/outbound/vless_muxcool_test.go
 new file mode 100644
-index 0000000..4962617
+index 00000000..4962617c
 --- /dev/null
 +++ b/adapter/outbound/vless_muxcool_test.go
 @@ -0,0 +1,66 @@
@@ -1615,7 +1615,7 @@ index 0000000..4962617
 +	}
 +}
 diff --git a/adapter/parser.go b/adapter/parser.go
-index 68bccdb..4a09450 100644
+index f23bdd70..da4ab6d3 100644
 --- a/adapter/parser.go
 +++ b/adapter/parser.go
 @@ -2,10 +2,15 @@ package adapter
@@ -1634,7 +1634,7 @@ index 68bccdb..4a09450 100644
  )
  
  func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error) {
-@@ -231,6 +267,12 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
+@@ -231,6 +236,12 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
  		return nil, err
  	}
  
@@ -1646,8 +1646,8 @@ index 68bccdb..4a09450 100644
 +
  	if muxMapping, muxExist := mapping["smux"].(map[string]any); muxExist {
  		muxOption := &outbound.SingMuxOption{}
- 		err = decoder.Decode(muxMapping, muxOption)
-@@ -249,6 +295,128 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
+ 		if err := decoder.Decode(muxMapping, muxOption); err != nil {
+@@ -255,6 +266,128 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
  	return NewProxy(proxy), nil
  }
  
@@ -1778,7 +1778,7 @@ index 68bccdb..4a09450 100644
  	TunnelForAPI C.Tunnel
 diff --git a/adapter/parser_muxcool_test.go b/adapter/parser_muxcool_test.go
 new file mode 100644
-index 0000000..9026053
+index 00000000..90260534
 --- /dev/null
 +++ b/adapter/parser_muxcool_test.go
 @@ -0,0 +1,302 @@
@@ -2085,7 +2085,7 @@ index 0000000..9026053
 +	requireMuxCoolIgnored(t, mapping, "xdrive")
 +}
 diff --git a/go.mod b/go.mod
-index 748fd5e..dd506ea 100644
+index 7784e969..2836942e 100644
 --- a/go.mod
 +++ b/go.mod
 @@ -114,6 +114,7 @@ require (
@@ -2097,10 +2097,10 @@ index 748fd5e..dd506ea 100644
  	github.com/metacubex/qpack v0.6.0 // indirect
  	github.com/metacubex/tailscale-wireguard-go v0.0.0-20260725073821-e61ab99cede2 // indirect
 diff --git a/go.sum b/go.sum
-index f1b11ab..3cf8526 100644
+index 7c3b2fb9..7260fc10 100644
 --- a/go.sum
 +++ b/go.sum
-@@ -137,6 +143,8 @@ github.com/metacubex/mhurl v0.1.0 h1:ZdW4Zxe3j3uJ89gNytOazHu6kbHn5owutN/VfXOI8GE
+@@ -137,6 +137,8 @@ github.com/metacubex/mhurl v0.1.0 h1:ZdW4Zxe3j3uJ89gNytOazHu6kbHn5owutN/VfXOI8GE
  github.com/metacubex/mhurl v0.1.0/go.mod h1:2qpQImCbXoUs6GwJrjuEXKelPyoimsIXr07eNKZdS00=
  github.com/metacubex/mipstack v0.0.0-20261019124225-9a80a07eaeb9 h1:/uFijgwBH3L7m/Ztfd+XpQjMmYgN74FjNTxperKhtdQ=
  github.com/metacubex/mipstack v0.0.0-20261019124225-9a80a07eaeb9/go.mod h1:+bbwALZI0pbi2auSG5A3ptdpV2DZ2eLObziXo+P7oj0=
@@ -2111,7 +2111,7 @@ index f1b11ab..3cf8526 100644
  github.com/metacubex/nftables v0.0.0-20260426003805-208c2c1ba2cb h1:wk6mHYPURSUvWcUv72gNP79oiylFsscBSDPJ6ieV6Iw=
 diff --git a/transport/muxcool/bench_test.go b/transport/muxcool/bench_test.go
 new file mode 100644
-index 0000000..bf6df80
+index 00000000..bf6df80d
 --- /dev/null
 +++ b/transport/muxcool/bench_test.go
 @@ -0,0 +1,131 @@
@@ -2248,7 +2248,7 @@ index 0000000..bf6df80
 +}
 diff --git a/transport/muxcool/bench_timeout_test.go b/transport/muxcool/bench_timeout_test.go
 new file mode 100644
-index 0000000..691753b
+index 00000000..691753b0
 --- /dev/null
 +++ b/transport/muxcool/bench_timeout_test.go
 @@ -0,0 +1,21 @@
@@ -2275,7 +2275,7 @@ index 0000000..691753b
 +}
 diff --git a/transport/muxcool/carrier_limiter.go b/transport/muxcool/carrier_limiter.go
 new file mode 100644
-index 0000000..00df546
+index 00000000..00df546b
 --- /dev/null
 +++ b/transport/muxcool/carrier_limiter.go
 @@ -0,0 +1,111 @@
@@ -2392,7 +2392,7 @@ index 0000000..00df546
 +}
 diff --git a/transport/muxcool/codec.go b/transport/muxcool/codec.go
 new file mode 100644
-index 0000000..a1e3145
+index 00000000..a1e31458
 --- /dev/null
 +++ b/transport/muxcool/codec.go
 @@ -0,0 +1,448 @@
@@ -2846,7 +2846,7 @@ index 0000000..a1e3145
 +}
 diff --git a/transport/muxcool/codec_decode_test.go b/transport/muxcool/codec_decode_test.go
 new file mode 100644
-index 0000000..dfe2981
+index 00000000..dfe29813
 --- /dev/null
 +++ b/transport/muxcool/codec_decode_test.go
 @@ -0,0 +1,153 @@
@@ -3005,7 +3005,7 @@ index 0000000..dfe2981
 +}
 diff --git a/transport/muxcool/codec_encode_test.go b/transport/muxcool/codec_encode_test.go
 new file mode 100644
-index 0000000..050ba22
+index 00000000..050ba220
 --- /dev/null
 +++ b/transport/muxcool/codec_encode_test.go
 @@ -0,0 +1,137 @@
@@ -3148,7 +3148,7 @@ index 0000000..050ba22
 +}
 diff --git a/transport/muxcool/dial_context_test.go b/transport/muxcool/dial_context_test.go
 new file mode 100644
-index 0000000..131dfae
+index 00000000..131dfaef
 --- /dev/null
 +++ b/transport/muxcool/dial_context_test.go
 @@ -0,0 +1,86 @@
@@ -3240,7 +3240,7 @@ index 0000000..131dfae
 +}
 diff --git a/transport/muxcool/fixtures_test.go b/transport/muxcool/fixtures_test.go
 new file mode 100644
-index 0000000..c76746b
+index 00000000..c76746b7
 --- /dev/null
 +++ b/transport/muxcool/fixtures_test.go
 @@ -0,0 +1,163 @@
@@ -3409,7 +3409,7 @@ index 0000000..c76746b
 +}
 diff --git a/transport/muxcool/fuzz_test.go b/transport/muxcool/fuzz_test.go
 new file mode 100644
-index 0000000..c0a1b65
+index 00000000..c0a1b652
 --- /dev/null
 +++ b/transport/muxcool/fuzz_test.go
 @@ -0,0 +1,61 @@
@@ -3476,7 +3476,7 @@ index 0000000..c0a1b65
 +}
 diff --git a/transport/muxcool/helpers_test.go b/transport/muxcool/helpers_test.go
 new file mode 100644
-index 0000000..263e89e
+index 00000000..263e89ee
 --- /dev/null
 +++ b/transport/muxcool/helpers_test.go
 @@ -0,0 +1,98 @@
@@ -3580,7 +3580,7 @@ index 0000000..263e89e
 +}
 diff --git a/transport/muxcool/integration_test.go b/transport/muxcool/integration_test.go
 new file mode 100644
-index 0000000..2ba7281
+index 00000000..2ba72814
 --- /dev/null
 +++ b/transport/muxcool/integration_test.go
 @@ -0,0 +1,391 @@
@@ -3977,7 +3977,7 @@ index 0000000..2ba7281
 +}
 diff --git a/transport/muxcool/packet_session.go b/transport/muxcool/packet_session.go
 new file mode 100644
-index 0000000..0136baa
+index 00000000..0136baaf
 --- /dev/null
 +++ b/transport/muxcool/packet_session.go
 @@ -0,0 +1,385 @@
@@ -4368,7 +4368,7 @@ index 0000000..0136baa
 +var _ net.PacketConn = (*packetSession)(nil)
 diff --git a/transport/muxcool/packet_session_test.go b/transport/muxcool/packet_session_test.go
 new file mode 100644
-index 0000000..a000b07
+index 00000000..a000b07a
 --- /dev/null
 +++ b/transport/muxcool/packet_session_test.go
 @@ -0,0 +1,252 @@
@@ -4626,7 +4626,7 @@ index 0000000..a000b07
 +}
 diff --git a/transport/muxcool/pool_test.go b/transport/muxcool/pool_test.go
 new file mode 100644
-index 0000000..a114f53
+index 00000000..a114f53a
 --- /dev/null
 +++ b/transport/muxcool/pool_test.go
 @@ -0,0 +1,739 @@
@@ -5371,7 +5371,7 @@ index 0000000..a114f53
 +}
 diff --git a/transport/muxcool/protocol_test.go b/transport/muxcool/protocol_test.go
 new file mode 100644
-index 0000000..91eba4e
+index 00000000..91eba4ef
 --- /dev/null
 +++ b/transport/muxcool/protocol_test.go
 @@ -0,0 +1,272 @@
@@ -5649,7 +5649,7 @@ index 0000000..91eba4e
 +}
 diff --git a/transport/muxcool/session.go b/transport/muxcool/session.go
 new file mode 100644
-index 0000000..67dca7f
+index 00000000..67dca7f9
 --- /dev/null
 +++ b/transport/muxcool/session.go
 @@ -0,0 +1,371 @@
@@ -6026,7 +6026,7 @@ index 0000000..67dca7f
 +}
 diff --git a/transport/muxcool/session_test.go b/transport/muxcool/session_test.go
 new file mode 100644
-index 0000000..a8c84fb
+index 00000000..a8c84fbd
 --- /dev/null
 +++ b/transport/muxcool/session_test.go
 @@ -0,0 +1,182 @@
@@ -6214,7 +6214,7 @@ index 0000000..a8c84fb
 +}
 diff --git a/transport/muxcool/shutdown_test.go b/transport/muxcool/shutdown_test.go
 new file mode 100644
-index 0000000..b872ee9
+index 00000000..b872ee9a
 --- /dev/null
 +++ b/transport/muxcool/shutdown_test.go
 @@ -0,0 +1,119 @@
@@ -6339,7 +6339,7 @@ index 0000000..b872ee9
 +}
 diff --git a/transport/muxcool/worker_test.go b/transport/muxcool/worker_test.go
 new file mode 100644
-index 0000000..41e523c
+index 00000000..41e523c7
 --- /dev/null
 +++ b/transport/muxcool/worker_test.go
 @@ -0,0 +1,285 @@

@@ -105,7 +105,7 @@ index 0000000..947af0a
 +	assert.NotContains(t, string(body), "lastUrl")
 +}
 diff --git a/adapter/provider/provider.go b/adapter/provider/provider.go
-index fa7d56b..c9dc0c4 100644
+index 95d952e..c9dc0c4 100644
 --- a/adapter/provider/provider.go
 +++ b/adapter/provider/provider.go
 @@ -41,6 +41,7 @@ type providerForApi struct {
@@ -125,7 +125,7 @@ index fa7d56b..c9dc0c4 100644
  }
  
 diff --git a/component/resource/vehicle.go b/component/resource/vehicle.go
-index 86fb394..f4c624b 100644
+index bac249b..f4c624b 100644
 --- a/component/resource/vehicle.go
 +++ b/component/resource/vehicle.go
 @@ -2,16 +2,24 @@ package resource
@@ -172,7 +172,7 @@ index 86fb394..f4c624b 100644
  )
  
  func ETag() bool {
-@@ -93,12 +108,122 @@ type HTTPVehicle struct {
+@@ -94,12 +108,122 @@ type HTTPVehicle struct {
  	sizeLimit int64
  	inRead    func(response *http.Response)
  	provider  P.ProxyProvider
@@ -295,7 +295,7 @@ index 86fb394..f4c624b 100644
  func (h *HTTPVehicle) Type() P.VehicleType {
  	return P.HTTP
  }
-@@ -120,12 +245,68 @@ func (h *HTTPVehicle) SetInRead(fn func(response *http.Response)) {
+@@ -121,12 +245,68 @@ func (h *HTTPVehicle) SetInRead(fn func(response *http.Response)) {
  }
  
  func (h *HTTPVehicle) Read(ctx context.Context, oldHash utils.HashType) (buf []byte, hash utils.HashType, err error) {
@@ -366,7 +366,7 @@ index 86fb394..f4c624b 100644
  		if oldHash.Equal(etagWithHash.Hash) && etagWithHash.ETag != "" {
  			if header == nil {
  				header = http.Header{}
-@@ -136,18 +317,21 @@ func (h *HTTPVehicle) Read(ctx context.Context, oldHash utils.HashType) (buf []b
+@@ -137,18 +317,21 @@ func (h *HTTPVehicle) Read(ctx context.Context, oldHash utils.HashType) (buf []b
  			setIfNoneMatch = true
  		}
  	}
@@ -390,7 +390,7 @@ index 86fb394..f4c624b 100644
  			return nil, oldHash, nil
  		}
  		err = errors.New(resp.Status)
-@@ -161,9 +345,12 @@ func (h *HTTPVehicle) Read(ctx context.Context, oldHash utils.HashType) (buf []b
+@@ -162,9 +345,12 @@ func (h *HTTPVehicle) Read(ctx context.Context, oldHash utils.HashType) (buf []b
  	if err != nil {
  		return
  	}
@@ -404,7 +404,7 @@ index 86fb394..f4c624b 100644
  			Hash: hash,
  			ETag: resp.Header.Get("ETag"),
  			Time: time.Now(),
-@@ -172,8 +359,9 @@ func (h *HTTPVehicle) Read(ctx context.Context, oldHash utils.HashType) (buf []b
+@@ -173,8 +359,9 @@ func (h *HTTPVehicle) Read(ctx context.Context, oldHash utils.HashType) (buf []b
  	return
  }
  
@@ -416,7 +416,7 @@ index 86fb394..f4c624b 100644
  		url:       url,
  		path:      path,
  		proxy:     proxy,
-@@ -181,4 +369,8 @@ func NewHTTPVehicle(url string, path string, proxy string, header http.Header, t
+@@ -182,4 +369,8 @@ func NewHTTPVehicle(url string, path string, proxy string, header http.Header, t
  		timeout:   timeout,
  		sizeLimit: sizeLimit,
  	}
@@ -804,10 +804,10 @@ index 0000000..fc7b16f
 +	assert.False(t, strings.Contains(err.Error(), "secret"), err.Error())
 +}
 diff --git a/docs/config.yaml b/docs/config.yaml
-index 944e570..853a6e9 100644
+index 66c7be6..c023067 100644
 --- a/docs/config.yaml
 +++ b/docs/config.yaml
-@@ -1834,6 +1834,8 @@ proxy-providers:
+@@ -1843,6 +1843,8 @@ proxy-providers:
    provider1:
      type: http # http 的 path 可空置，默认储存路径为 homedir 的 proxies 文件夹，文件名为 url 的 md5
      url: "url"
@@ -816,7 +816,7 @@ index 944e570..853a6e9 100644
      interval: 3600
      path: ./provider1.yaml # 默认只允许存储在 mihomo 的 Home Dir，如果想存储到其他位置，请通过设置 SAFE_PATHS 环境变量指定额外的安全路径。该环境变量的语法同本操作系统的PATH环境变量解析规则（即Windows下以分号分割，其他系统下以冒号分割）
      proxy: DIRECT
-@@ -1962,6 +1964,8 @@ rule-providers:
+@@ -1971,6 +1973,8 @@ rule-providers:
      path: /path/to/save/file.yaml # 默认只允许存储在 mihomo 的 Home Dir，如果想存储到其他位置，请通过设置 SAFE_PATHS 环境变量指定额外的安全路径。该环境变量的语法同本操作系统的PATH环境变量解析规则（即Windows下以分号分割，其他系统下以冒号分割）
      type: http # http 的 path 可空置，默认储存路径为 homedir 的 rules 文件夹，文件名为 url 的 md5
      url: "url"

@@ -493,10 +493,10 @@ index 78a53c8..7f3050b 100644
  	return ut
  }
 diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
-index ddcadce..6bfd02d 100644
+index 136c840..cf81c68 100644
 --- a/tunnel/tunnel.go
 +++ b/tunnel/tunnel.go
-@@ -78,6 +79,7 @@ var _ P.Tunnel = Tunnel
+@@ -78,6 +78,7 @@ var _ P.Tunnel = Tunnel
  var _ proxydialer.Tunnel = Tunnel
  
  func (t tunnel) HandleTCPConn(conn net.Conn, metadata *C.Metadata) {
@@ -504,7 +504,7 @@ index ddcadce..6bfd02d 100644
  	connCtx := icontext.NewConnContext(conn, metadata)
  	handleTCPConn(connCtx)
  }
-@@ -97,6 +99,7 @@ func initUDP() {
+@@ -97,6 +98,7 @@ func initUDP() {
  }
  
  func (t tunnel) HandleUDPPacket(packet C.UDPPacket, metadata *C.Metadata) {
@@ -512,7 +512,7 @@ index ddcadce..6bfd02d 100644
  	udpInit.Do(initUDP)
  
  	packetAdapter := C.NewPacketAdapter(packet, metadata)
-@@ -435,6 +469,7 @@ func handleUDPConn(packet C.PacketAdapter) {
+@@ -442,6 +444,7 @@ func handleUDPConn(packet C.PacketAdapter) {
  	if err := preHandleMetadata(metadata.Clone()); err != nil { // precheck without modify metadata
  		packet.Drop()
  		log.Debugln("[Metadata PreHandle] error: %s", err)
@@ -520,7 +520,7 @@ index ddcadce..6bfd02d 100644
  		return
  	}
  
-@@ -461,18 +496,24 @@ func handleUDPConn(packet C.PacketAdapter) {
+@@ -468,18 +471,24 @@ func handleUDPConn(packet C.PacketAdapter) {
  			proxy, rule, err := resolveMetadata(metadata)
  			if err != nil {
  				log.Warnln("[UDP] Parse metadata failed: %s", err.Error())
@@ -545,7 +545,7 @@ index ddcadce..6bfd02d 100644
  				return nil, nil, err
  			}
  			logMetadata(metadata, rule, rawPc)
-@@ -536,8 +577,10 @@ func handleTCPConn(connCtx C.ConnContext) {
+@@ -543,8 +552,10 @@ func handleTCPConn(connCtx C.ConnContext) {
  
  	// If both trials have failed, we can do nothing but give up
  	if preHandleFailed {
@@ -556,7 +556,7 @@ index ddcadce..6bfd02d 100644
  		return
  	}
  
-@@ -555,8 +598,10 @@ func handleTCPConn(connCtx C.ConnContext) {
+@@ -562,8 +573,10 @@ func handleTCPConn(connCtx C.ConnContext) {
  	proxy, rule, err := resolveMetadata(metadata)
  	if err != nil {
  		log.Warnln("[Metadata] parse failed: %s", err.Error())
@@ -567,7 +567,7 @@ index ddcadce..6bfd02d 100644
  
  	dialMetadata := metadata
  	if len(metadata.Host) > 0 {
-@@ -574,6 +619,8 @@ func handleTCPConn(connCtx C.ConnContext) {
+@@ -581,6 +594,8 @@ func handleTCPConn(connCtx C.ConnContext) {
  
  	ctx, cancel := tcpConnectContext(context.Background())
  	defer cancel()
@@ -576,7 +576,7 @@ index ddcadce..6bfd02d 100644
  	remoteConn, err := retry(ctx, func(ctx context.Context) (remoteConn C.Conn, err error) {
  		remoteConn, err = proxy.DialContext(ctx, dialMetadata)
  		if err != nil {
-@@ -608,7 +655,9 @@ func handleTCPConn(connCtx C.ConnContext) {
+@@ -615,7 +630,9 @@ func handleTCPConn(connCtx C.ConnContext) {
  	}, func(err error) {
  		logMetadataErr(metadata, rule, proxy, err)
  	})

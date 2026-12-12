@@ -4,7 +4,7 @@ Source: consolidated from the historical rain-core series (GPL-3.0); per-compone
 
 diff --git a/common/net/bufconn_clear_test.go b/common/net/bufconn_clear_test.go
 new file mode 100644
-index 0000000..b68fd89
+index 00000000..b68fd896
 --- /dev/null
 +++ b/common/net/bufconn_clear_test.go
 @@ -0,0 +1,48 @@
@@ -57,7 +57,7 @@ index 0000000..b68fd89
 +	assert.Equal(t, "abcdefgh", string(buf))
 +}
 diff --git a/common/net/bufconn_unsafe.go b/common/net/bufconn_unsafe.go
-index e9f14ff..f8b6c60 100644
+index e9f14fff..f8b6c60a 100644
 --- a/common/net/bufconn_unsafe.go
 +++ b/common/net/bufconn_unsafe.go
 @@ -25,6 +25,14 @@ func newReadBuffer(size int) []byte {
@@ -76,10 +76,10 @@ index e9f14ff..f8b6c60 100644
  // The capacity grows geometrically to avoid repeated allocations for small increments.
  func (c *BufferedConn) Grow(size int) {
 diff --git a/component/sniffer/dispatcher.go b/component/sniffer/dispatcher.go
-index 3f5180e..7d5def6 100644
+index d008331a..a3612c3f 100644
 --- a/component/sniffer/dispatcher.go
 +++ b/component/sniffer/dispatcher.go
-@@ -26,16 +28,28 @@ var (
+@@ -31,16 +31,28 @@ var (
  // while keeping lengths read from untrusted protocol headers bounded.
  const maxSniffBufferSize = 64 * 1024
  
@@ -117,7 +117,7 @@ index 3f5180e..7d5def6 100644
  }
  
  // configuredSniffer keeps protocol-specific behavior and policy together so
-@@ -50,17 +64,34 @@ func (s configuredSniffer) supportsNetwork(network C.NetWork) bool {
+@@ -55,17 +67,34 @@ func (s configuredSniffer) supportsNetwork(network C.NetWork) bool {
  	return supported == network || supported == C.ALLNet
  }
  
@@ -155,7 +155,7 @@ index 3f5180e..7d5def6 100644
  	if metadata.Host == "" && sd.parsePureIp {
  		return true
  	}
-@@ -84,6 +115,33 @@ func (sd *Dispatcher) forceSniff(metadata *C.Metadata) bool {
+@@ -89,6 +118,33 @@ func (sd *Dispatcher) forceSniff(metadata *C.Metadata) bool {
  // This function must be non-blocking, and any blocking operations should be done in the wrapped packetSender.
  func (sd *Dispatcher) UDPSniff(packet C.PacketAdapter, packetSender C.PacketSender) C.PacketSender {
  	metadata := packet.Metadata()
@@ -189,7 +189,7 @@ index 3f5180e..7d5def6 100644
  	if sd.shouldOverride(metadata) {
  		for _, current := range sd.sniffers {
  			if current.supportsNetwork(C.UDP) {
-@@ -92,6 +150,7 @@ func (sd *Dispatcher) UDPSniff(packet C.PacketAdapter, packetSender C.PacketSend
+@@ -97,6 +153,7 @@ func (sd *Dispatcher) UDPSniff(packet C.PacketAdapter, packetSender C.PacketSend
  
  				if inWhitelist {
  					replaceDomain := func(metadata *C.Metadata, host string) {
@@ -197,7 +197,7 @@ index 3f5180e..7d5def6 100644
  						if sd.domainCanReplace(host) {
  							replaceDomain(metadata, host, overrideDest)
  						} else {
-@@ -108,6 +167,7 @@ func (sd *Dispatcher) UDPSniff(packet C.PacketAdapter, packetSender C.PacketSend
+@@ -113,6 +170,7 @@ func (sd *Dispatcher) UDPSniff(packet C.PacketAdapter, packetSender C.PacketSend
  						continue
  					}
  
@@ -205,7 +205,7 @@ index 3f5180e..7d5def6 100644
  					replaceDomain(metadata, host)
  					return packetSender
  				}
-@@ -118,52 +178,144 @@ func (sd *Dispatcher) UDPSniff(packet C.PacketAdapter, packetSender C.PacketSend
+@@ -123,54 +181,146 @@ func (sd *Dispatcher) UDPSniff(packet C.PacketAdapter, packetSender C.PacketSend
  	return packetSender
  }
  
@@ -256,11 +256,25 @@ index 3f5180e..7d5def6 100644
  		}
 -		forceSniffer := sd.forceSniff(metadata)
 +	}
-+
+ 
+-		dst := metadata.AddrPort()
+-		if !forceSniffer {
+-			if count, ok := sd.skipList.Get(dst); ok && count > 5 {
+-				log.Debugln("[Sniffer] Skip sniffing[%s] due to multiple failures", dst)
+-				return false
+-			}
 +	if !sd.shouldOverride(metadata) {
 +		if protocolAttempted && !forceSniffer {
 +			sd.cacheSniffFailed(metadata)
-+		}
+ 		}
+-
+-		host, config, err := sd.sniffDomain(conn, metadata)
+-		if err != nil {
+-			if !forceSniffer && shouldCacheSniffFailure(conn, err) {
+-				sd.cacheSniffFailed(metadata)
+-			}
+-			log.Debugln("[Sniffer] All sniffing sniff failed with from [%s:%d] to [%s:%d]", metadata.SrcIP, metadata.SrcPort, metadata.String(), metadata.DstPort)
+-			return false
 +		return false
 +	}
 +	if !sd.wantsDomain(C.TCP, metadata.DstPort) {
@@ -268,37 +282,31 @@ index 3f5180e..7d5def6 100644
 +		// take over, so the skip threshold bounds the repeated 20-byte waits.
 +		if protocolAttempted && !forceSniffer {
 +			sd.cacheSniffFailed(metadata)
-+		}
+ 		}
 +		return false
 +	}
  
--		dst := metadata.AddrPort()
+-		if !sd.domainCanReplace(host) {
+-			log.Debugln("[Sniffer] Skip sni[%s]", host)
+-			return false
 +	host, config, err := sd.sniffDomain(conn, metadata)
 +	if err != nil {
 +		conn.ClearReadError()
- 		if !forceSniffer {
--			if count, ok := sd.skipList.Get(dst); ok && count > 5 {
--				log.Debugln("[Sniffer] Skip sniffing[%s] due to multiple failures", dst)
--				return false
--			}
++		if !forceSniffer && shouldCacheSniffFailure(conn, err) {
 +			sd.cacheSniffFailed(metadata)
  		}
 +		log.Debugln("[Sniffer] All sniffing sniff failed with from [%s:%d] to [%s:%d]", metadata.SrcIP, metadata.SrcPort, metadata.String(), metadata.DstPort)
 +		return false
 +	}
  
--		host, config, err := sd.sniffDomain(conn, metadata)
--		if err != nil {
--			if !forceSniffer {
--				sd.cacheSniffFailed(metadata)
--			}
--			log.Debugln("[Sniffer] All sniffing sniff failed with from [%s:%d] to [%s:%d]", metadata.SrcIP, metadata.SrcPort, metadata.String(), metadata.DstPort)
--			return false
+-		sd.skipList.Delete(dst)
 +	if !sd.domainCanReplace(host) {
 +		log.Debugln("[Sniffer] Skip sni[%s]", host)
 +		return false
 +	}
-+
+ 
+-		replaceDomain(metadata, host, config.OverrideDest)
+-		return true
 +	sd.skipList.Delete(dst)
 +
 +	replaceDomain(metadata, host, config.OverrideDest)
@@ -309,7 +317,7 @@ index 3f5180e..7d5def6 100644
 +	for _, current := range sd.sniffers {
 +		if current.supportsNetwork(network) && current.SupportPort(port) {
 +			return true
- 		}
++		}
 +	}
 +	for _, current := range sd.protocolSniffers {
 +		if current.supportsNetwork(network) && current.SupportPort(port) {
@@ -318,20 +326,16 @@ index 3f5180e..7d5def6 100644
 +	}
 +	return false
 +}
- 
--		if !sd.domainCanReplace(host) {
--			log.Debugln("[Sniffer] Skip sni[%s]", host)
--			return false
++
 +func (sd *Dispatcher) wantsDomain(network C.NetWork, port uint16) bool {
 +	for _, current := range sd.sniffers {
 +		if current.supportsNetwork(network) && current.SupportPort(port) {
 +			return true
- 		}
-+	}
-+	return false
-+}
++		}
+ 	}
+ 	return false
+ }
  
--		sd.skipList.Delete(dst)
 +// classifyDomainProtocolTCP identifies tls/http/quic for a connection whose
 +// host is already known; it never replaces the destination.
 +func (sd *Dispatcher) classifyDomainProtocolTCP(conn *N.BufferedConn, metadata *C.Metadata) (string, bool) {
@@ -345,9 +349,7 @@ index 3f5180e..7d5def6 100644
 +	metadata.SniffedProtocol = protocol
 +	return protocol, true
 +}
- 
--		replaceDomain(metadata, host, config.OverrideDest)
--		return true
++
 +// sniffProtocolTCP peeks the bytes a protocol sniffer needs and returns the
 +// first matching protocol. A miss leaves the buffered bytes for the caller.
 +func (sd *Dispatcher) sniffProtocolTCP(conn *N.BufferedConn, metadata *C.Metadata) (string, bool) {
@@ -356,8 +358,7 @@ index 3f5180e..7d5def6 100644
 +		if current.supportsNetwork(C.TCP) && current.SupportPort(metadata.DstPort) {
 +			candidates = append(candidates, current)
 +		}
- 	}
--	return false
++	}
 +	if len(candidates) == 0 {
 +		return "", false
 +	}
@@ -379,10 +380,12 @@ index 3f5180e..7d5def6 100644
 +		}
 +	}
 +	return "", true
- }
- 
++}
++
  func replaceDomain(metadata *C.Metadata, host string, overrideDest bool) {
-@@ -201,6 +353,18 @@ func (sd *Dispatcher) Enable() bool {
+ 	metadata.SniffHost = host
+ 	if overrideDest {
+@@ -206,6 +356,18 @@ func (sd *Dispatcher) Enable() bool {
  }
  
  func (sd *Dispatcher) sniffDomain(conn *N.BufferedConn, metadata *C.Metadata) (string, SnifferConfig, error) {
@@ -401,7 +404,7 @@ index 3f5180e..7d5def6 100644
  	//defer func(start time.Time) {
  	//	log.Debugln("[Sniffer] [%s] Sniffing took %s", metadata.DstIP, time.Since(start))
  	//}(time.Now())
-@@ -218,41 +382,43 @@ func (sd *Dispatcher) sniffDomain(conn *N.BufferedConn, metadata *C.Metadata) (s
+@@ -223,41 +385,43 @@ func (sd *Dispatcher) sniffDomain(conn *N.BufferedConn, metadata *C.Metadata) (s
  		}
  	}
  	if len(candidates) == 0 {
@@ -453,7 +456,7 @@ index 3f5180e..7d5def6 100644
  		}
  
  		// The first Peek may buffer more than requested. Everything reported by
-@@ -270,11 +436,26 @@ func (sd *Dispatcher) sniffDomain(conn *N.BufferedConn, metadata *C.Metadata) (s
+@@ -275,11 +439,26 @@ func (sd *Dispatcher) sniffDomain(conn *N.BufferedConn, metadata *C.Metadata) (s
  			if current.want <= len(data) {
  				host, err := current.SniffData(data)
  				if err == nil {
@@ -481,7 +484,7 @@ index 3f5180e..7d5def6 100644
  
  				// Only an explicit request beyond this snapshot can make progress in
  				// another round. All other errors permanently reject the candidate.
-@@ -339,16 +559,20 @@ func NewDispatcher(snifferConfig *Config) (*Dispatcher, error) {
+@@ -395,16 +574,20 @@ func NewDispatcher(snifferConfig *Config) (*Dispatcher, error) {
  		if !loaded {
  			continue
  		}
@@ -504,7 +507,7 @@ index 3f5180e..7d5def6 100644
  		for snifferName := range snifferConfig.Sniffers {
  			found := false
  			for _, supported := range sniffer.List {
-@@ -367,6 +591,19 @@ func NewDispatcher(snifferConfig *Config) (*Dispatcher, error) {
+@@ -423,6 +606,19 @@ func NewDispatcher(snifferConfig *Config) (*Dispatcher, error) {
  	return &dispatcher, nil
  }
  
@@ -526,7 +529,7 @@ index 3f5180e..7d5def6 100644
  	case sniffer.TLS:
 diff --git a/component/sniffer/dispatcher_protocol_test.go b/component/sniffer/dispatcher_protocol_test.go
 new file mode 100644
-index 0000000..2c88685
+index 00000000..2c886851
 --- /dev/null
 +++ b/component/sniffer/dispatcher_protocol_test.go
 @@ -0,0 +1,234 @@
@@ -765,7 +768,7 @@ index 0000000..2c88685
 +	assert.Equal(t, "http", metadata.SniffedProtocol)
 +}
 diff --git a/component/sniffer/http_sniffer.go b/component/sniffer/http_sniffer.go
-index 8a9e825..7e50b5c 100644
+index 8a9e825d..7e50b5c7 100644
 --- a/component/sniffer/http_sniffer.go
 +++ b/component/sniffer/http_sniffer.go
 @@ -176,7 +176,9 @@ func parseHeaderHostH1(b []byte) (string, error) {
@@ -780,7 +783,7 @@ index 8a9e825..7e50b5c 100644
  		rest = tail
  		key, val, found := bytes.Cut(line, []byte(":"))
 diff --git a/constant/metadata.go b/constant/metadata.go
-index 76d1e0e..4cf58b3 100644
+index 76d1e0e5..4cf58b3c 100644
 --- a/constant/metadata.go
 +++ b/constant/metadata.go
 @@ -217,6 +217,8 @@ type Metadata struct {
@@ -793,7 +796,7 @@ index 76d1e0e..4cf58b3 100644
  
  func (m *Metadata) RemoteAddress() string {
 diff --git a/constant/rule.go b/constant/rule.go
-index 05ea8eb..3b3be65 100644
+index 05ea8ebd..3b3be652 100644
 --- a/constant/rule.go
 +++ b/constant/rule.go
 @@ -40,6 +40,7 @@ const (
@@ -814,7 +817,7 @@ index 05ea8eb..3b3be65 100644
  		return "DSCP"
  	case Uid:
 diff --git a/constant/sniffer/sniffer.go b/constant/sniffer/sniffer.go
-index 7418b67..3d6a18e 100644
+index c329665c..3d6a18ef 100644
 --- a/constant/sniffer/sniffer.go
 +++ b/constant/sniffer/sniffer.go
 @@ -10,6 +10,15 @@ type Sniffer interface {
@@ -834,7 +837,7 @@ index 7418b67..3d6a18e 100644
  
  type MultiPacketSniffer interface {
 diff --git a/rules/common/base.go b/rules/common/base.go
-index 33ab5a1..3502aba 100644
+index 33ab5a1f..3502aba9 100644
 --- a/rules/common/base.go
 +++ b/rules/common/base.go
 @@ -52,7 +52,7 @@ func ParseRulePayload(ruleRaw string, needTarget bool) (tp, payload, target stri
@@ -848,7 +851,7 @@ index 33ab5a1..3502aba 100644
  				l := len(item)
 diff --git a/rules/common/protocol.go b/rules/common/protocol.go
 new file mode 100644
-index 0000000..a9ca878
+index 00000000..a9ca8788
 --- /dev/null
 +++ b/rules/common/protocol.go
 @@ -0,0 +1,54 @@
@@ -908,7 +911,7 @@ index 0000000..a9ca878
 +var _ C.Rule = (*Protocol)(nil)
 diff --git a/rules/common/protocol_test.go b/rules/common/protocol_test.go
 new file mode 100644
-index 0000000..172882a
+index 00000000..172882a0
 --- /dev/null
 +++ b/rules/common/protocol_test.go
 @@ -0,0 +1,45 @@
@@ -958,7 +961,7 @@ index 0000000..172882a
 +	assert.Empty(t, params)
 +}
 diff --git a/rules/parser.go b/rules/parser.go
-index 474d01e..33c2f9a 100644
+index 474d01ef..33c2f9a2 100644
 --- a/rules/parser.go
 +++ b/rules/parser.go
 @@ -69,6 +69,8 @@ func ParseRule(tp, payload, target string, params []string, subRules map[string]
@@ -972,7 +975,7 @@ index 474d01e..33c2f9a 100644
  	case "IN-TYPE":
 diff --git a/rules/parser_protocol_test.go b/rules/parser_protocol_test.go
 new file mode 100644
-index 0000000..39da245
+index 00000000..39da2450
 --- /dev/null
 +++ b/rules/parser_protocol_test.go
 @@ -0,0 +1,19 @@

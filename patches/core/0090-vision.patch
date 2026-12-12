@@ -4,7 +4,7 @@ Source: consolidated from the historical rain-core series (GPL-3.0); per-compone
 
 diff --git a/transport/vless/vision/concurrency_test.go b/transport/vless/vision/concurrency_test.go
 new file mode 100644
-index 0000000..c642856
+index 00000000..c6428563
 --- /dev/null
 +++ b/transport/vless/vision/concurrency_test.go
 @@ -0,0 +1,32 @@
@@ -41,7 +41,7 @@ index 0000000..c642856
 +	wg.Wait()
 +}
 diff --git a/transport/vless/vision/conn.go b/transport/vless/vision/conn.go
-index a4d236c..40a7e94 100644
+index a4d236c1..f242b823 100644
 --- a/transport/vless/vision/conn.go
 +++ b/transport/vless/vision/conn.go
 @@ -7,6 +7,7 @@ import (

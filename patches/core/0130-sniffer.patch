@@ -4,7 +4,7 @@ Source: consolidated from the historical rain-core series (GPL-3.0); per-compone
 
 diff --git a/component/sniffer/bittorrent_sniffer.go b/component/sniffer/bittorrent_sniffer.go
 new file mode 100644
-index 0000000..e55b939
+index 00000000..e55b9394
 --- /dev/null
 +++ b/component/sniffer/bittorrent_sniffer.go
 @@ -0,0 +1,131 @@
@@ -141,7 +141,7 @@ index 0000000..e55b939
 +}
 diff --git a/component/sniffer/bittorrent_sniffer_test.go b/component/sniffer/bittorrent_sniffer_test.go
 new file mode 100644
-index 0000000..032b44d
+index 00000000..032b44d1
 --- /dev/null
 +++ b/component/sniffer/bittorrent_sniffer_test.go
 @@ -0,0 +1,71 @@
@@ -217,19 +217,20 @@ index 0000000..032b44d
 +	assert.Error(t, s.SniffProtocol(badTracker, C.UDP))
 +}
 diff --git a/component/sniffer/dispatcher.go b/component/sniffer/dispatcher.go
-index 3f5180e..7d5def6 100644
+index a5c822d2..d008331a 100644
 --- a/component/sniffer/dispatcher.go
 +++ b/component/sniffer/dispatcher.go
-@@ -3,6 +3,8 @@ package sniffer
- import (
+@@ -4,7 +4,9 @@ import (
  	"bufio"
+ 	"context"
  	"errors"
 +	"fmt"
+ 	"io"
 +	"math"
  	"net/netip"
  	"time"
  
-@@ -295,19 +476,44 @@ func (sd *Dispatcher) sniffDomain(conn *N.BufferedConn, metadata *C.Metadata) (s
+@@ -298,7 +300,16 @@ func (sd *Dispatcher) sniffDomain(conn *N.BufferedConn, metadata *C.Metadata) (s
  		want = nextWant
  	}
  
@@ -244,6 +245,10 @@ index 3f5180e..7d5def6 100644
 +	}
 +	count, ok := sd.skipList.Get(dst)
 +	return ok && int(count) > sd.skipThreshold
+ }
+ 
+ // shouldCacheSniffFailure reports whether a sniffing failure provides evidence
+@@ -314,15 +325,31 @@ func shouldCacheSniffFailure(conn *N.BufferedConn, err error) bool {
  }
  
  func (sd *Dispatcher) cacheSniffFailed(metadata *C.Metadata) {
@@ -276,7 +281,7 @@ index 3f5180e..7d5def6 100644
  type Config struct {
  	Enable          bool
  	Sniffers        map[sniffer.Type]SnifferConfig
-@@ -317,19 +523,33 @@ type Config struct {
+@@ -332,19 +359,33 @@ type Config struct {
  	SkipDomain      []C.DomainMatcher
  	ForceDnsMapping bool
  	ParsePureIp     bool
@@ -319,7 +324,7 @@ index 3f5180e..7d5def6 100644
  	}
  
  	// Configuration is map-based, but protocol order must remain deterministic
-@@ -375,6 +612,8 @@ func NewSniffer(name sniffer.Type, snifferConfig SnifferConfig) (sniffer.Sniffer
+@@ -390,6 +431,8 @@ func NewSniffer(name sniffer.Type, snifferConfig SnifferConfig) (sniffer.Sniffer
  		return NewHTTPSniffer(snifferConfig)
  	case sniffer.QUIC:
  		return NewQUICSniffer(snifferConfig)
@@ -330,7 +335,7 @@ index 3f5180e..7d5def6 100644
  	}
 diff --git a/component/sniffer/dispatcher_bittorrent_test.go b/component/sniffer/dispatcher_bittorrent_test.go
 new file mode 100644
-index 0000000..ab69368
+index 00000000..ab693686
 --- /dev/null
 +++ b/component/sniffer/dispatcher_bittorrent_test.go
 @@ -0,0 +1,52 @@
@@ -388,7 +393,7 @@ index 0000000..ab69368
 +}
 diff --git a/component/sniffer/skip_threshold_test.go b/component/sniffer/skip_threshold_test.go
 new file mode 100644
-index 0000000..18f0adf
+index 00000000..18f0adf8
 --- /dev/null
 +++ b/component/sniffer/skip_threshold_test.go
 @@ -0,0 +1,56 @@
@@ -450,7 +455,7 @@ index 0000000..18f0adf
 +}
 diff --git a/config/bittorrent_sniffer_test.go b/config/bittorrent_sniffer_test.go
 new file mode 100644
-index 0000000..1d7e8cc
+index 00000000..1d7e8cc6
 --- /dev/null
 +++ b/config/bittorrent_sniffer_test.go
 @@ -0,0 +1,21 @@
@@ -476,10 +481,10 @@ index 0000000..1d7e8cc
 +	assert.True(t, ok)
 +}
 diff --git a/config/config.go b/config/config.go
-index cc8c101..defd31e 100644
+index c28201ba..8dca1737 100644
 --- a/config/config.go
 +++ b/config/config.go
-@@ -383,6 +392,7 @@ type RawSniffer struct {
+@@ -393,6 +393,7 @@ type RawSniffer struct {
  	Ports           []string `yaml:"port-whitelist" json:"port-whitelist"`
  	ForceDnsMapping bool     `yaml:"force-dns-mapping" json:"force-dns-mapping"`
  	ParsePureIp     bool     `yaml:"parse-pure-ip" json:"parse-pure-ip"`
@@ -487,7 +492,7 @@ index cc8c101..defd31e 100644
  
  	Sniff map[string]RawSniffingConfig `yaml:"sniff" json:"sniff"`
  }
-@@ -1776,6 +1809,19 @@ func parseSniffer(snifferRaw RawSniffer, ruleProviders map[string]P.RuleProvider
+@@ -1799,6 +1800,19 @@ func parseSniffer(snifferRaw RawSniffer, ruleProviders map[string]P.RuleProvider
  		Enable:          snifferRaw.Enable,
  		ForceDnsMapping: snifferRaw.ForceDnsMapping,
  		ParsePureIp:     snifferRaw.ParsePureIp,
@@ -509,7 +514,7 @@ index cc8c101..defd31e 100644
  
 diff --git a/config/skip_threshold_test.go b/config/skip_threshold_test.go
 new file mode 100644
-index 0000000..38ca663
+index 00000000..38ca663d
 --- /dev/null
 +++ b/config/skip_threshold_test.go
 @@ -0,0 +1,32 @@
@@ -546,10 +551,10 @@ index 0000000..38ca663
 +	}
 +}
 diff --git a/constant/sniffer/sniffer.go b/constant/sniffer/sniffer.go
-index 7418b67..3d6a18e 100644
+index 7418b673..c329665c 100644
 --- a/constant/sniffer/sniffer.go
 +++ b/constant/sniffer/sniffer.go
-@@ -20,10 +29,11 @@ const (
+@@ -20,10 +20,11 @@ const (
  	TLS Type = iota
  	HTTP
  	QUIC
@@ -562,7 +567,7 @@ index 7418b67..3d6a18e 100644
  )
  
  type Type int
-@@ -36,6 +46,8 @@ func (rt Type) String() string {
+@@ -36,6 +37,8 @@ func (rt Type) String() string {
  		return "HTTP"
  	case QUIC:
  		return "QUIC"

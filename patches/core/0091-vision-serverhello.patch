@@ -3,10 +3,10 @@ VLESS Vision ServerHello reassembly and record handling
 Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
 
 diff --git a/transport/vless/vision/conn.go b/transport/vless/vision/conn.go
-index a4d236c..40a7e94 100644
+index f242b823..3244fd0b 100644
 --- a/transport/vless/vision/conn.go
 +++ b/transport/vless/vision/conn.go
-@@ -31,12 +32,14 @@ type Conn struct {
+@@ -32,12 +32,14 @@ type Conn struct {
  	input    *bytes.Reader // &tlsConn.input or nil
  	rawInput *bytes.Buffer // &tlsConn.rawInput or nil
  
@@ -22,7 +22,7 @@ index a4d236c..40a7e94 100644
  	readRemainingBuffer        *buf.Buffer
  	readRemainingContent       int
  	readRemainingPadding       int
-@@ -86,7 +89,7 @@ func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
+@@ -87,7 +89,7 @@ func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
  		n, err := vc.ExtendedReader.Read(readBuffer.FreeBytes()[:readSize])
  		readBuffer.Truncate(n)
  		vc.readRemainingContent -= n
@@ -31,7 +31,7 @@ index a4d236c..40a7e94 100644
  		if vc.readRemainingBuffer != nil {
  			innerErr := vc.ReadBuffer(buffer) // back to top but not losing err
  			if err != nil {
-@@ -105,7 +108,6 @@ func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
+@@ -106,7 +108,6 @@ func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
  	if vc.readProcess {
  		switch vc.readLastCommand {
  		case commandPaddingContinue:
@@ -40,7 +40,7 @@ index a4d236c..40a7e94 100644
  			if !vc.readFilterUUID {
  				need = PaddingHeaderLen - uuid.Size
 diff --git a/transport/vless/vision/filter.go b/transport/vless/vision/filter.go
-index f5262e2..a118c50 100644
+index f5262e2f..a118c508 100644
 --- a/transport/vless/vision/filter.go
 +++ b/transport/vless/vision/filter.go
 @@ -8,9 +8,7 @@ import (
@@ -288,7 +288,7 @@ index f5262e2..a118c50 100644
  }
 diff --git a/transport/vless/vision/filter_test.go b/transport/vless/vision/filter_test.go
 new file mode 100644
-index 0000000..7055c6f
+index 00000000..7055c6fc
 --- /dev/null
 +++ b/transport/vless/vision/filter_test.go
 @@ -0,0 +1,104 @@

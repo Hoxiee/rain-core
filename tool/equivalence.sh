@@ -25,9 +25,6 @@ additive=(
   core/0192-low-memory-quic.patch
   core/0193-geo-cache-lifetime.patch
   core/0072-xhttp-throughput.patch
-  core/0200-hysteria-fragments.patch
-  core/0201-sniffer-evidence.patch
-  core/0202-xhttp-pool-expiry.patch
   core/0203-grpc-stream-cancel.patch
   core/0204-inbound-address-bounds.patch
   rainclash/0081-dns-failure-response.patch
@@ -66,6 +63,12 @@ git -C "$ROOT" rev-parse -q --verify "refs/tags/$tag" >/dev/null 2>&1 || {
   printf 'missing tag %s: run git fetch --tags\n' "$tag" >&2
   exit 1
 }
+
+historical_commit=$(git -C "$ROOT" show "$tag:base.env" 2>/dev/null | sed -n 's/^MIHOMO_COMMIT=//p')
+if [ -n "$historical_commit" ] && [ "$historical_commit" != "$MIHOMO_COMMIT" ]; then
+  printf 'equivalence skipped: %s pins %s, active base is %s\n' "$tag" "$historical_commit" "$MIHOMO_COMMIT"
+  exit 0
+fi
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

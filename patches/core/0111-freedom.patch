@@ -4,7 +4,7 @@ Source: consolidated from the historical rain-core series (GPL-3.0); per-compone
 
 diff --git a/adapter/outbound/freedom.go b/adapter/outbound/freedom.go
 new file mode 100644
-index 0000000..6b55065
+index 00000000..6b55065e
 --- /dev/null
 +++ b/adapter/outbound/freedom.go
 @@ -0,0 +1,160 @@
@@ -170,7 +170,7 @@ index 0000000..6b55065
 +}
 diff --git a/adapter/outbound/freedom_test.go b/adapter/outbound/freedom_test.go
 new file mode 100644
-index 0000000..89676a0
+index 00000000..89676a0d
 --- /dev/null
 +++ b/adapter/outbound/freedom_test.go
 @@ -0,0 +1,162 @@
@@ -337,7 +337,7 @@ index 0000000..89676a0
 +	}
 +}
 diff --git a/adapter/outboundgroup/groupbase.go b/adapter/outboundgroup/groupbase.go
-index eed45e0..a12b584 100644
+index eed45e0d..a12b5846 100644
 --- a/adapter/outboundgroup/groupbase.go
 +++ b/adapter/outboundgroup/groupbase.go
 @@ -263,7 +263,7 @@ func (gb *GroupBase) URLTest(ctx context.Context, url string, expectedStatus uti
@@ -350,10 +350,10 @@ index eed45e0..a12b584 100644
  	}
  
 diff --git a/adapter/parser.go b/adapter/parser.go
-index 68bccdb..4a09450 100644
+index da4ab6d3..a414828f 100644
 --- a/adapter/parser.go
 +++ b/adapter/parser.go
-@@ -132,6 +161,13 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
+@@ -137,6 +137,13 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
  			break
  		}
  		proxy = outbound.NewDirectWithOption(*directOption)
@@ -369,7 +369,7 @@ index 68bccdb..4a09450 100644
  		err = decoder.Decode(mapping, dnsOptions)
 diff --git a/adapter/parser_freedom_test.go b/adapter/parser_freedom_test.go
 new file mode 100644
-index 0000000..50f1110
+index 00000000..50f11100
 --- /dev/null
 +++ b/adapter/parser_freedom_test.go
 @@ -0,0 +1,42 @@
@@ -417,7 +417,7 @@ index 0000000..50f1110
 +}
 diff --git a/component/sockopt/keepalive_go120.go b/component/sockopt/keepalive_go120.go
 new file mode 100644
-index 0000000..7d0c76c
+index 00000000..7d0c76c5
 --- /dev/null
 +++ b/component/sockopt/keepalive_go120.go
 @@ -0,0 +1,23 @@
@@ -446,7 +446,7 @@ index 0000000..7d0c76c
 +}
 diff --git a/component/sockopt/keepalive_go123.go b/component/sockopt/keepalive_go123.go
 new file mode 100644
-index 0000000..96be3c8
+index 00000000..96be3c82
 --- /dev/null
 +++ b/component/sockopt/keepalive_go123.go
 @@ -0,0 +1,21 @@
@@ -473,7 +473,7 @@ index 0000000..96be3c8
 +}
 diff --git a/component/sockopt/sockopt.go b/component/sockopt/sockopt.go
 new file mode 100644
-index 0000000..505981d
+index 00000000..505981d8
 --- /dev/null
 +++ b/component/sockopt/sockopt.go
 @@ -0,0 +1,177 @@
@@ -656,7 +656,7 @@ index 0000000..505981d
 +}
 diff --git a/component/sockopt/sockopt_linux.go b/component/sockopt/sockopt_linux.go
 new file mode 100644
-index 0000000..3b1db5b
+index 00000000..3b1db5b6
 --- /dev/null
 +++ b/component/sockopt/sockopt_linux.go
 @@ -0,0 +1,19 @@
@@ -681,7 +681,7 @@ index 0000000..3b1db5b
 +}
 diff --git a/component/sockopt/sockopt_linux_test.go b/component/sockopt/sockopt_linux_test.go
 new file mode 100644
-index 0000000..345f674
+index 00000000..345f6744
 --- /dev/null
 +++ b/component/sockopt/sockopt_linux_test.go
 @@ -0,0 +1,120 @@
@@ -807,7 +807,7 @@ index 0000000..345f674
 +}
 diff --git a/component/sockopt/sockopt_other.go b/component/sockopt/sockopt_other.go
 new file mode 100644
-index 0000000..840c608
+index 00000000..840c6086
 --- /dev/null
 +++ b/component/sockopt/sockopt_other.go
 @@ -0,0 +1,15 @@
@@ -828,7 +828,7 @@ index 0000000..840c608
 +func setString(fd uintptr, level, opt int, value string) error { return errUnsupported }
 diff --git a/component/sockopt/sockopt_unix.go b/component/sockopt/sockopt_unix.go
 new file mode 100644
-index 0000000..0af8bc9
+index 00000000..0af8bc9a
 --- /dev/null
 +++ b/component/sockopt/sockopt_unix.go
 @@ -0,0 +1,23 @@
@@ -857,7 +857,7 @@ index 0000000..0af8bc9
 +}
 diff --git a/component/sockopt/sockopt_windows.go b/component/sockopt/sockopt_windows.go
 new file mode 100644
-index 0000000..eafd89f
+index 00000000..eafd89fe
 --- /dev/null
 +++ b/component/sockopt/sockopt_windows.go
 @@ -0,0 +1,22 @@
@@ -884,7 +884,7 @@ index 0000000..eafd89f
 +
 +func setString(fd uintptr, level, opt int, value string) error { return errNoStringOpt }
 diff --git a/constant/adapters.go b/constant/adapters.go
-index 9b0b70c..a4ead7e 100644
+index 9b0b70ce..a4ead7ed 100644
 --- a/constant/adapters.go
 +++ b/constant/adapters.go
 @@ -51,6 +51,7 @@ const (
@@ -906,7 +906,7 @@ index 9b0b70c..a4ead7e 100644
  	case ZeroTier:
 diff --git a/transport/fragment/config.go b/transport/fragment/config.go
 new file mode 100644
-index 0000000..abce3bf
+index 00000000..abce3bfd
 --- /dev/null
 +++ b/transport/fragment/config.go
 @@ -0,0 +1,178 @@
@@ -1090,7 +1090,7 @@ index 0000000..abce3bf
 +}
 diff --git a/transport/fragment/conn.go b/transport/fragment/conn.go
 new file mode 100644
-index 0000000..b4057aa
+index 00000000..b4057aa3
 --- /dev/null
 +++ b/transport/fragment/conn.go
 @@ -0,0 +1,252 @@
@@ -1348,7 +1348,7 @@ index 0000000..b4057aa
 +}
 diff --git a/transport/fragment/conn_test.go b/transport/fragment/conn_test.go
 new file mode 100644
-index 0000000..6c8dbf9
+index 00000000..6c8dbf94
 --- /dev/null
 +++ b/transport/fragment/conn_test.go
 @@ -0,0 +1,291 @@
@@ -1645,7 +1645,7 @@ index 0000000..6c8dbf9
 +}
 diff --git a/transport/fragment/sni.go b/transport/fragment/sni.go
 new file mode 100644
-index 0000000..c55d2d7
+index 00000000..c55d2d71
 --- /dev/null
 +++ b/transport/fragment/sni.go
 @@ -0,0 +1,116 @@
@@ -1767,7 +1767,7 @@ index 0000000..c55d2d7
 +}
 diff --git a/transport/fragment/wait.go b/transport/fragment/wait.go
 new file mode 100644
-index 0000000..a079b41
+index 00000000..a079b41c
 --- /dev/null
 +++ b/transport/fragment/wait.go
 @@ -0,0 +1,52 @@
@@ -1825,7 +1825,7 @@ index 0000000..a079b41
 +}
 diff --git a/transport/fragment/wait_darwin.go b/transport/fragment/wait_darwin.go
 new file mode 100644
-index 0000000..fcde713
+index 00000000..fcde7135
 --- /dev/null
 +++ b/transport/fragment/wait_darwin.go
 @@ -0,0 +1,13 @@
@@ -1844,7 +1844,7 @@ index 0000000..fcde713
 +}
 diff --git a/transport/fragment/wait_linux.go b/transport/fragment/wait_linux.go
 new file mode 100644
-index 0000000..f3a5c00
+index 00000000..f3a5c003
 --- /dev/null
 +++ b/transport/fragment/wait_linux.go
 @@ -0,0 +1,11 @@
@@ -1861,7 +1861,7 @@ index 0000000..f3a5c00
 +}
 diff --git a/transport/fragment/wait_other.go b/transport/fragment/wait_other.go
 new file mode 100644
-index 0000000..402961d
+index 00000000..402961d0
 --- /dev/null
 +++ b/transport/fragment/wait_other.go
 @@ -0,0 +1,7 @@

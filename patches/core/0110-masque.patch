@@ -3,7 +3,7 @@ MASQUE generic outbound and address parity
 Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
 
 diff --git a/adapter/outbound/masque.go b/adapter/outbound/masque.go
-index 64b3a5e..6f646d6 100644
+index 64b3a5ed..6f646d67 100644
 --- a/adapter/outbound/masque.go
 +++ b/adapter/outbound/masque.go
 @@ -10,6 +10,7 @@ import (
@@ -716,7 +716,7 @@ index 64b3a5e..6f646d6 100644
  		defer runCancel()
 diff --git a/adapter/outbound/masque_generic_test.go b/adapter/outbound/masque_generic_test.go
 new file mode 100644
-index 0000000..3848aac
+index 00000000..3848aac8
 --- /dev/null
 +++ b/adapter/outbound/masque_generic_test.go
 @@ -0,0 +1,176 @@
@@ -897,7 +897,7 @@ index 0000000..3848aac
 +	<-done
 +}
 diff --git a/transport/masque/client_h2.go b/transport/masque/client_h2.go
-index fc72d9d..798e091 100644
+index fc72d9d4..798e0914 100644
 --- a/transport/masque/client_h2.go
 +++ b/transport/masque/client_h2.go
 @@ -28,7 +28,7 @@ const (
@@ -980,7 +980,7 @@ index fc72d9d..798e091 100644
  	for i := 0; i < len(header); i += 2 {
 diff --git a/transport/masque/client_h2_generic.go b/transport/masque/client_h2_generic.go
 new file mode 100644
-index 0000000..888be7f
+index 00000000..888be7f2
 --- /dev/null
 +++ b/transport/masque/client_h2_generic.go
 @@ -0,0 +1,431 @@
@@ -1417,7 +1417,7 @@ index 0000000..888be7f
 +}
 diff --git a/transport/masque/client_h2_generic_test.go b/transport/masque/client_h2_generic_test.go
 new file mode 100644
-index 0000000..a3cac81
+index 00000000..a3cac813
 --- /dev/null
 +++ b/transport/masque/client_h2_generic_test.go
 @@ -0,0 +1,268 @@
@@ -1691,7 +1691,7 @@ index 0000000..a3cac81
 +}
 diff --git a/transport/masque/client_h3_generic.go b/transport/masque/client_h3_generic.go
 new file mode 100644
-index 0000000..2d2e438
+index 00000000..2d2e438f
 --- /dev/null
 +++ b/transport/masque/client_h3_generic.go
 @@ -0,0 +1,41 @@
@@ -1737,7 +1737,7 @@ index 0000000..2d2e438
 +	return genericH2DatagramPayload(packet), nil
 +}
 diff --git a/transport/masque/masque.go b/transport/masque/masque.go
-index a95f4dd..87f2d56 100644
+index a95f4dd0..87f2d563 100644
 --- a/transport/masque/masque.go
 +++ b/transport/masque/masque.go
 @@ -9,19 +9,24 @@ import (
@@ -1990,7 +1990,7 @@ index a95f4dd..87f2d56 100644
  }
 diff --git a/transport/masque/masque_generic_test.go b/transport/masque/masque_generic_test.go
 new file mode 100644
-index 0000000..40b4f39
+index 00000000..40b4f39a
 --- /dev/null
 +++ b/transport/masque/masque_generic_test.go
 @@ -0,0 +1,46 @@

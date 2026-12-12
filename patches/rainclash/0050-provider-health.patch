@@ -3,10 +3,10 @@ Health-check scheduling, ping loop and admission
 Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
 
 diff --git a/adapter/provider/healthcheck.go b/adapter/provider/healthcheck.go
-index 822a00d..f235a0f 100644
+index 822a00d..b3436a4 100644
 --- a/adapter/provider/healthcheck.go
 +++ b/adapter/provider/healthcheck.go
-@@ -37,22 +39,91 @@ type HealthCheck struct {
+@@ -37,22 +37,91 @@ type HealthCheck struct {
  	lazy           bool
  	expectedStatus utils.IntRanges[uint16]
  	lastTouch      atomic.TypedValue[time.Time]
@@ -105,7 +105,7 @@ index 822a00d..f235a0f 100644
  			}
  		case <-hc.ctx.Done():
  			ticker.Stop()
-@@ -61,8 +132,24 @@ func (hc *HealthCheck) process() {
+@@ -61,8 +130,24 @@ func (hc *HealthCheck) process() {
  	}
  }
  
@@ -131,7 +131,7 @@ index 822a00d..f235a0f 100644
  }
  
  func (hc *HealthCheck) registerHealthCheckTask(url string, expectedStatus utils.IntRanges[uint16], filter string, interval uint) {
-@@ -113,6 +200,8 @@ func splitAndAddFiltersToExtra(filter string, option *extraOption) {
+@@ -113,6 +198,8 @@ func splitAndAddFiltersToExtra(filter string, option *extraOption) {
  }
  
  func (hc *HealthCheck) auto() bool {
@@ -140,7 +140,7 @@ index 822a00d..f235a0f 100644
  	return hc.interval != 0
  }
  
-@@ -205,7 +500,7 @@ func NewHealthCheck(proxies []C.Proxy, url string, timeout uint, interval uint,
+@@ -205,7 +292,7 @@ func NewHealthCheck(proxies []C.Proxy, url string, timeout uint, interval uint,
  	return &HealthCheck{
  		ctx:            ctx,
  		ctxCancel:      cancel,
@@ -149,7 +149,7 @@ index 822a00d..f235a0f 100644
  		url:            url,
  		timeout:        time.Duration(timeout) * time.Millisecond,
  		extra:          map[string]*extraOption{},
-@@ -213,5 +508,24 @@ func NewHealthCheck(proxies []C.Proxy, url string, timeout uint, interval uint,
+@@ -213,5 +300,24 @@ func NewHealthCheck(proxies []C.Proxy, url string, timeout uint, interval uint,
  		lazy:           lazy,
  		expectedStatus: expectedStatus,
  		singleDo:       singledo.NewSingle[struct{}](time.Second),
@@ -543,10 +543,10 @@ index 1f3306a..48414d8 100644
 +	return screenWakeCh
 +}
 diff --git a/adapter/provider/provider.go b/adapter/provider/provider.go
-index fa7d56b..c9dc0c4 100644
+index fa7d56b..95d952e 100644
 --- a/adapter/provider/provider.go
 +++ b/adapter/provider/provider.go
-@@ -182,6 +184,7 @@ func (pp *proxySetProvider) Close() error {
+@@ -182,6 +182,7 @@ func (pp *proxySetProvider) Close() error {
  }
  
  func NewProxySetProvider(name string, interval time.Duration, payload []map[string]any, parser resource.Parser[[]C.Proxy], vehicle P.Vehicle, hc *HealthCheck) (*ProxySetProvider, error) {
@@ -554,7 +554,7 @@ index fa7d56b..c9dc0c4 100644
  	pd := &proxySetProvider{
  		baseProvider: baseProvider{
  			name:        name,
-@@ -259,6 +262,7 @@ func (ip *inlineProvider) Update() error {
+@@ -259,6 +260,7 @@ func (ip *inlineProvider) Update() error {
  }
  
  func NewInlineProvider(name string, payload []map[string]any, parser resource.Parser[[]C.Proxy], hc *HealthCheck) (*InlineProvider, error) {
@@ -562,7 +562,7 @@ index fa7d56b..c9dc0c4 100644
  	ps := ProxySchema{Proxies: payload}
  	buf, err := yaml.Marshal(ps)
  	if err != nil {
-@@ -318,6 +322,7 @@ func (cp *compatibleProvider) VehicleType() P.VehicleType {
+@@ -318,6 +320,7 @@ func (cp *compatibleProvider) VehicleType() P.VehicleType {
  }
  
  func NewCompatibleProvider(name string, proxies []C.Proxy, hc *HealthCheck) (*CompatibleProvider, error) {

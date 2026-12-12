@@ -3,7 +3,7 @@ REALITY client-version selection, ML-DSA-65 verification and browser-hello defau
 Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
 
 diff --git a/adapter/outbound/reality.go b/adapter/outbound/reality.go
-index 70c7bc7..d028614 100644
+index 70c7bc7a..d0286141 100644
 --- a/adapter/outbound/reality.go
 +++ b/adapter/outbound/reality.go
 @@ -6,13 +6,24 @@ import (
@@ -88,7 +88,7 @@ index 70c7bc7..d028614 100644
 +}
 diff --git a/adapter/outbound/reality_client_version_test.go b/adapter/outbound/reality_client_version_test.go
 new file mode 100644
-index 0000000..c1e3747
+index 00000000..c1e3747d
 --- /dev/null
 +++ b/adapter/outbound/reality_client_version_test.go
 @@ -0,0 +1,38 @@
@@ -132,7 +132,7 @@ index 0000000..c1e3747
 +}
 diff --git a/adapter/outbound/reality_mlkem_fingerprint_test.go b/adapter/outbound/reality_mlkem_fingerprint_test.go
 new file mode 100644
-index 0000000..96d9d8b
+index 00000000..96d9d8b5
 --- /dev/null
 +++ b/adapter/outbound/reality_mlkem_fingerprint_test.go
 @@ -0,0 +1,83 @@
@@ -220,10 +220,10 @@ index 0000000..96d9d8b
 +	}
 +}
 diff --git a/component/tls/reality.go b/component/tls/reality.go
-index ff6a0a3..08f9f9e 100644
+index ff6a0a3d..2e261f11 100644
 --- a/component/tls/reality.go
 +++ b/component/tls/reality.go
-@@ -48,14 +297,42 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
+@@ -48,14 +48,42 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
  			VerifyConnection:       verifier.VerifyConnection,
  		}
  
@@ -270,7 +270,7 @@ index ff6a0a3..08f9f9e 100644
  			err = BuildRemovedX25519MLKEM768HandshakeState(uConn)
  			if err != nil {
  				return nil, err
-@@ -71,9 +348,10 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
+@@ -71,9 +99,10 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
  		binary.BigEndian.PutUint64(hello.SessionId, uint64(ntp.Now().Unix()))
  
  		copy(hello.SessionId[8:], realityConfig.ShortID[:])
@@ -284,7 +284,7 @@ index ff6a0a3..08f9f9e 100644
  
  		//log.Debugln("REALITY hello.sessionId[:16]: %v", hello.SessionId[:16])
  
-@@ -166,21 +445,18 @@ func realityClientFallback(uConn net.Conn, serverName string, fingerprint utls.C
+@@ -166,21 +195,18 @@ func realityClientFallback(uConn net.Conn, serverName string, fingerprint utls.C
  
  type realityVerifier struct {
  	*utls.UConn
@@ -315,7 +315,7 @@ index ff6a0a3..08f9f9e 100644
  		DNSName:       c.serverName,
 diff --git a/component/tls/reality_client_version.go b/component/tls/reality_client_version.go
 new file mode 100644
-index 0000000..0971c09
+index 00000000..0971c092
 --- /dev/null
 +++ b/component/tls/reality_client_version.go
 @@ -0,0 +1,45 @@
@@ -366,7 +366,7 @@ index 0000000..0971c09
 +}
 diff --git a/component/tls/reality_client_version_test.go b/component/tls/reality_client_version_test.go
 new file mode 100644
-index 0000000..a10d3bb
+index 00000000..a10d3bb3
 --- /dev/null
 +++ b/component/tls/reality_client_version_test.go
 @@ -0,0 +1,56 @@
@@ -428,7 +428,7 @@ index 0000000..a10d3bb
 +}
 diff --git a/component/tls/reality_mldsa65.go b/component/tls/reality_mldsa65.go
 new file mode 100644
-index 0000000..d77f993
+index 00000000..d77f993b
 --- /dev/null
 +++ b/component/tls/reality_mldsa65.go
 @@ -0,0 +1,57 @@
@@ -491,7 +491,7 @@ index 0000000..d77f993
 +}
 diff --git a/component/tls/reality_mldsa65_test.go b/component/tls/reality_mldsa65_test.go
 new file mode 100644
-index 0000000..497c8db
+index 00000000..497c8db4
 --- /dev/null
 +++ b/component/tls/reality_mldsa65_test.go
 @@ -0,0 +1,141 @@
@@ -638,7 +638,7 @@ index 0000000..497c8db
 +}
 diff --git a/component/tls/reality_mlkem_fingerprint.go b/component/tls/reality_mlkem_fingerprint.go
 new file mode 100644
-index 0000000..36382f1
+index 00000000..36382f1b
 --- /dev/null
 +++ b/component/tls/reality_mlkem_fingerprint.go
 @@ -0,0 +1,30 @@
@@ -674,7 +674,7 @@ index 0000000..36382f1
 +}
 diff --git a/component/tls/reality_mlkem_fingerprint_test.go b/component/tls/reality_mlkem_fingerprint_test.go
 new file mode 100644
-index 0000000..c6f0876
+index 00000000..c6f0876d
 --- /dev/null
 +++ b/component/tls/reality_mlkem_fingerprint_test.go
 @@ -0,0 +1,108 @@
@@ -788,7 +788,7 @@ index 0000000..c6f0876
 +}
 diff --git a/component/tls/reality_pq_specs.go b/component/tls/reality_pq_specs.go
 new file mode 100644
-index 0000000..f6a5140
+index 00000000..f6a51403
 --- /dev/null
 +++ b/component/tls/reality_pq_specs.go
 @@ -0,0 +1,46 @@
@@ -840,7 +840,7 @@ index 0000000..f6a5140
 +}
 diff --git a/component/tls/reality_pq_specs_test.go b/component/tls/reality_pq_specs_test.go
 new file mode 100644
-index 0000000..a2883de
+index 00000000..a2883de7
 --- /dev/null
 +++ b/component/tls/reality_pq_specs_test.go
 @@ -0,0 +1,155 @@
@@ -1000,7 +1000,7 @@ index 0000000..a2883de
 +	}
 +}
 diff --git a/transport/vmess/tls.go b/transport/vmess/tls.go
-index 6bede7f..fa99455 100644
+index 6bede7f1..fa994554 100644
 --- a/transport/vmess/tls.go
 +++ b/transport/vmess/tls.go
 @@ -111,7 +111,14 @@ func StreamTLSConn(ctx context.Context, conn net.Conn, cfg *TLSConfig) (net.Conn
@@ -1021,7 +1021,7 @@ index 6bede7f..fa99455 100644
  		}
 diff --git a/transport/vmess/tls_reality_fingerprint_test.go b/transport/vmess/tls_reality_fingerprint_test.go
 new file mode 100644
-index 0000000..e7aa449
+index 00000000..e7aa4495
 --- /dev/null
 +++ b/transport/vmess/tls_reality_fingerprint_test.go
 @@ -0,0 +1,101 @@

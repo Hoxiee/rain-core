@@ -3,10 +3,10 @@ Wait for rule providers before reporting running
 Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
 
 diff --git a/hub/executor/executor.go b/hub/executor/executor.go
-index a3dbe3c..20855fb 100644
+index 01ac32f..20c25f2 100644
 --- a/hub/executor/executor.go
 +++ b/hub/executor/executor.go
-@@ -320,7 +320,7 @@ func updateRules(rules []C.Rule, subRules map[string][]C.Rule, ruleProviders map
+@@ -321,7 +321,7 @@ func updateRules(rules []C.Rule, subRules map[string][]C.Rule, ruleProviders map
  	tunnel.UpdateRules(rules, subRules, ruleProviders)
  }
  
@@ -15,7 +15,7 @@ index a3dbe3c..20855fb 100644
  	load := func(pv T) {
  		name := pv.Name()
  		if pv.VehicleType() == P.Compatible {
-@@ -354,7 +358,9 @@ func loadProvider[T P.Provider](providers map[string]T) {
+@@ -359,7 +359,9 @@ func loadProvider[T P.Provider](providers map[string]T) {
  			load(pv)
  		}()
  	}

@@ -11,7 +11,7 @@
   "groups": [
     {
       "target": "core/0010-reality.patch",
-      "sha256": "e80a1d5fe3a46078e3155adb8c853cab7b0361e3698005725fd4cf7cd78dea45",
+      "sha256": "49665925289bc5ba8fcc874bbaa9777575d34dabfe59b27a559777cd90df5f01",
       "components": [
         {
           "path": "core/0010-reality.patch",
@@ -133,7 +133,7 @@
     },
     {
       "target": "core/0020-reality-mlkem.patch",
-      "sha256": "a238412c4d8e4cbb7b4afb0ec46ac820eb8bd5ae2b85b4d55ceff75cf0dded4c",
+      "sha256": "35d2dc9e032117de6b8ac4e291c6df7c02ad7fd270ccd616d27740caf39354f8",
       "components": [
         {
           "path": "core/0020-reality-mlkem.patch",
@@ -201,7 +201,7 @@
     },
     {
       "target": "core/0030-tls.patch",
-      "sha256": "33d838e359276e2815d66f19e243e3d24997231eb45e20494849d4efca235ba2",
+      "sha256": "968ddff561c3d5b4cbe3a10d71665bd68bf44f59e307b6082f1865b8c466e650",
       "components": [
         {
           "path": "core/0030-tls.patch",
@@ -316,7 +316,7 @@
     },
     {
       "target": "core/0040-ech.patch",
-      "sha256": "052cad679d3f26edcba950ed7f3ff3d6a91cd89d4269fbd4905d0cf01901e472",
+      "sha256": "81dff86df07e78cc1b567f38eb2447da090331db7751065f7ac311b78aaccf70",
       "components": [
         {
           "path": "core/0040-ech.patch",
@@ -346,7 +346,7 @@
     },
     {
       "target": "core/0050-xdrive.patch",
-      "sha256": "e42a7d04695a13e505c2f84f95fd1a25696189d1ec535c759d477f2d44ecb406",
+      "sha256": "89b5054a3362a1322f952f1d215cd867e6797d4cec94a71b83618dfd56d8b9de",
       "components": [
         {
           "path": "core/0050-xdrive.patch",
@@ -683,7 +683,7 @@
     },
     {
       "target": "core/0060-muxcool.patch",
-      "sha256": "e52ba38bf1bcf64eca67adf4b1040a30ce6e083990f2bce3a97eb5ac362f6daa",
+      "sha256": "62919db52b27e6ba139a49f674d20e9fcf4c1322a573bf37230e16c6620af92a",
       "components": [
         {
           "path": "core/0060-muxcool.patch",
@@ -834,7 +834,7 @@
     },
     {
       "target": "core/0061-muxcool-lifecycle.patch",
-      "sha256": "cc5421500d30e1c944a1bf423e541c5d8c4c416c679f75e34d084f63c7a6fe3e",
+      "sha256": "a185c80eb51f06a9e950839c990de128338765f558f19509cf9fb4d3aee2faec",
       "components": [
         {
           "path": "core/0061-muxcool-lifecycle.patch",
@@ -1041,7 +1041,7 @@
     },
     {
       "target": "core/0070-xhttp.patch",
-      "sha256": "a9f160fb6b775b6b087d3ee7c339cc9530e3f3ea7ca37e7e90a9433052b05162",
+      "sha256": "7d39961e02e44535fbde0c59266a15eb0352cdd75455a44edde18fc171ca8c56",
       "components": [
         {
           "path": "core/0070-xhttp.patch",
@@ -1166,7 +1166,7 @@
     },
     {
       "target": "core/0071-xhttp-lifecycle.patch",
-      "sha256": "602c0d4d8ecf7b24bf8040b94d3598003554dd4532ebfa9ccfed3d91cc4ac3c8",
+      "sha256": "b3d0ab3a10cd002ac935a2e86cf97920546a82d8d3892cd8a963cc1a68510d8f",
       "components": [
         {
           "path": "core/0071-xhttp-lifecycle.patch",
@@ -1346,7 +1346,7 @@
     },
     {
       "target": "core/0080-finalmask.patch",
-      "sha256": "f377059cb68916195cceb0ccc17b514630a5baec1d7ca20a21adbe21f5e2e06a",
+      "sha256": "93207314ee90116c13e1ffe6e073858cca57b22e424bab11fe16834362b13c27",
       "components": [
         {
           "path": "core/0080-finalmask.patch",
@@ -1535,7 +1535,7 @@
     },
     {
       "target": "core/0081-finalmask-lifecycle.patch",
-      "sha256": "83dfd872c071d0430e989d5ccd2182e2c6df27db40f9cee389542a6f709e4e90",
+      "sha256": "f8841aa9f8973d1a56770c936066409ad070c28907acd4445707d7d11a2a181f",
       "components": [
         {
           "path": "core/0081-finalmask-lifecycle.patch",
@@ -1607,7 +1607,7 @@
     },
     {
       "target": "core/0090-vision.patch",
-      "sha256": "e5f51f01a30fb28228cd4f55826fcd0d5da4fd85a79aaf8b7980f4648c785647",
+      "sha256": "cbc2a7576c471742d00546004c32effaa6cdba19f7670cb95914e7e3f396c8e6",
       "components": [
         {
           "path": "core/0090-vision.patch",
@@ -1639,7 +1639,7 @@
     },
     {
       "target": "core/0091-vision-serverhello.patch",
-      "sha256": "ea6c9f795a27c9f46bf2e585bae12474859b41046647ed0e4fe330bf72b2964b",
+      "sha256": "c781a74bb104b18d894eef08803538b45504e85b6939619b016020ca6c2f8fe2",
       "components": [
         {
           "path": "core/0091-vision-serverhello.patch",
@@ -1685,7 +1685,7 @@
     },
     {
       "target": "core/0100-dns.patch",
-      "sha256": "e497fe4f58dd7acf0b13b44dffa338c0d1237ccdd75bd280db77277606bca2c9",
+      "sha256": "ca75e879443b0da2fee9788122f8d48fa929a6cf2a669c4b94971f4560ebe907",
       "components": [
         {
           "path": "core/0100-dns.patch",
@@ -1764,7 +1764,7 @@
     },
     {
       "target": "core/0110-masque.patch",
-      "sha256": "4edb79c331c42c4dd0dda0be66e99536e72d97ff28959e52d1d55267a1bd8743",
+      "sha256": "30a37fdee5c7f9db143565221cb1931bb6fc22f7fc821edaf3440d6ba89343da",
       "components": [
         {
           "path": "core/0110-masque.patch",
@@ -1818,7 +1818,7 @@
     },
     {
       "target": "core/0111-freedom.patch",
-      "sha256": "001bbc4605aef7ba378293f75069f10eb0051d752f59e11634f86d869db724ee",
+      "sha256": "1c8cd3466e0bef367c4312d98e14fc1decddff341de118a46944960f9c332c0e",
       "components": [
         {
           "path": "core/0111-freedom.patch",
@@ -1888,7 +1888,7 @@
     },
     {
       "target": "core/0112-openvpn.patch",
-      "sha256": "8bf2ec4733c629397d0d5376674da888713a3d3d90f6db5c031167a7f539dd95",
+      "sha256": "a1baa67a261538cb7def69bd0d28e93e5e8e40bbc337dbaa0734f0a5e44dbb9e",
       "components": [
         {
           "path": "core/0112-openvpn.patch",
@@ -1936,7 +1936,7 @@
     },
     {
       "target": "core/0120-share-links.patch",
-      "sha256": "6c1b2de0d7dac50c06e4de699976d8b8816b791fa4bb619113df88cbbb7f126c",
+      "sha256": "7e2ec03bde197734744b3f5c9576dc88cb78c1505da3b77445f2a6e45bb7283e",
       "components": [
         {
           "path": "core/0120-share-links.patch",
@@ -2028,7 +2028,7 @@
     },
     {
       "target": "core/0130-sniffer.patch",
-      "sha256": "5ed0c84d071b46d41593665a49c95423965b178a1d40b9d02cdbbb8389af312d",
+      "sha256": "32fb10a9e034cd4de3c0868fc7448fce448624478f07dd156e9e83e4b271a9c0",
       "components": [
         {
           "path": "core/0130-sniffer.patch",
@@ -2083,7 +2083,7 @@
     },
     {
       "target": "core/0131-protocol-rules.patch",
-      "sha256": "df57716e4f49c42e7bdf567e7e7cd3944a8d6aea4f1cb62e5fb2f2dbdf1f7955",
+      "sha256": "04f79375540d7a76a77ffb8a2a478a76fd8d0a9a887dda9f63ac1f4bdaf9fb37",
       "components": [
         {
           "path": "core/0131-protocol-rules.patch",
@@ -2147,7 +2147,7 @@
     },
     {
       "target": "core/0140-fragment.patch",
-      "sha256": "3c918aea2501026d123feb74121dd86a001da58c9c2aeacbe6e1e1fff8866171",
+      "sha256": "ac2989d1a17a49d09d879f47b1c322b85f4f5444e4232b52eab882986c9a105c",
       "components": [
         {
           "path": "core/0140-fragment.patch",
@@ -2202,7 +2202,7 @@
     },
     {
       "target": "core/0141-transport-options.patch",
-      "sha256": "d12fac7bce2b8b951f807af00d315f9996f5d662a457881794c32b9877ad096c",
+      "sha256": "984db72719d56acf142c02f3bc35bf8e9cf5fc054247124b821032c14af3d6c3",
       "components": [
         {
           "path": "core/0141-transport-options.patch",
@@ -2322,7 +2322,7 @@
     },
     {
       "target": "core/0150-security-baseline.patch",
-      "sha256": "fb3df5da0e1c75872427be658cf5f7fd346c45b4ddb6a207840cd682fbc51bdf",
+      "sha256": "8e6ff4b6dd310eaf8231fa9ccdb1e29efd31c148384eab83cf0f817f2a08cebe",
       "components": [
         {
           "path": "core/0150-security-baseline.patch",
@@ -2364,7 +2364,7 @@
     },
     {
       "target": "core/0151-runtime-policy.patch",
-      "sha256": "eb0bd372772dac1fc95b331fda1580b423e449b6c825eb873d79734b16432f73",
+      "sha256": "db54a90da9927710d9ded6d88e33f8f80cd4df71925f4bd06fcccf7ed4bf842c",
       "components": [
         {
           "path": "core/0151-runtime-policy.patch",
@@ -2400,7 +2400,7 @@
     },
     {
       "target": "core/0152-tlsmirror.patch",
-      "sha256": "b1ced5e7741291d3c4f153edf3e950c4bc3ae1c9a8506baf50a76ef44fa7948b",
+      "sha256": "59be4d1f790c61e4088e9301d0cbf66201bf5e6f971cf6dd70455fc3360a03c1",
       "components": [
         {
           "path": "core/0152-tlsmirror.patch",
@@ -2443,7 +2443,7 @@
     },
     {
       "target": "core/0160-diagnostics.patch",
-      "sha256": "546e6afa79ef479e5527ce8d99f12a04de6c1ff4218e68270d93a019aa226145",
+      "sha256": "b9da8ffde45d2fa31254e256bad6f88c0f6c03866f749b3e53c756518cf8c99f",
       "components": [
         {
           "path": "core/0160-diagnostics.patch",
@@ -2500,7 +2500,7 @@
     },
     {
       "target": "flclash/0010-host.patch",
-      "sha256": "533f54c8b39d05eb8fbe92b65fadd0542a9406983dd4225bb0c88c7f5533bec0",
+      "sha256": "a573603dd7f7c7b5401abc0aedbb05b0056216e10a8652003e00615ab819f89b",
       "components": [
         {
           "path": "flclash/0010-host.patch",
@@ -2662,7 +2662,7 @@
     },
     {
       "target": "flclash/0020-startup-sequencing.patch",
-      "sha256": "058a09d8189089ef11ea0f9d46d470b083773b94e97b129949b61f91f55cff27",
+      "sha256": "ae9ebc9aaecc5c8ce15037c15440b53aecb24fa8ed94ec0591ca88c90b61fb23",
       "components": [
         {
           "path": "flclash/0020-startup-sequencing.patch",
@@ -2692,7 +2692,7 @@
     },
     {
       "target": "rainclash/0010-adapter-integration.patch",
-      "sha256": "dc746980a376ed564a2bfd92606889bf23975c936671c2f67b9312b4092f4149",
+      "sha256": "142f57802671537273e3a606326d36475f00acbf8ecdbf32434b5933f1516390",
       "components": [
         {
           "path": "rainclash/0010-adapter-integration.patch",
@@ -2815,7 +2815,7 @@
     },
     {
       "target": "rainclash/0020-connection-observability.patch",
-      "sha256": "a79eceb33ae15b22a067c09ab62c08c4ff073953f3e40479f78e79da3830cd09",
+      "sha256": "b32af6116fb16a84884110c583f104ca4968424c5e0792dd1d38365eff522e56",
       "components": [
         {
           "path": "rainclash/0020-connection-observability.patch",
@@ -2907,7 +2907,7 @@
     },
     {
       "target": "rainclash/0030-traffic-policy.patch",
-      "sha256": "75d84f487e843c11d21348c1ed3a454b5fdb5ce0692a35b853dcb3e43a750d63",
+      "sha256": "05ea78ce182e0d4645d0f25c5465f57f77183147ffbd249204e897faa744fbe9",
       "components": [
         {
           "path": "rainclash/0030-traffic-policy.patch",
@@ -2999,7 +2999,7 @@
     },
     {
       "target": "rainclash/0040-terminal-egress.patch",
-      "sha256": "abd4e897c3e0612cde319dcd407fbddb228288a0c34f3b9607c242f26dad4c25",
+      "sha256": "ffe1754af2003ebd4608d305d004f0d9044405eb7a55630efbefbc1586e8de13",
       "components": [
         {
           "path": "rainclash/0040-terminal-egress.patch",
@@ -3120,7 +3120,7 @@
     },
     {
       "target": "rainclash/0041-dns-lifecycle.patch",
-      "sha256": "b5cd5b5d1da636d2d7536523774bf20b11d0206a3d89e685e7a3e6e78d53ce0c",
+      "sha256": "037b264e498a0467d00b60038b8a8503dd7373612790268d38b73b2dc8ea60c6",
       "components": [
         {
           "path": "rainclash/0041-dns-lifecycle.patch",
@@ -3163,7 +3163,7 @@
     },
     {
       "target": "rainclash/0050-provider-health.patch",
-      "sha256": "edf74dcae348dd57cb83c0c5f38de99dc04820ef612eef9456e8e04cde291abe",
+      "sha256": "c14afb069534b65d1e25395fde0ffe0055c16ae0322b45136876db306aa1929c",
       "components": [
         {
           "path": "rainclash/0050-provider-health.patch",
@@ -3268,7 +3268,7 @@
     },
     {
       "target": "rainclash/0060-provider-fallback.patch",
-      "sha256": "fad906c65fbf23dd2623e02cb680448515b3b2b1b398fcf5f7270e1ab1791118",
+      "sha256": "d595b155f117fe1e3ce30fdacf1d9b603719f0f29c67479330d46d2388d4e510",
       "components": [
         {
           "path": "rainclash/0060-provider-fallback.patch",
@@ -3329,7 +3329,7 @@
     },
     {
       "target": "core/0073-xhttp-extensions.patch",
-      "sha256": "95fe813b9403796e55a97cc03dd80fc6979e23db2125cf586a46c967dec8f846",
+      "sha256": "7378d0d1f35e3c3ba79ead4d50d2489ee7fc12fbc647ef14f824bd11a2c741cc",
       "components": [
         {
           "path": "core/0073-xhttp-extensions.patch",
@@ -3408,7 +3408,7 @@
     },
     {
       "target": "rainclash/0080-product-config.patch",
-      "sha256": "a29c63e7c1e8b30625ed752db9d7d60def4673c1428b0193822dd20c8d9ded64",
+      "sha256": "617b973969a385b3215704b1f159ea0c028846125befd52c8f50974c18927329",
       "components": [
         {
           "path": "rainclash/0080-product-config.patch",

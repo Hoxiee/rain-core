@@ -3,7 +3,7 @@ QUIC MTU, TCP connect timeout, gRPC frames, Snell warning, graceful options and 
 Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
 
 diff --git a/adapter/outbound/hysteria2.go b/adapter/outbound/hysteria2.go
-index 4731611..a574f52 100644
+index 4731611f..a574f52c 100644
 --- a/adapter/outbound/hysteria2.go
 +++ b/adapter/outbound/hysteria2.go
 @@ -70,6 +70,7 @@ type Hysteria2Option struct {
@@ -29,7 +29,7 @@ index 4731611..a574f52 100644
  		SetBBRCongestion: func(quicConn *quic.Conn) {
 diff --git a/adapter/outbound/masque_mtu_test.go b/adapter/outbound/masque_mtu_test.go
 new file mode 100644
-index 0000000..cccc0b5
+index 00000000..cccc0b54
 --- /dev/null
 +++ b/adapter/outbound/masque_mtu_test.go
 @@ -0,0 +1,25 @@
@@ -59,7 +59,7 @@ index 0000000..cccc0b5
 +	}
 +}
 diff --git a/adapter/outbound/snell.go b/adapter/outbound/snell.go
-index ce5c58c..0974f4c 100644
+index 7452d0cd..297bd9e7 100644
 --- a/adapter/outbound/snell.go
 +++ b/adapter/outbound/snell.go
 @@ -9,6 +9,7 @@ import (
@@ -70,7 +70,7 @@ index ce5c58c..0974f4c 100644
  	"github.com/metacubex/mihomo/transport/jls"
  	"github.com/metacubex/mihomo/transport/restls"
  	"github.com/metacubex/mihomo/transport/shadowtls"
-@@ -277,6 +278,12 @@ func NewSnell(option SnellOption) (*Snell, error) {
+@@ -286,6 +287,12 @@ func NewSnell(option SnellOption) (*Snell, error) {
  		if err != nil {
  			return nil, fmt.Errorf("snell %s %w", addr, err)
  		}
@@ -85,7 +85,7 @@ index ce5c58c..0974f4c 100644
  	}
 diff --git a/adapter/outbound/snell_unsafe_raw_test.go b/adapter/outbound/snell_unsafe_raw_test.go
 new file mode 100644
-index 0000000..d3ab83f
+index 00000000..d3ab83f7
 --- /dev/null
 +++ b/adapter/outbound/snell_unsafe_raw_test.go
 @@ -0,0 +1,108 @@
@@ -198,10 +198,10 @@ index 0000000..d3ab83f
 +	}
 +}
 diff --git a/adapter/parser.go b/adapter/parser.go
-index 68bccdb..4a09450 100644
+index a414828f..c0d64648 100644
 --- a/adapter/parser.go
 +++ b/adapter/parser.go
-@@ -15,6 +20,30 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
+@@ -20,6 +20,30 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
  		return nil, fmt.Errorf("missing type")
  	}
  
@@ -234,7 +234,7 @@ index 68bccdb..4a09450 100644
  		DialerForAPI: opt.DialerForAPI,
 diff --git a/adapter/parser_fragment_test.go b/adapter/parser_fragment_test.go
 new file mode 100644
-index 0000000..045bccc
+index 00000000..045bccc3
 --- /dev/null
 +++ b/adapter/parser_fragment_test.go
 @@ -0,0 +1,64 @@
@@ -303,7 +303,7 @@ index 0000000..045bccc
 +	}
 +}
 diff --git a/config/config.go b/config/config.go
-index cc8c101..defd31e 100644
+index 8dca1737..63196e3c 100644
 --- a/config/config.go
 +++ b/config/config.go
 @@ -60,6 +60,7 @@ type General struct {
@@ -314,7 +314,7 @@ index cc8c101..defd31e 100644
  	FindProcessMode   process.FindProcessMode `json:"find-process-mode"`
  	Sniffing          bool                    `json:"sniffing"`
  	GlobalUA          string                  `json:"global-ua"`
-@@ -441,6 +451,7 @@ type RawConfig struct {
+@@ -452,6 +453,7 @@ type RawConfig struct {
  	GeodataLoader                 string                  `yaml:"geodata-loader" json:"geodata-loader"`
  	GeositeMatcher                string                  `yaml:"geosite-matcher" json:"geosite-matcher"`
  	TCPConcurrent                 bool                    `yaml:"tcp-concurrent" json:"tcp-concurrent"`
@@ -322,7 +322,7 @@ index cc8c101..defd31e 100644
  	FindProcessMode               process.FindProcessMode `yaml:"find-process-mode" json:"find-process-mode"`
  	GlobalClientFingerprint       string                  `yaml:"global-client-fingerprint" json:"global-client-fingerprint"`
  	GlobalUA                      string                  `yaml:"global-ua" json:"global-ua"`
-@@ -500,6 +511,7 @@ func DefaultRawConfig() *RawConfig {
+@@ -511,6 +513,7 @@ func DefaultRawConfig() *RawConfig {
  		Proxy:             []map[string]any{},
  		ProxyGroup:        []map[string]any{},
  		TCPConcurrent:     false,
@@ -330,7 +330,7 @@ index cc8c101..defd31e 100644
  		FindProcessMode:   process.FindProcessStrict,
  		GlobalUA:          "clash.meta/" + C.Version,
  		ETagSupport:       true,
-@@ -762,6 +775,14 @@ func parseGeneral(cfg *RawConfig) (*General, error) {
+@@ -774,6 +777,14 @@ func parseGeneral(cfg *RawConfig) (*General, error) {
  	if cfg.GlobalClientFingerprint != "" {
  		log.Errorln("The `global-client-fingerprint` configuration is removed, please set `client-fingerprint` directly on the proxy instead")
  	}
@@ -345,7 +345,7 @@ index cc8c101..defd31e 100644
  	return &General{
  		Inbound: Inbound{
  			Port:              cfg.Port,
-@@ -797,6 +818,7 @@ func parseGeneral(cfg *RawConfig) (*General, error) {
+@@ -809,6 +820,7 @@ func parseGeneral(cfg *RawConfig) (*General, error) {
  		GeodataLoader:     cfg.GeodataLoader,
  		GeositeMatcher:    cfg.GeositeMatcher,
  		TCPConcurrent:     cfg.TCPConcurrent,
@@ -355,7 +355,7 @@ index cc8c101..defd31e 100644
  		ETagSupport:       cfg.ETagSupport,
 diff --git a/config/tcp_connect_timeout_test.go b/config/tcp_connect_timeout_test.go
 new file mode 100644
-index 0000000..3057379
+index 00000000..30573797
 --- /dev/null
 +++ b/config/tcp_connect_timeout_test.go
 @@ -0,0 +1,34 @@
@@ -394,7 +394,7 @@ index 0000000..3057379
 +	}
 +}
 diff --git a/hub/executor/executor.go b/hub/executor/executor.go
-index 796face..a3dbe3c 100644
+index 874503e2..58c37ddb 100644
 --- a/hub/executor/executor.go
 +++ b/hub/executor/executor.go
 @@ -171,6 +171,7 @@ func GetGeneral() *config.General {
@@ -405,7 +405,7 @@ index 796face..a3dbe3c 100644
  		FindProcessMode:   tunnel.FindProcessMode(),
  		Sniffing:          tunnel.IsSniffing(),
  		GlobalUA:          mihomoHttp.UA(),
-@@ -396,6 +401,7 @@ func updateGeneral(general *config.General, logging bool) {
+@@ -401,6 +402,7 @@ func updateGeneral(general *config.General, logging bool) {
  	resolver.DisableIPv6 = !general.IPv6
  
  	dialer.SetTcpConcurrent(general.TCPConcurrent)
@@ -414,7 +414,7 @@ index 796face..a3dbe3c 100644
  		log.Infoln("Use tcp concurrent")
  	}
 diff --git a/listener/parse.go b/listener/parse.go
-index a446c97..fe7cf33 100644
+index a446c971..fe7cf33d 100644
 --- a/listener/parse.go
 +++ b/listener/parse.go
 @@ -6,6 +6,7 @@ import (
@@ -441,7 +441,7 @@ index a446c97..fe7cf33 100644
  		err = decoder.Decode(mapping, vmessOption)
 diff --git a/listener/snell_unsafe_raw_test.go b/listener/snell_unsafe_raw_test.go
 new file mode 100644
-index 0000000..1290018
+index 00000000..1290018d
 --- /dev/null
 +++ b/listener/snell_unsafe_raw_test.go
 @@ -0,0 +1,77 @@
@@ -523,7 +523,7 @@ index 0000000..1290018
 +	}
 +}
 diff --git a/transport/gun/gun.go b/transport/gun/gun.go
-index 39bf21f..586b9b0 100644
+index 39bf21f1..586b9b08 100644
 --- a/transport/gun/gun.go
 +++ b/transport/gun/gun.go
 @@ -9,6 +9,7 @@ import (
@@ -598,7 +598,7 @@ index 39bf21f..586b9b0 100644
  func (g *Conn) Write(b []byte) (n int, err error) {
 diff --git a/transport/gun/gun_test.go b/transport/gun/gun_test.go
 new file mode 100644
-index 0000000..11d362f
+index 00000000..11d362f0
 --- /dev/null
 +++ b/transport/gun/gun_test.go
 @@ -0,0 +1,90 @@
@@ -694,7 +694,7 @@ index 0000000..11d362f
 +}
 diff --git a/tunnel/tcp_connect_timeout.go b/tunnel/tcp_connect_timeout.go
 new file mode 100644
-index 0000000..305c18e
+index 00000000..305c18ec
 --- /dev/null
 +++ b/tunnel/tcp_connect_timeout.go
 @@ -0,0 +1,54 @@
@@ -754,7 +754,7 @@ index 0000000..305c18e
 +}
 diff --git a/tunnel/tcp_connect_timeout_test.go b/tunnel/tcp_connect_timeout_test.go
 new file mode 100644
-index 0000000..b1142aa
+index 00000000..b1142aa4
 --- /dev/null
 +++ b/tunnel/tcp_connect_timeout_test.go
 @@ -0,0 +1,31 @@
@@ -790,10 +790,10 @@ index 0000000..b1142aa
 +	}
 +}
 diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
-index 86dbc14..be897aa 100644
+index 9821fe56..995dbd53 100644
 --- a/tunnel/tunnel.go
 +++ b/tunnel/tunnel.go
-@@ -571,7 +571,7 @@ func handleTCPConn(connCtx C.ConnContext) {
+@@ -578,7 +578,7 @@ func handleTCPConn(connCtx C.ConnContext) {
  	var peekBytes []byte
  	var peekLen int
  

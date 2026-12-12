@@ -3,7 +3,7 @@ Geo digest, listener plumbing, controller log, ML-KEM, REALITY password, ping co
 Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
 
 diff --git a/adapter/adapter.go b/adapter/adapter.go
-index 9cd4fa0..454d249 100644
+index 53a14ae..454d249 100644
 --- a/adapter/adapter.go
 +++ b/adapter/adapter.go
 @@ -14,6 +14,7 @@ import (
@@ -14,7 +14,7 @@ index 9cd4fa0..454d249 100644
  	C "github.com/metacubex/mihomo/constant"
  	"github.com/metacubex/mihomo/log"
  
-@@ -123,7 +164,12 @@ func (p *Proxy) LastDelayForTestUrl(url string) (delay uint16) {
+@@ -163,7 +164,12 @@ func (p *Proxy) LastDelayForTestUrl(url string) (delay uint16) {
  
  	if state, ok := p.extra.Load(url); ok {
  		alive = state.alive.Load()
@@ -28,7 +28,7 @@ index 9cd4fa0..454d249 100644
  	}
  
  	if !alive || history.Delay == 0 {
-@@ -165,6 +211,7 @@ func (p *Proxy) MarshalJSON() ([]byte, error) {
+@@ -205,6 +211,7 @@ func (p *Proxy) MarshalJSON() ([]byte, error) {
  // implements C.Proxy
  func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (t uint16, err error) {
  	var satisfied bool
@@ -36,7 +36,7 @@ index 9cd4fa0..454d249 100644
  
  	defer func() {
  		if UrlTestHook != nil {
-@@ -172,6 +219,11 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
+@@ -212,6 +219,11 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
  		}
  
  		alive := err == nil
@@ -48,7 +48,7 @@ index 9cd4fa0..454d249 100644
  		record := C.DelayHistory{Time: time.Now()}
  		if alive {
  			record.Delay = t
-@@ -183,9 +235,13 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
+@@ -223,9 +235,13 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
  			p.history.Pop()
  		}
  
@@ -63,7 +63,7 @@ index 9cd4fa0..454d249 100644
  				alive:   atomic.NewBool(true),
  			}
  		})
-@@ -195,12 +251,14 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
+@@ -235,12 +251,14 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
  			alive = false
  		}
  
@@ -81,7 +81,7 @@ index 9cd4fa0..454d249 100644
  	}()
  
  	unifiedDelay := UnifiedDelay.Load()
-@@ -230,26 +288,7 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
+@@ -270,26 +288,7 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
  		return
  	}
  
@@ -109,7 +109,7 @@ index 9cd4fa0..454d249 100644
  	defer client.CloseIdleConnections()
  
  	resp, err := client.Do(req)
-@@ -284,6 +323,14 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
+@@ -324,6 +323,14 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
  		// that completed in under a millisecond as 1 ms
  		t = 1
  	}
@@ -200,10 +200,10 @@ index 0000000..51b225b
 +	}
 +}
 diff --git a/adapter/outbound/wireguard.go b/adapter/outbound/wireguard.go
-index 54a671e..08355ff 100644
+index 9276c1b..08355ff 100644
 --- a/adapter/outbound/wireguard.go
 +++ b/adapter/outbound/wireguard.go
-@@ -580,7 +583,7 @@ func (w *WireGuard) init0(ctx context.Context) (err error) {
+@@ -583,7 +583,7 @@ func (w *WireGuard) init0(ctx context.Context) (err error) {
  	}()
  
  	if debug.Enabled {
@@ -646,7 +646,7 @@ index 0000000..206200e
 +	return nil
 +}
 diff --git a/adapter/provider/healthcheck.go b/adapter/provider/healthcheck.go
-index 822a00d..f235a0f 100644
+index b3436a4..f235a0f 100644
 --- a/adapter/provider/healthcheck.go
 +++ b/adapter/provider/healthcheck.go
 @@ -2,6 +2,7 @@ package provider
@@ -665,7 +665,7 @@ index 822a00d..f235a0f 100644
  	C "github.com/metacubex/mihomo/constant"
  	"github.com/metacubex/mihomo/log"
  
-@@ -120,12 +209,24 @@ func (hc *HealthCheck) touch() {
+@@ -207,12 +209,24 @@ func (hc *HealthCheck) touch() {
  	hc.lastTouch.Store(time.Now())
  }
  
@@ -692,7 +692,7 @@ index 822a00d..f235a0f 100644
  		id := utils.NewUUIDV4().String()
  		log.Debugln("Start New Health Checking {%s}", id)
  		b := new(errgroup.Group)
-@@ -133,15 +234,18 @@ func (hc *HealthCheck) check() {
+@@ -220,15 +234,18 @@ func (hc *HealthCheck) check() {
  
  		// execute default health check
  		option := &extraOption{filters: nil, expectedStatus: hc.expectedStatus}
@@ -714,7 +714,7 @@ index 822a00d..f235a0f 100644
  		log.Debugln("Finish A Health Checking {%s}", id)
  		return struct{}{}, nil
  	})
-@@ -154,21 +258,13 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
+@@ -241,21 +258,13 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
  		return
  	}
  
@@ -741,7 +741,7 @@ index 822a00d..f235a0f 100644
  		// skip proxies that do not require health check
  		if filterReg != nil {
  			if match, _ := filterReg.MatchString(proxy.Name()); !match {
-@@ -178,7 +274,7 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
+@@ -265,7 +274,7 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
  
  		p := proxy
  		b.Go(func() error {
@@ -750,7 +750,7 @@ index 822a00d..f235a0f 100644
  			defer cancel()
  			log.Debugln("Health Checking, proxy: %s, url: %s, id: {%s}", p.Name(), url, uid)
  			_, _ = p.URLTest(ctx, url, expectedStatus)
-@@ -188,8 +284,207 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
+@@ -275,8 +284,207 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
  	}
  }
  
@@ -2348,22 +2348,10 @@ index 08f9f9e..6301173 100644
  
  		// When the hybrid handshake is wanted (forced, or learned because the
 diff --git a/component/tls/utls.go b/component/tls/utls.go
-index e4b87e1..a0d2fdc 100644
+index c507eab..4c62d31 100644
 --- a/component/tls/utls.go
 +++ b/component/tls/utls.go
-@@ -64,9 +64,10 @@ func GetFingerprint(clientFingerprint string) (UClientHelloID, bool) {
- 
- var randomFingerprint = once.OnceValue(func() UClientHelloID {
- 	chooser, _ := weightedrand.NewChooser(
-+		// Only fingerprints that send X25519MLKEM768: Xray's REALITY servers
-+		// turn away a hello without it, and "ios" (iOS 14) has none.
- 		weightedrand.NewChoice("chrome", 6),
- 		weightedrand.NewChoice("safari", 3),
--		weightedrand.NewChoice("ios", 2),
- 		weightedrand.NewChoice("firefox", 1),
- 	)
- 	initClient := chooser.Pick()
-@@ -115,16 +116,58 @@ var fingerprints = map[string]UClientHelloID{
+@@ -114,18 +114,58 @@ var fingerprints = map[string]UClientHelloID{
  	"randomized":                 utls.HelloRandomized,
  }
  
@@ -2381,8 +2369,8 @@ index e4b87e1..a0d2fdc 100644
  	weights := utls.DefaultWeights
  	weights.TLSVersMax_Set_VersionTLS13 = 1
  	weights.FirstKeyShare_Set_CurveP256 = 0
-+	weights.CurveIDs_Append_X25519 = 1
-+	weights.KeyShare_Append_RandomGroups = 1
+ 	weights.CurveIDs_Append_X25519 = 1
+ 	weights.KeyShare_Append_RandomGroups = 1
 +	return weights
 +}()
 +
@@ -2526,10 +2514,10 @@ index 02096ab..a6853ca 100644
  	geoUpdateMutex  sync.Mutex
  	geoUpdateCancel context.CancelFunc
 diff --git a/component/updater/update_geo.go b/component/updater/update_geo.go
-index 2298338..717ccb5 100644
+index 6c0638a..5b5323e 100644
 --- a/component/updater/update_geo.go
 +++ b/component/updater/update_geo.go
-@@ -49,6 +50,11 @@ func UpdateMMDB() (err error) {
+@@ -50,6 +50,11 @@ func UpdateMMDB() (err error) {
  	var skipped bool
  	defer func() { sendGeoUpdateStatus("MMDB", false, skipped, err) }()
  
@@ -2541,7 +2529,7 @@ index 2298338..717ccb5 100644
  	vehicle := resource.NewHTTPVehicle(geodata.MmdbUrl(), C.Path.MMDB(), "", nil, defaultHttpTimeout, 0)
  	var oldHash utils.HashType
  	if buf, err := os.ReadFile(vehicle.Path()); err == nil {
-@@ -86,6 +92,11 @@ func UpdateASN() (err error) {
+@@ -85,6 +90,11 @@ func UpdateASN() (err error) {
  	var skipped bool
  	defer func() { sendGeoUpdateStatus("ASN", false, skipped, err) }()
  
@@ -2553,7 +2541,7 @@ index 2298338..717ccb5 100644
  	vehicle := resource.NewHTTPVehicle(geodata.ASNUrl(), C.Path.ASN(), "", nil, defaultHttpTimeout, 0)
  	var oldHash utils.HashType
  	if buf, err := os.ReadFile(vehicle.Path()); err == nil {
-@@ -123,6 +134,11 @@ func UpdateGeoIp() (err error) {
+@@ -120,6 +130,11 @@ func UpdateGeoIp() (err error) {
  	var skipped bool
  	defer func() { sendGeoUpdateStatus("GEOIP", false, skipped, err) }()
  
@@ -2565,7 +2553,7 @@ index 2298338..717ccb5 100644
  	geoLoader, err := geodata.GetGeoDataLoader("standard")
  
  	vehicle := resource.NewHTTPVehicle(geodata.GeoIpUrl(), C.Path.GeoIP(), "", nil, defaultHttpTimeout, 0)
-@@ -159,6 +175,11 @@ func UpdateGeoSite() (err error) {
+@@ -156,6 +171,11 @@ func UpdateGeoSite() (err error) {
  	var skipped bool
  	defer func() { sendGeoUpdateStatus("GEOSITE", false, skipped, err) }()
  
@@ -2578,7 +2566,7 @@ index 2298338..717ccb5 100644
  
  	vehicle := resource.NewHTTPVehicle(geodata.GeoSiteUrl(), C.Path.GeoSite(), "", nil, defaultHttpTimeout, 0)
 diff --git a/config/config.go b/config/config.go
-index d44ef7c..659b170 100644
+index ec0c254..8a3d376 100644
 --- a/config/config.go
 +++ b/config/config.go
 @@ -23,6 +23,7 @@ import (
@@ -2589,7 +2577,7 @@ index d44ef7c..659b170 100644
  	"github.com/metacubex/mihomo/component/process"
  	"github.com/metacubex/mihomo/component/resolver"
  	"github.com/metacubex/mihomo/component/sniffer"
-@@ -217,6 +218,8 @@ type Config struct {
+@@ -218,6 +219,8 @@ type Config struct {
  	Tunnels       []LC.Tunnel
  	Sniffer       *sniffer.Config
  	TLS           *TLS
@@ -2598,7 +2586,7 @@ index d44ef7c..659b170 100644
  }
  
  type RawCors struct {
-@@ -688,12 +691,14 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
+@@ -690,12 +693,14 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
  	}
  	config.TLS = tlsCfg
  
@@ -2614,7 +2602,7 @@ index d44ef7c..659b170 100644
  
  	listeners, err := parseListeners(rawCfg)
  	if err != nil {
-@@ -899,7 +904,11 @@ func parseTLS(cfg *RawConfig) (*TLS, error) {
+@@ -901,7 +906,11 @@ func parseTLS(cfg *RawConfig) (*TLS, error) {
  	}, nil
  }
  
@@ -2627,7 +2615,7 @@ index d44ef7c..659b170 100644
  	proxies = make(map[string]C.Proxy)
  	providersMap = make(map[string]P.ProxyProvider)
  	proxiesConfig := cfg.Proxy
-@@ -947,6 +956,15 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
+@@ -949,6 +958,15 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
  		proxyList = append(proxyList, groupName)
  	}
  
@@ -2643,7 +2631,7 @@ index d44ef7c..659b170 100644
  	// check if any loop exists and sort the ProxyGroups
  	if err := proxyGroupsDagSort(groupsConfig); err != nil {
  		return nil, nil, err
-@@ -972,6 +990,12 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
+@@ -974,6 +992,12 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
  	slices.Sort(AllProviders)
  
  	// parse proxy group
@@ -2656,7 +2644,7 @@ index d44ef7c..659b170 100644
  	for idx, mapping := range groupsConfig {
  		group, err := outboundgroup.ParseProxyGroup(mapping, proxies, providersMap, AllProxies, AllProviders)
  		if err != nil {
-@@ -983,9 +1007,23 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
+@@ -985,9 +1009,23 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
  			return nil, nil, fmt.Errorf("proxy group %s: the duplicate name", groupName)
  		}
  
@@ -2786,7 +2774,7 @@ index 0000000..d039b2d
 +	assert.ErrorContains(t, err, "http-method")
 +}
 diff --git a/hub/executor/executor.go b/hub/executor/executor.go
-index 20855fb..4d7554d 100644
+index 20c25f2..d7105f5 100644
 --- a/hub/executor/executor.go
 +++ b/hub/executor/executor.go
 @@ -21,6 +21,7 @@ import (
@@ -2807,7 +2795,7 @@ index 20855fb..4d7554d 100644
  	updateRules(cfg.Rules, cfg.SubRules, cfg.RuleProviders)
  	updateSniffer(cfg.Sniffer)
 diff --git a/listener/sing_tun/server.go b/listener/sing_tun/server.go
-index 3373a46..9b5d5c4 100644
+index 225be8b..0ebd1f1 100644
 --- a/listener/sing_tun/server.go
 +++ b/listener/sing_tun/server.go
 @@ -38,6 +38,7 @@ import (
@@ -2818,7 +2806,7 @@ index 3373a46..9b5d5c4 100644
  
  type Listener struct {
  	closed  bool
-@@ -503,7 +504,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
+@@ -504,7 +505,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
  	}
  	l.tunIf = tunIf
  

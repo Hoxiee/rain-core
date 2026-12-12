@@ -3,7 +3,7 @@ Adaptive X25519MLKEM768 policy, per-server memo outcomes and first-hello choice
 Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
 
 diff --git a/component/tls/reality.go b/component/tls/reality.go
-index ff6a0a3..08f9f9e 100644
+index 2e261f11..08f9f9e4 100644
 --- a/component/tls/reality.go
 +++ b/component/tls/reality.go
 @@ -1,26 +1,28 @@
@@ -305,7 +305,7 @@ index ff6a0a3..08f9f9e 100644
  		}
  		uConfig := &utls.Config{
  			Time:                   ntp.Now,
-@@ -116,6 +394,7 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
+@@ -145,6 +394,7 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
  		//log.Debugln("REALITY uConn.AuthKey: %v", authKey)
  
  		err = uConn.HandshakeContext(ctx)
@@ -315,7 +315,7 @@ index ff6a0a3..08f9f9e 100644
  		}
 diff --git a/component/tls/reality_mlkem_memo_test.go b/component/tls/reality_mlkem_memo_test.go
 new file mode 100644
-index 0000000..f9c119f
+index 00000000..f9c119fa
 --- /dev/null
 +++ b/component/tls/reality_mlkem_memo_test.go
 @@ -0,0 +1,86 @@
@@ -407,7 +407,7 @@ index 0000000..f9c119f
 +}
 diff --git a/component/tls/reality_mlkem_outcome_test.go b/component/tls/reality_mlkem_outcome_test.go
 new file mode 100644
-index 0000000..133f3ec
+index 00000000..133f3ecf
 --- /dev/null
 +++ b/component/tls/reality_mlkem_outcome_test.go
 @@ -0,0 +1,572 @@

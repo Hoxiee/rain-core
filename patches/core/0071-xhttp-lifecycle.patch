@@ -4,7 +4,7 @@ Source: consolidated from the historical rain-core series (GPL-3.0); per-compone
 
 diff --git a/transport/xhttp/admission_budget.go b/transport/xhttp/admission_budget.go
 new file mode 100644
-index 0000000..4b13d04
+index 00000000..4b13d04d
 --- /dev/null
 +++ b/transport/xhttp/admission_budget.go
 @@ -0,0 +1,113 @@
@@ -123,7 +123,7 @@ index 0000000..4b13d04
 +}
 diff --git a/transport/xhttp/admission_budget_test.go b/transport/xhttp/admission_budget_test.go
 new file mode 100644
-index 0000000..0c56510
+index 00000000..0c565109
 --- /dev/null
 +++ b/transport/xhttp/admission_budget_test.go
 @@ -0,0 +1,552 @@
@@ -680,7 +680,7 @@ index 0000000..0c56510
 +	}
 +}
 diff --git a/transport/xhttp/client.go b/transport/xhttp/client.go
-index d34f64c..20e4c07 100644
+index 7b8f7ab4..2302b804 100644
 --- a/transport/xhttp/client.go
 +++ b/transport/xhttp/client.go
 @@ -8,8 +8,10 @@ import (
@@ -694,7 +694,7 @@ index d34f64c..20e4c07 100644
  	"time"
  
  	"github.com/metacubex/mihomo/common/contextutils"
-@@ -115,44 +268,107 @@ func (c *PacketUpWriter) write(b []byte) (int, error) {
+@@ -266,44 +268,107 @@ func (c *PacketUpWriter) newRequest(b []byte) (*http.Request, error) {
  
  	req, err := http.NewRequestWithContext(c.ctx, c.cfg.GetNormalizedUplinkHTTPMethod(), u.String(), nil)
  	if err != nil {
@@ -817,8 +817,8 @@ index d34f64c..20e4c07 100644
 +	}
  }
  
- func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFunc, alpn []string, keepAlivePeriod time.Duration) http.RoundTripper {
-@@ -352,7 +568,7 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
+ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFunc, alpn []string, keepAlivePeriod time.Duration, h2MaxReceiveBufferPerStream int) http.RoundTripper {
+@@ -504,7 +569,7 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
  	}
  	pr, pw := io.Pipe()
  
@@ -827,7 +827,7 @@ index d34f64c..20e4c07 100644
  
  	// Use gotConn to detect when TCP connection is established, so we can
  	// return the conn immediately without waiting for the HTTP response.
-@@ -365,8 +581,11 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
+@@ -517,8 +582,11 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
  	stop := contextutils.AfterFunc(ctx, reqCancel) // temporarily connect ctx with reqCtx when dialing
  	defer stop()                                   // disconnect ctx with reqCtx after dialing
  
@@ -839,7 +839,7 @@ index d34f64c..20e4c07 100644
  		GotConn: func(info httptrace.GotConnInfo) {
  			select {
  			case gotConn <- true:
-@@ -398,13 +617,16 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
+@@ -550,13 +618,16 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
  	go func() {
  		resp, err := transport.RoundTrip(req)
  		if err != nil {
@@ -857,7 +857,7 @@ index d34f64c..20e4c07 100644
  			return
  		}
  		wrc.Set(resp.Body)
-@@ -455,7 +677,7 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
+@@ -607,7 +678,7 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
  	}
  	pr, pw := io.Pipe()
  
@@ -866,7 +866,7 @@ index d34f64c..20e4c07 100644
  
  	sessionID := c.generateSessionID()
  
-@@ -497,8 +719,11 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
+@@ -649,8 +720,11 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
  	}
  	downloadReq.Host = downloadCfg.Host
  
@@ -879,7 +879,7 @@ index d34f64c..20e4c07 100644
  		c.cfg.GetNormalizedUplinkHTTPMethod(),
  		streamURL.String(),
  		pr,
-@@ -552,11 +777,15 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
+@@ -704,11 +778,15 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
  	go func() {
  		resp, err := uploadTransport.RoundTrip(uploadReq)
  		if err != nil {
@@ -896,7 +896,7 @@ index d34f64c..20e4c07 100644
  
  		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
  			_ = pw.CloseWithError(fmt.Errorf("xhttp stream-up upload bad status: %s", resp.Status))
-@@ -592,19 +821,7 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
+@@ -744,19 +822,7 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
  		Path:   downloadCfg.NormalizedPath(),
  	}
  
@@ -917,7 +917,7 @@ index d34f64c..20e4c07 100644
  
  	// Async download: avoid blocking on CDN response header buffering
  	gotConn := make(chan bool, 1)
-@@ -669,6 +886,7 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
+@@ -821,6 +887,7 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
  		return nil, err
  	}
  
@@ -926,7 +926,7 @@ index d34f64c..20e4c07 100644
  	conn.onClose = func() {
  		// uploadTransport already closed by writer
 diff --git a/transport/xhttp/conn.go b/transport/xhttp/conn.go
-index f7f2acc..d2034e9 100644
+index f7f2acc2..d2034e93 100644
 --- a/transport/xhttp/conn.go
 +++ b/transport/xhttp/conn.go
 @@ -3,56 +3,222 @@ package xhttp
@@ -1181,7 +1181,7 @@ index f7f2acc..d2034e9 100644
  }
 diff --git a/transport/xhttp/conn_test.go b/transport/xhttp/conn_test.go
 new file mode 100644
-index 0000000..3c280b4
+index 00000000..3c280b43
 --- /dev/null
 +++ b/transport/xhttp/conn_test.go
 @@ -0,0 +1,92 @@
@@ -1279,7 +1279,7 @@ index 0000000..3c280b4
 +}
 diff --git a/transport/xhttp/hardening_test.go b/transport/xhttp/hardening_test.go
 new file mode 100644
-index 0000000..8d5df0a
+index 00000000..4a40bda3
 --- /dev/null
 +++ b/transport/xhttp/hardening_test.go
 @@ -0,0 +1,212 @@
@@ -1435,7 +1435,7 @@ index 0000000..8d5df0a
 +				return NewTransport(func(ctx context.Context) (net.Conn, error) {
 +					var d net.Dialer
 +					return d.DialContext(ctx, "tcp", ln.Addr().String())
-+				}, func(_ context.Context, c net.Conn, _ bool) (net.Conn, error) { return c, nil }, nil, nil, 0)
++				}, func(_ context.Context, c net.Conn, _ bool) (net.Conn, error) { return c, nil }, nil, nil, 0, 0)
 +			}, nil, false)
 +			require.NoError(t, err)
 +			defer client.Close()
@@ -1497,7 +1497,7 @@ index 0000000..8d5df0a
 +}
 diff --git a/transport/xhttp/padding_lifecycle_test.go b/transport/xhttp/padding_lifecycle_test.go
 new file mode 100644
-index 0000000..b6334b6
+index 00000000..b6334b6c
 --- /dev/null
 +++ b/transport/xhttp/padding_lifecycle_test.go
 @@ -0,0 +1,32 @@
@@ -1535,7 +1535,7 @@ index 0000000..b6334b6
 +}
 diff --git a/transport/xhttp/queue_close_test.go b/transport/xhttp/queue_close_test.go
 new file mode 100644
-index 0000000..898a42d
+index 00000000..898a42da
 --- /dev/null
 +++ b/transport/xhttp/queue_close_test.go
 @@ -0,0 +1,56 @@
@@ -1596,7 +1596,7 @@ index 0000000..898a42d
 +	require.Nil(t, q.buf)
 +}
 diff --git a/transport/xhttp/reuse.go b/transport/xhttp/reuse.go
-index 624ea72..5dc28cd 100644
+index db1a5495..da4bb959 100644
 --- a/transport/xhttp/reuse.go
 +++ b/transport/xhttp/reuse.go
 @@ -1,6 +1,7 @@
@@ -1633,7 +1633,7 @@ index 624ea72..5dc28cd 100644
  	for _, entry := range m.entries {
  		entry.close()
  	}
-@@ -196,6 +202,9 @@ func (m *ReuseManager) GetTransport() http.RoundTripper {
+@@ -199,6 +205,9 @@ func (m *ReuseManager) GetTransport() http.RoundTripper {
  	m.mu.Lock()
  	defer m.mu.Unlock()
  
@@ -1643,7 +1643,7 @@ index 624ea72..5dc28cd 100644
  	m.cleanupLocked(now)
  
  	var entry *reuseEntry
-@@ -220,3 +229,11 @@ func (m *ReuseManager) GetTransport() http.RoundTripper {
+@@ -223,3 +232,11 @@ func (m *ReuseManager) GetTransport() http.RoundTripper {
  
  	return &ReuseTransport{entry: entry}
  }
@@ -1657,7 +1657,7 @@ index 624ea72..5dc28cd 100644
 +func (closedReuseTransport) Close() error { return nil }
 diff --git a/transport/xhttp/reuse_close_test.go b/transport/xhttp/reuse_close_test.go
 new file mode 100644
-index 0000000..c5453ca
+index 00000000..c5453ca2
 --- /dev/null
 +++ b/transport/xhttp/reuse_close_test.go
 @@ -0,0 +1,69 @@
@@ -1731,7 +1731,7 @@ index 0000000..c5453ca
 +	}
 +}
 diff --git a/transport/xhttp/server.go b/transport/xhttp/server.go
-index d56ae98..1c33ddf 100644
+index 6c5303a6..1c33ddfd 100644
 --- a/transport/xhttp/server.go
 +++ b/transport/xhttp/server.go
 @@ -3,6 +3,7 @@ package xhttp
@@ -2193,7 +2193,7 @@ index d56ae98..1c33ddf 100644
 +}
 diff --git a/transport/xhttp/server_abort_test.go b/transport/xhttp/server_abort_test.go
 new file mode 100644
-index 0000000..803deaf
+index 00000000..803deaf2
 --- /dev/null
 +++ b/transport/xhttp/server_abort_test.go
 @@ -0,0 +1,55 @@
@@ -2254,7 +2254,7 @@ index 0000000..803deaf
 +}
 diff --git a/transport/xhttp/session_admission_test.go b/transport/xhttp/session_admission_test.go
 new file mode 100644
-index 0000000..639ffc9
+index 00000000..639ffc97
 --- /dev/null
 +++ b/transport/xhttp/session_admission_test.go
 @@ -0,0 +1,70 @@
@@ -2330,7 +2330,7 @@ index 0000000..639ffc9
 +}
 diff --git a/transport/xhttp/stream_request.go b/transport/xhttp/stream_request.go
 new file mode 100644
-index 0000000..205c4b3
+index 00000000..205c4b3d
 --- /dev/null
 +++ b/transport/xhttp/stream_request.go
 @@ -0,0 +1,47 @@
@@ -2383,7 +2383,7 @@ index 0000000..205c4b3
 +}
 diff --git a/transport/xhttp/stream_request_test.go b/transport/xhttp/stream_request_test.go
 new file mode 100644
-index 0000000..d93e1b0
+index 00000000..d93e1b09
 --- /dev/null
 +++ b/transport/xhttp/stream_request_test.go
 @@ -0,0 +1,100 @@
@@ -2488,7 +2488,7 @@ index 0000000..d93e1b0
 +	return nil
 +}
 diff --git a/transport/xhttp/upload_queue.go b/transport/xhttp/upload_queue.go
-index b7bff43..7854b6e 100644
+index b7bff432..7854b6ec 100644
 --- a/transport/xhttp/upload_queue.go
 +++ b/transport/xhttp/upload_queue.go
 @@ -1,6 +1,7 @@
@@ -2771,7 +2771,7 @@ index b7bff43..7854b6e 100644
 -	return err
  }
 diff --git a/transport/xhttp/upload_queue_test.go b/transport/xhttp/upload_queue_test.go
-index 2f4882c..504653b 100644
+index 2f4882c7..504653bb 100644
 --- a/transport/xhttp/upload_queue_test.go
 +++ b/transport/xhttp/upload_queue_test.go
 @@ -1,10 +1,13 @@
