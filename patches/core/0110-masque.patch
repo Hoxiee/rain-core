@@ -897,10 +897,10 @@ index 00000000..3848aac8
 +	<-done
 +}
 diff --git a/transport/masque/client_h2.go b/transport/masque/client_h2.go
-index fc72d9d4..798e0914 100644
+index fc72d9d4..051c3443 100644
 --- a/transport/masque/client_h2.go
 +++ b/transport/masque/client_h2.go
-@@ -28,7 +28,7 @@ const (
+@@ -28,16 +28,24 @@ const (
  	ipv6HeaderLen = 40
  )
  
@@ -909,7 +909,13 @@ index fc72d9d4..798e0914 100644
  	additionalHeaders := http.Header{
  		"User-Agent": []string{""},
  	}
-@@ -38,6 +38,11 @@ func ConnectTunnelH2(ctx context.Context, h2Transport *http.Transport, connectUr
+-	template := uritemplate.MustNew(connectUri)
++	template, err := uritemplate.New(connectUri)
++	if err != nil {
++		return nil, nil, fmt.Errorf("connect-ip: invalid URI template: %w", err)
++	}
+ 
+ 	h2Headers := additionalHeaders.Clone()
  	h2Headers.Set("cf-connect-proto", "cf-connect-ip")
  	// TODO: support PQC
  	h2Headers.Set("pq-enabled", "false")
@@ -921,7 +927,7 @@ index fc72d9d4..798e0914 100644
  
  	cc, err := h2Transport.NewClientConn(ctx, "https", ":0")
  	if err != nil {
-@@ -176,8 +181,8 @@ func (c *h2IpConn) handleIncomingProxiedPacket(data []byte) error {
+@@ -176,8 +184,8 @@ func (c *h2IpConn) handleIncomingProxiedPacket(data []byte) error {
  	default:
  		return fmt.Errorf("connect-ip: unknown IP versions: %d", v)
  	case 4:
@@ -932,7 +938,7 @@ index fc72d9d4..798e0914 100644
  		}
  	case 6:
  		if len(data) < ipv6HeaderLen {
-@@ -216,16 +221,17 @@ func (c *h2IpConn) composeDatagram(b []byte) ([]byte, error) {
+@@ -216,16 +224,17 @@ func (c *h2IpConn) composeDatagram(b []byte) ([]byte, error) {
  	default:
  		return nil, fmt.Errorf("connect-ip: unknown IP versions: %d", v)
  	case 4:
@@ -954,7 +960,7 @@ index fc72d9d4..798e0914 100644
  	case 6:
  		if len(b) < ipv6HeaderLen {
  			return nil, fmt.Errorf("connect-ip: IPv6 packet too short")
-@@ -252,7 +258,22 @@ func (c *h2IpConn) Close() error {
+@@ -252,7 +261,22 @@ func (c *h2IpConn) Close() error {
  
  func ipVersion(b []byte) uint8 { return b[0] >> 4 }
  
@@ -1737,7 +1743,7 @@ index 00000000..2d2e438f
 +	return genericH2DatagramPayload(packet), nil
 +}
 diff --git a/transport/masque/masque.go b/transport/masque/masque.go
-index a95f4dd0..87f2d563 100644
+index a95f4dd0..32282bed 100644
 --- a/transport/masque/masque.go
 +++ b/transport/masque/masque.go
 @@ -9,19 +9,24 @@ import (
@@ -1863,7 +1869,12 @@ index a95f4dd0..87f2d563 100644
  	tr := &http3.Transport{
  		EnableDatagrams: true,
  		AdditionalSettings: map[uint64]uint64{
-@@ -124,9 +208,14 @@ func ConnectTunnel(ctx context.Context, quicConn *quic.Conn, connectUri string)
+@@ -119,14 +203,22 @@ func ConnectTunnel(ctx context.Context, quicConn *quic.Conn, connectUri string)
+ 		DisableCompression: true,
+ 	}
+ 
+-	hconn := tr.NewClientConn(quicConn)
+-
  	additionalHeaders := http.Header{
  		"User-Agent": []string{""},
  	}
@@ -1873,13 +1884,19 @@ index a95f4dd0..87f2d563 100644
 +		}
 +	}
  
- 	template := uritemplate.MustNew(connectUri)
+-	template := uritemplate.MustNew(connectUri)
 -	ipConn, rsp, err := dialEx(ctx, hconn, template, "cf-connect-ip", additionalHeaders, true)
++	template, err := uritemplate.New(connectUri)
++	if err != nil {
++		_ = tr.Close()
++		return nil, nil, fmt.Errorf("connect-ip: invalid URI template: %w", err)
++	}
++	hconn := tr.NewClientConn(quicConn)
 +	ipConn, _, rsp, err := dialExStream(ctx, hconn, template, "cf-connect-ip", additionalHeaders, true, false, false)
  	if err != nil {
  		_ = tr.Close()
  		if err.Error() == "CRYPTO_ERROR 0x131 (remote): tls: access denied" {
-@@ -167,33 +256,57 @@ func ConnectTunnel(ctx context.Context, quicConn *quic.Conn, connectUri string)
+@@ -167,33 +259,57 @@ func ConnectTunnel(ctx context.Context, quicConn *quic.Conn, connectUri string)
  	return tr, ipConn, nil
  }
  
@@ -1946,7 +1963,7 @@ index a95f4dd0..87f2d563 100644
  	headers := http.Header{http3.CapsuleProtocolHeader: []string{capsuleProtocolHeaderValue}}
  	for k, v := range additionalHeaders {
  		headers[k] = v
-@@ -201,7 +314,7 @@ func dialEx(ctx context.Context, conn *http3.ClientConn, template *uritemplate.T
+@@ -201,7 +317,7 @@ func dialEx(ctx context.Context, conn *http3.ClientConn, template *uritemplate.T
  
  	rstr, err := conn.OpenRequestStream(ctx)
  	if err != nil {
@@ -1955,7 +1972,7 @@ index a95f4dd0..87f2d563 100644
  	}
  	if err := rstr.SendRequestHeader(&http.Request{
  		Method: http.MethodConnect,
-@@ -210,15 +323,28 @@ func dialEx(ctx context.Context, conn *http3.ClientConn, template *uritemplate.T
+@@ -210,15 +326,28 @@ func dialEx(ctx context.Context, conn *http3.ClientConn, template *uritemplate.T
  		Header: headers,
  		URL:    u,
  	}); err != nil {
@@ -1990,15 +2007,17 @@ index a95f4dd0..87f2d563 100644
  }
 diff --git a/transport/masque/masque_generic_test.go b/transport/masque/masque_generic_test.go
 new file mode 100644
-index 00000000..40b4f39a
+index 00000000..7509e4fa
 --- /dev/null
 +++ b/transport/masque/masque_generic_test.go
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,57 @@
 +package masque
 +
 +import (
-+	"github.com/metacubex/http"
++	"context"
 +	"testing"
++
++	"github.com/metacubex/http"
 +)
 +
 +func TestValidateGenericConnectURI(t *testing.T) {
@@ -2038,5 +2057,14 @@ index 00000000..40b4f39a
 +	}
 +	if hasCapsuleProtocol(http.Header{}) {
 +		t.Fatal("missing Capsule-Protocol was accepted")
++	}
++}
++
++func TestInvalidURITemplateReturnsError(t *testing.T) {
++	if _, _, err := ConnectTunnelH2(context.Background(), nil, "https://edge.example/{", nil); err == nil {
++		t.Fatal("invalid URI template was accepted over HTTP/2")
++	}
++	if _, _, err := ConnectTunnel(context.Background(), nil, "https://edge.example/{", nil); err == nil {
++		t.Fatal("invalid URI template was accepted over HTTP/3")
 +	}
 +}

@@ -2101,6 +2101,65 @@ index a0f0e31c..64e1aed0 100644
  		if shadowTLSBuilder != nil {
  			l = shadowTLSBuilder.NewListener(l)
  		} else if restlsBuilder != nil {
+diff --git a/transport/finalmask/custom/bounds_test.go b/transport/finalmask/custom/bounds_test.go
+new file mode 100644
+index 00000000..3955f22e
+--- /dev/null
++++ b/transport/finalmask/custom/bounds_test.go
+@@ -0,0 +1,53 @@
++package custom
++
++import (
++	"strconv"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/transport/finalmask"
++)
++
++func TestMeasureRejectsOversizedTransform(t *testing.T) {
++	expr := &Expr{Op: "pad", Args: []*ExprArg{
++		{Bytes: []byte{1}},
++		{U64: u64(1 << 63)},
++		{Bytes: []byte{0}},
++	}}
++	if _, err := measureExpr(expr, map[string]int{}); err == nil {
++		t.Fatal("oversized pad transform was accepted")
++	}
++}
++
++func TestMeasureItemRejectsOversizedRand(t *testing.T) {
++	if _, err := measureItem(int32(maxCustomBytes+1), nil, "", "", nil, map[string]int{}); err == nil {
++		t.Fatal("oversized rand item was accepted")
++	}
++}
++
++func TestEvaluateExprRejectsAmplification(t *testing.T) {
++	half := make([]byte, maxCustomBytes/2+1)
++	expr := &Expr{Op: "concat", Args: []*ExprArg{{Bytes: half}, {Bytes: half}}}
++	if _, err := evaluateExpr(expr, newEvalContext()); err == nil {
++		t.Fatal("oversized concat result was accepted")
++	}
++}
++
++func TestNewTCPRejectsOversizedRandAndDelay(t *testing.T) {
++	if _, err := NewTCP(TCPOption{Clients: [][]Item{{{Rand: maxCustomBytes + 1}}}}); err == nil {
++		t.Fatal("oversized rand config was accepted")
++	}
++	if _, err := NewTCP(TCPOption{Clients: [][]Item{{{Packet: "x", Delay: finalmask.Range{From: -1, To: 1}}}}}); err == nil {
++		t.Fatal("negative delay config was accepted")
++	}
++}
++
++func TestStateStoreIsBounded(t *testing.T) {
++	store := newStateStore(time.Second)
++	for i := range maxStateEntries + 32 {
++		store.set(strconv.Itoa(i), map[string][]byte{"v": {1}})
++	}
++	if len(store.entries) != maxStateEntries {
++		t.Fatalf("state entries = %d, want %d", len(store.entries), maxStateEntries)
++	}
++}
 diff --git a/transport/finalmask/custom/config.go b/transport/finalmask/custom/config.go
 new file mode 100644
 index 00000000..0d90413c
@@ -2572,10 +2631,10 @@ index 00000000..1843c3d6
 +}
 diff --git a/transport/finalmask/custom/evaluator.go b/transport/finalmask/custom/evaluator.go
 new file mode 100644
-index 00000000..886b7b61
+index 00000000..d68841f3
 --- /dev/null
 +++ b/transport/finalmask/custom/evaluator.go
-@@ -0,0 +1,614 @@
+@@ -0,0 +1,685 @@
 +package custom
 +
 +import (
@@ -2586,6 +2645,8 @@ index 00000000..886b7b61
 +
 +	"github.com/metacubex/mihomo/transport/finalmask"
 +)
++
++const maxCustomBytes = 64 << 10
 +
 +type evalValue struct {
 +	bytes   []byte
@@ -2623,9 +2684,26 @@ index 00000000..886b7b61
 +		if err != nil {
 +			return nil, err
 +		}
-+		out = append(out, value...)
++		out, err = appendChecked(out, value)
++		if err != nil {
++			return nil, err
++		}
 +	}
 +	return out, nil
++}
++
++func appendChecked(dst, src []byte) ([]byte, error) {
++	if len(src) > maxCustomBytes-len(dst) {
++		return nil, fmt.Errorf("header expression exceeds %d bytes", maxCustomBytes)
++	}
++	return append(dst, src...), nil
++}
++
++func checkedSize(value uint64) (int, error) {
++	if value > maxCustomBytes {
++		return 0, fmt.Errorf("header size %d exceeds %d bytes", value, maxCustomBytes)
++	}
++	return int(value), nil
 +}
 +
 +func measureUDPItems(items []*UDPItem) (int, error) {
@@ -2642,6 +2720,9 @@ index 00000000..886b7b61
 +		itemSize, err := measureItem(item.Rand, item.Packet, item.Save, item.Var, item.Expr, sizeCtx)
 +		if err != nil {
 +			return 0, err
++		}
++		if itemSize > maxCustomBytes-total {
++			return 0, fmt.Errorf("header measurement exceeds %d bytes", maxCustomBytes)
 +		}
 +		total += itemSize
 +	}
@@ -2665,14 +2746,25 @@ index 00000000..886b7b61
 +func measureItem(randLen int32, packet []byte, save, varName string, expr *Expr, sizeCtx map[string]int) (int, error) {
 +	var size int
 +	switch {
++	case randLen < 0:
++		return 0, errors.New("negative rand length")
 +	case randLen > 0:
++		if int64(randLen) > maxCustomBytes {
++			return 0, fmt.Errorf("rand length %d exceeds %d bytes", randLen, maxCustomBytes)
++		}
 +		size = int(randLen)
 +	case len(packet) > 0:
++		if len(packet) > maxCustomBytes {
++			return 0, fmt.Errorf("packet length %d exceeds %d bytes", len(packet), maxCustomBytes)
++		}
 +		size = len(packet)
 +	case varName != "":
 +		length, ok := sizeCtx[varName]
 +		if !ok {
 +			return 0, fmt.Errorf("unknown variable: %s", varName)
++		}
++		if length < 0 || length > maxCustomBytes {
++			return 0, fmt.Errorf("variable %s size %d exceeds %d bytes", varName, length, maxCustomBytes)
 +		}
 +		size = length
 +	case expr != nil:
@@ -2683,6 +2775,9 @@ index 00000000..886b7b61
 +		size = exprSize
 +	default:
 +		size = 0
++	}
++	if size < 0 || size > maxCustomBytes {
++		return 0, fmt.Errorf("item size %d exceeds %d bytes", size, maxCustomBytes)
 +	}
 +
 +	if save != "" {
@@ -2695,15 +2790,26 @@ index 00000000..886b7b61
 +func evaluateItem(randLen, randMin, randMax int32, packet []byte, save, varName string, expr *Expr, ctx *evalContext) ([]byte, error) {
 +	var value []byte
 +	switch {
++	case randLen < 0:
++		return nil, errors.New("negative rand length")
 +	case randLen > 0:
++		if int64(randLen) > maxCustomBytes {
++			return nil, fmt.Errorf("rand length %d exceeds %d bytes", randLen, maxCustomBytes)
++		}
 +		value = make([]byte, randLen)
 +		finalmask.RandBytesBetween(value, byte(randMin), byte(randMax))
 +	case len(packet) > 0:
++		if len(packet) > maxCustomBytes {
++			return nil, fmt.Errorf("packet length %d exceeds %d bytes", len(packet), maxCustomBytes)
++		}
 +		value = append([]byte(nil), packet...)
 +	case varName != "":
 +		saved, ok := ctx.vars[varName]
 +		if !ok {
 +			return nil, fmt.Errorf("unknown variable: %s", varName)
++		}
++		if len(saved) > maxCustomBytes {
++			return nil, fmt.Errorf("variable %s exceeds %d bytes", varName, maxCustomBytes)
 +		}
 +		value = append([]byte(nil), saved...)
 +	case expr != nil:
@@ -2714,6 +2820,9 @@ index 00000000..886b7b61
 +		bytesValue, err := evaluated.asBytes()
 +		if err != nil {
 +			return nil, err
++		}
++		if len(bytesValue) > maxCustomBytes {
++			return nil, fmt.Errorf("expression result %d exceeds %d bytes", len(bytesValue), maxCustomBytes)
 +		}
 +		value = bytesValue
 +	default:
@@ -2740,7 +2849,10 @@ index 00000000..886b7b61
 +			if err != nil {
 +				return evalValue{}, err
 +			}
-+			out = append(out, bytesValue...)
++			out, err = appendChecked(out, bytesValue)
++			if err != nil {
++				return evalValue{}, err
++			}
 +		}
 +		return evalValue{bytes: out, isBytes: true}, nil
 +	case "slice":
@@ -2770,6 +2882,9 @@ index 00000000..886b7b61
 +		lengthU64, err := length.asU64()
 +		if err != nil {
 +			return evalValue{}, err
++		}
++		if lengthU64 > maxCustomBytes {
++			return evalValue{}, fmt.Errorf("slice length %d exceeds %d bytes", lengthU64, maxCustomBytes)
 +		}
 +		end := offsetU64 + lengthU64
 +		if end < offsetU64 || end > uint64(len(sourceBytes)) {
@@ -2909,7 +3024,7 @@ index 00000000..886b7b61
 +	if targetU64 < uint64(len(sourceBytes)) {
 +		return evalValue{}, errors.New("pad target shorter than source")
 +	}
-+	if targetU64 > finalmask.UDPSize*16 {
++	if targetU64 > maxCustomBytes {
 +		return evalValue{}, errors.New("pad target too large")
 +	}
 +
@@ -2944,6 +3059,9 @@ index 00000000..886b7b61
 +	lengthU64, err := length.asU64()
 +	if err != nil {
 +		return evalValue{}, err
++	}
++	if lengthU64 > maxCustomBytes {
++		return evalValue{}, fmt.Errorf("truncate length %d exceeds %d bytes", lengthU64, maxCustomBytes)
 +	}
 +	if lengthU64 > uint64(len(sourceBytes)) {
 +		return evalValue{}, errors.New("truncate out of bounds")
@@ -3047,6 +3165,9 @@ index 00000000..886b7b61
 +			if err != nil {
 +				return 0, err
 +			}
++			if size < 0 || size > maxCustomBytes-total {
++				return 0, fmt.Errorf("expression size exceeds %d bytes", maxCustomBytes)
++			}
 +			total += size
 +		}
 +		return total, nil
@@ -3055,7 +3176,7 @@ index 00000000..886b7b61
 +			return 0, errors.New("slice expects 3 args")
 +		}
 +		if v := expr.Args[2].U64; v != nil {
-+			return int(*v), nil
++			return checkedSize(*v)
 +		}
 +		return 0, errors.New("slice length must be u64")
 +	case "be16", "le16":
@@ -3069,7 +3190,7 @@ index 00000000..886b7b61
 +			return 0, errors.New("pad expects 3 args")
 +		}
 +		if v := expr.Args[1].U64; v != nil {
-+			return int(*v), nil
++			return checkedSize(*v)
 +		}
 +		return 0, errors.New("pad length must be u64")
 +	case "truncate":
@@ -3077,7 +3198,7 @@ index 00000000..886b7b61
 +			return 0, errors.New("truncate expects 2 args")
 +		}
 +		if v := expr.Args[1].U64; v != nil {
-+			return int(*v), nil
++			return checkedSize(*v)
 +		}
 +		return 0, errors.New("truncate length must be u64")
 +	default:
@@ -3090,6 +3211,9 @@ index 00000000..886b7b61
 +	case arg == nil:
 +		return evalValue{}, errors.New("empty expr arg")
 +	case arg.Bytes != nil:
++		if len(arg.Bytes) > maxCustomBytes {
++			return evalValue{}, fmt.Errorf("literal arg exceeds %d bytes", maxCustomBytes)
++		}
 +		return evalValue{bytes: append([]byte(nil), arg.Bytes...), isBytes: true}, nil
 +	case arg.U64 != nil:
 +		v := *arg.U64
@@ -3118,6 +3242,9 @@ index 00000000..886b7b61
 +	case arg == nil:
 +		return 0, errors.New("empty expr arg")
 +	case arg.Bytes != nil:
++		if len(arg.Bytes) > maxCustomBytes {
++			return 0, fmt.Errorf("literal arg exceeds %d bytes", maxCustomBytes)
++		}
 +		return len(arg.Bytes), nil
 +	case arg.U64 != nil:
 +		return 0, errors.New("u64 arg has no byte width")
@@ -3125,6 +3252,9 @@ index 00000000..886b7b61
 +		length, ok := sizeCtx[arg.Var]
 +		if !ok {
 +			return 0, fmt.Errorf("unknown variable: %s", arg.Var)
++		}
++		if length < 0 || length > maxCustomBytes {
++			return 0, fmt.Errorf("variable %s size %d exceeds %d bytes", arg.Var, length, maxCustomBytes)
 +		}
 +		return length, nil
 +	case arg.Metadata != "":
@@ -3192,10 +3322,10 @@ index 00000000..886b7b61
 +}
 diff --git a/transport/finalmask/custom/option.go b/transport/finalmask/custom/option.go
 new file mode 100644
-index 00000000..2a88b5f5
+index 00000000..6e2ed564
 --- /dev/null
 +++ b/transport/finalmask/custom/option.go
-@@ -0,0 +1,362 @@
+@@ -0,0 +1,391 @@
 +package custom
 +
 +import (
@@ -3258,6 +3388,8 @@ index 00000000..2a88b5f5
 +
 +var varNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 +
++const maxCustomDelayMilliseconds = int64(9_223_372_036_854)
++
 +// ParseBytes reads a packet value: a list of byte values, or a string by
 +// typ: "str" as is, "hex", "base64"; "" and "array" take either.
 +func ParseBytes(value any, typ string) ([]byte, error) {
@@ -3268,6 +3400,9 @@ index 00000000..2a88b5f5
 +	if list, ok := value.([]any); ok {
 +		if typ != "" && typ != "array" {
 +			return nil, fmt.Errorf("packet of type %s must be a string", typ)
++		}
++		if len(list) > maxCustomBytes {
++			return nil, fmt.Errorf("packet list %d exceeds %d bytes", len(list), maxCustomBytes)
 +		}
 +		out := make([]byte, 0, len(list))
 +		for _, v := range list {
@@ -3289,16 +3424,28 @@ index 00000000..2a88b5f5
 +		}
 +		return nil, fmt.Errorf("packet must be a string or a list of bytes, got %T", value)
 +	}
++	if len(str) > maxCustomBytes*2+2 {
++		return nil, fmt.Errorf("packet value of %d characters exceeds the size limit", len(str))
++	}
++	var out []byte
++	var err error
 +	switch typ {
 +	case "", "array", "str":
-+		return []byte(str), nil
++		out = []byte(str)
 +	case "hex":
-+		return hex.DecodeString(strings.TrimPrefix(strings.ReplaceAll(str, " ", ""), "0x"))
++		out, err = hex.DecodeString(strings.TrimPrefix(strings.ReplaceAll(str, " ", ""), "0x"))
 +	case "base64":
-+		return base64.StdEncoding.DecodeString(str)
++		out, err = base64.StdEncoding.DecodeString(str)
 +	default:
 +		return nil, fmt.Errorf("unknown packet type %q", typ)
 +	}
++	if err != nil {
++		return nil, err
++	}
++	if len(out) > maxCustomBytes {
++		return nil, fmt.Errorf("packet length %d exceeds %d bytes", len(out), maxCustomBytes)
++	}
++	return out, nil
 +}
 +
 +func toInt(v any) (int64, bool) {
@@ -3342,6 +3489,12 @@ index 00000000..2a88b5f5
 +	kinds := 0
 +	if it.Packet != nil {
 +		kinds++
++	}
++	if it.Rand < 0 {
++		return errors.New("rand must not be negative")
++	}
++	if int64(it.Rand) > maxCustomBytes {
++		return fmt.Errorf("rand %d exceeds %d bytes", it.Rand, maxCustomBytes)
 +	}
 +	if it.Rand > 0 {
 +		kinds++
@@ -3387,6 +3540,9 @@ index 00000000..2a88b5f5
 +	if err != nil {
 +		return nil, err
 +	}
++	if len(packet) > maxCustomBytes {
++		return nil, fmt.Errorf("packet length %d exceeds %d bytes", len(packet), maxCustomBytes)
++	}
 +	transform, err := it.Transform.build()
 +	if err != nil {
 +		return nil, err
@@ -3394,6 +3550,9 @@ index 00000000..2a88b5f5
 +	delayMin, delayMax := int64(it.Delay.From), int64(it.Delay.To)
 +	if delayMin > delayMax {
 +		delayMin, delayMax = delayMax, delayMin
++	}
++	if delayMin < 0 || delayMax > maxCustomDelayMilliseconds {
++		return nil, fmt.Errorf("delay range %d-%d milliseconds is out of bounds", delayMin, delayMax)
 +	}
 +	return &TCPItem{
 +		DelayMin: delayMin,
@@ -3560,10 +3719,10 @@ index 00000000..2a88b5f5
 +}
 diff --git a/transport/finalmask/custom/state.go b/transport/finalmask/custom/state.go
 new file mode 100644
-index 00000000..477a95a0
+index 00000000..5c03b5d9
 --- /dev/null
 +++ b/transport/finalmask/custom/state.go
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,73 @@
 +package custom
 +
 +import (
@@ -3583,6 +3742,8 @@ index 00000000..477a95a0
 +	ttl     time.Duration
 +	entries map[string]stateEntry
 +}
++
++const maxStateEntries = 1024
 +
 +func newStateStore(ttl time.Duration) *stateStore {
 +	return &stateStore{
@@ -3610,6 +3771,18 @@ index 00000000..477a95a0
 +	s.mu.Lock()
 +	defer s.mu.Unlock()
 +
++	if _, ok := s.entries[key]; !ok && len(s.entries) >= maxStateEntries {
++		var oldestKey string
++		var oldest time.Time
++		for k, entry := range s.entries {
++			if oldestKey == "" || entry.expiresAt.Before(oldest) {
++				oldestKey, oldest = k, entry.expiresAt
++			}
++		}
++		if oldestKey != "" {
++			delete(s.entries, oldestKey)
++		}
++	}
 +	s.entries[key] = stateEntry{
 +		vars:      cloneVars(vars),
 +		expiresAt: time.Now().Add(s.ttl),
@@ -3625,10 +3798,10 @@ index 00000000..477a95a0
 +}
 diff --git a/transport/finalmask/custom/tcp.go b/transport/finalmask/custom/tcp.go
 new file mode 100644
-index 00000000..6b309457
+index 00000000..7c4eac9f
 --- /dev/null
 +++ b/transport/finalmask/custom/tcp.go
-@@ -0,0 +1,297 @@
+@@ -0,0 +1,304 @@
 +package custom
 +
 +import (
@@ -3895,7 +4068,11 @@ index 00000000..6b309457
 +				}
 +				merged = nil
 +			}
-+			delay := time.Duration(finalmask.RandBetween(item.DelayMin, item.DelayMax)) * time.Millisecond
++			delayMs := finalmask.RandBetween(item.DelayMin, item.DelayMax)
++			if delayMs < 0 || delayMs > maxCustomDelayMilliseconds {
++				return false
++			}
++			delay := time.Duration(delayMs) * time.Millisecond
 +			if !w.(*tcpHandshake).pause(delay) {
 +				return false
 +			}
@@ -3904,7 +4081,10 @@ index 00000000..6b309457
 +		if err != nil {
 +			return false
 +		}
-+		merged = append(merged, evaluated...)
++		merged, err = appendChecked(merged, evaluated)
++		if err != nil {
++			return false
++		}
 +	}
 +	if len(merged) > 0 {
 +		n, err := w.Write(merged)
@@ -3928,10 +4108,10 @@ index 00000000..6b309457
 +}
 diff --git a/transport/finalmask/custom/udp.go b/transport/finalmask/custom/udp.go
 new file mode 100644
-index 00000000..ceaa3505
+index 00000000..1f4e7bb8
 --- /dev/null
 +++ b/transport/finalmask/custom/udp.go
-@@ -0,0 +1,545 @@
+@@ -0,0 +1,554 @@
 +package custom
 +
 +import (
@@ -4038,12 +4218,18 @@ index 00000000..ceaa3505
 +	if err != nil {
 +		return nil, err
 +	}
++	if len(conn.header.merged) > finalmask.UDPSize || conn.header.read > finalmask.UDPSize {
++		return nil, fmt.Errorf("header size (%d/%d) exceeds UDP limit %d", len(conn.header.merged), conn.header.read, finalmask.UDPSize)
++	}
 +	return conn, nil
 +}
 +
 +func measuredBuffer(size int, err error) ([]byte, error) {
 +	if err != nil {
 +		return nil, err
++	}
++	if size < 0 || size > maxCustomBytes {
++		return nil, fmt.Errorf("header size %d exceeds %d bytes", size, maxCustomBytes)
 +	}
 +	return make([]byte, size), nil
 +}
@@ -4198,6 +4384,9 @@ index 00000000..ceaa3505
 +	read, err := measureUDPItemsWithFallback(c.Server, clientSavedSizes)
 +	if err != nil {
 +		return nil, err
++	}
++	if read > udpStandaloneBufferSize {
++		return nil, fmt.Errorf("header size %d exceeds UDP limit %d", read, udpStandaloneBufferSize)
 +	}
 +
 +	conn := &udpCustomStandaloneClientConn{
@@ -4414,7 +4603,6 @@ index 00000000..ceaa3505
 +	net.PacketConn
 +	client []*UDPItem
 +	server []*UDPItem
-+	state  *stateStore
 +	read   int
 +}
 +
@@ -4423,12 +4611,14 @@ index 00000000..ceaa3505
 +	if err != nil {
 +		return nil, err
 +	}
++	if read > udpStandaloneBufferSize {
++		return nil, fmt.Errorf("header size %d exceeds UDP limit %d", read, udpStandaloneBufferSize)
++	}
 +
 +	return &udpCustomStandaloneServerConn{
 +		PacketConn: raw,
 +		client:     c.Client,
 +		server:     c.Server,
-+		state:      newStateStore(5 * time.Second),
 +		read:       read,
 +	}, nil
 +}
@@ -4462,7 +4652,6 @@ index 00000000..ceaa3505
 +				if _, err := c.PacketConn.WriteTo(response, addr); err != nil {
 +					return 0, addr, err
 +				}
-+				c.state.set(udpStateKey(addr), ctx.vars)
 +				continue
 +			}
 +		}
@@ -6275,6 +6464,25 @@ index 00000000..85c2b72d
 +		t.Fatalf("nested %v", settings["nested"])
 +	}
 +}
+diff --git a/transport/finalmask/sudoku/bounds_test.go b/transport/finalmask/sudoku/bounds_test.go
+new file mode 100644
+index 00000000..3ae6b60c
+--- /dev/null
++++ b/transport/finalmask/sudoku/bounds_test.go
+@@ -0,0 +1,13 @@
++package sudoku
++
++import "testing"
++
++func TestCustomTableListIsBounded(t *testing.T) {
++	tables := make([]string, maxCustomTables+1)
++	for i := range tables {
++		tables[i] = "xpxvvpvv"
++	}
++	if _, err := New(Config{CustomTables: tables}); err == nil {
++		t.Fatal("oversized custom table list was accepted")
++	}
++}
 diff --git a/transport/finalmask/sudoku/codec.go b/transport/finalmask/sudoku/codec.go
 new file mode 100644
 index 00000000..cd36fdd1
@@ -7224,10 +7432,10 @@ index 00000000..fba027f8
 +}
 diff --git a/transport/finalmask/sudoku/table.go b/transport/finalmask/sudoku/table.go
 new file mode 100644
-index 00000000..45ce5269
+index 00000000..45bd228f
 --- /dev/null
 +++ b/transport/finalmask/sudoku/table.go
-@@ -0,0 +1,567 @@
+@@ -0,0 +1,595 @@
 +package sudoku
 +
 +import (
@@ -7256,11 +7464,18 @@ index 00000000..45ce5269
 +}
 +
 +var (
-+	tableSetCache sync.Map
++	tableSetCacheMu    sync.Mutex
++	tableSetCache      = map[tableCacheKey][]*table{}
++	tableSetCacheOrder []tableCacheKey
 +
 +	basePatternsOnce sync.Once
 +	basePatterns     [][][4]byte
 +	basePatternsErr  error
++)
++
++const (
++	maxCustomTables         = 8
++	maxTableSetCacheEntries = 2
 +)
 +
 +type byteLayout struct {
@@ -7301,9 +7516,12 @@ index 00000000..45ce5269
 +		ascii:       mode,
 +		customTable: strings.Join(patterns, "\x00"),
 +	}
-+	if cached, ok := tableSetCache.Load(cacheKey); ok {
-+		return cached.([]*table), nil
++	tableSetCacheMu.Lock()
++	if cached, ok := tableSetCache[cacheKey]; ok {
++		tableSetCacheMu.Unlock()
++		return cached, nil
 +	}
++	tableSetCacheMu.Unlock()
 +
 +	tables := make([]*table, 0, len(patterns))
 +	for _, pattern := range patterns {
@@ -7318,8 +7536,20 @@ index 00000000..45ce5269
 +		tables = append(tables, t)
 +	}
 +
-+	actual, _ := tableSetCache.LoadOrStore(cacheKey, tables)
-+	return actual.([]*table), nil
++	tableSetCacheMu.Lock()
++	if cached, ok := tableSetCache[cacheKey]; ok {
++		tableSetCacheMu.Unlock()
++		return cached, nil
++	}
++	if len(tableSetCacheOrder) >= maxTableSetCacheEntries {
++		oldest := tableSetCacheOrder[0]
++		tableSetCacheOrder = tableSetCacheOrder[1:]
++		delete(tableSetCache, oldest)
++	}
++	tableSetCache[cacheKey] = tables
++	tableSetCacheOrder = append(tableSetCacheOrder, cacheKey)
++	tableSetCacheMu.Unlock()
++	return tables, nil
 +}
 +
 +func normalizedCustomPatterns(config *Config, mode string) ([]string, error) {
@@ -7333,6 +7563,9 @@ index 00000000..45ce5269
 +	rawPatterns := config.CustomTables
 +	if len(rawPatterns) == 0 {
 +		rawPatterns = []string{config.CustomTable}
++	}
++	if len(rawPatterns) > maxCustomTables {
++		return nil, fmt.Errorf("at most %d custom tables are allowed", maxCustomTables)
 +	}
 +
 +	patterns := make([]string, 0, len(rawPatterns))
@@ -7351,6 +7584,9 @@ index 00000000..45ce5269
 +		}
 +		seen[pattern] = struct{}{}
 +		patterns = append(patterns, pattern)
++	}
++	if len(patterns) > maxCustomTables {
++		return nil, fmt.Errorf("at most %d custom tables are allowed", maxCustomTables)
 +	}
 +
 +	if len(patterns) == 0 {
@@ -7795,12 +8031,54 @@ index 00000000..45ce5269
 +	}
 +	return rand_v2.New(rand_v2.NewChaCha8(seedBytes))
 +}
+diff --git a/transport/finalmask/udphop/bounds_test.go b/transport/finalmask/udphop/bounds_test.go
+new file mode 100644
+index 00000000..5c5ab4ac
+--- /dev/null
++++ b/transport/finalmask/udphop/bounds_test.go
+@@ -0,0 +1,36 @@
++package udphop
++
++import (
++	"context"
++	"testing"
++
++	"github.com/metacubex/mihomo/transport/finalmask"
++)
++
++func TestNewDedupesRemotePorts(t *testing.T) {
++	c, err := New(Option{Mode: "perConnRemote", RemotePorts: []string{"1-100", "1-100", "50-60"}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(c.RemotePorts) != 100 {
++		t.Fatalf("RemotePorts = %d, want 100", len(c.RemotePorts))
++	}
++}
++
++func TestNewConnRejectsOversizedInterval(t *testing.T) {
++	_, err := NewConn(context.Background(), &Config{
++		IntervalMin: 5,
++		IntervalMax: maxIntervalSeconds + 1,
++	}, nil, nil)
++	if err == nil {
++		t.Fatal("oversized interval was accepted")
++	}
++}
++
++func TestIntervalAtUpperBoundIsPositive(t *testing.T) {
++	c := &hopConn{config: &Config{IntervalMin: maxIntervalSeconds, IntervalMax: maxIntervalSeconds}}
++	if d := c.interval(); d <= 0 {
++		t.Fatalf("interval = %v", d)
++	}
++	_ = finalmask.Range{}
++}
 diff --git a/transport/finalmask/udphop/udphop.go b/transport/finalmask/udphop/udphop.go
 new file mode 100644
-index 00000000..e0123ade
+index 00000000..a196a24c
 --- /dev/null
 +++ b/transport/finalmask/udphop/udphop.go
-@@ -0,0 +1,458 @@
+@@ -0,0 +1,483 @@
 +// Package udphop is the "udphop" finalmask of Xray-core: the client changes
 +// its local UDP socket, the remote address or both at random intervals, so
 +// one QUIC connection does not stay on one 5-tuple.
@@ -7844,6 +8122,13 @@ index 00000000..e0123ade
 +	RemotePorts []string        `proxy:"remote-ports,omitempty"` // "443", "20000-30000"
 +}
 +
++const (
++	// maxIntervalSeconds leaves room for IntervalMax+1 and the duration
++	// multiplication without overflowing time.Duration.
++	maxIntervalSeconds = int64(^uint64(0)>>1)/int64(time.Second) - 1
++	maxPortRanges      = 256
++)
++
 +func New(o Option) (*Config, error) {
 +	c := &Config{}
 +	for _, mode := range strings.Split(o.Mode, ",") {
@@ -7873,6 +8158,10 @@ index 00000000..e0123ade
 +		}
 +		return nil, fmt.Errorf("udphop: invalid ip %q", ip)
 +	}
++	if len(o.RemotePorts) > maxPortRanges {
++		return nil, fmt.Errorf("udphop: at most %d remote port ranges are allowed", maxPortRanges)
++	}
++	seenPorts := make([]bool, 65536)
 +	for _, ports := range o.RemotePorts {
 +		from, to, err := finalmask.ParseRange(ports)
 +		if err != nil || from < 1 || to > 65535 {
@@ -7881,10 +8170,11 @@ index 00000000..e0123ade
 +		if from > to {
 +			from, to = to, from
 +		}
-+		if to-from > 65535 {
-+			return nil, fmt.Errorf("udphop: invalid port range %q", ports)
-+		}
 +		for p := from; p <= to; p++ {
++			if seenPorts[p] {
++				continue
++			}
++			seenPorts[p] = true
 +			c.RemotePorts = append(c.RemotePorts, uint16(p))
 +		}
 +	}
@@ -7900,6 +8190,9 @@ index 00000000..e0123ade
 +	}
 +	if from < 5 {
 +		return nil, goerrors.New("udphop: interval must be at least 5 seconds")
++	}
++	if int64(to) > maxIntervalSeconds {
++		return nil, fmt.Errorf("udphop: interval must be at most %d seconds", maxIntervalSeconds)
 +	}
 +	c.IntervalMin, c.IntervalMax = int64(from), int64(to)
 +	return c, nil
@@ -7951,7 +8244,7 @@ index 00000000..e0123ade
 +// NewConn opens the first socket to dest, which it changes to a random
 +// remote when the config asks for one, and starts hopping.
 +func NewConn(ctx context.Context, c *Config, dest *finalmask.Destination, dialer *finalmask.Dialer) (net.PacketConn, error) {
-+	if c.IntervalMin < 5 || c.IntervalMax < 5 {
++	if c.IntervalMin < 5 || c.IntervalMax < 5 || c.IntervalMax < c.IntervalMin || c.IntervalMax > maxIntervalSeconds {
 +		return nil, goerrors.New("udphop: invalid interval")
 +	}
 +	if c.Remote || c.RemoteOnce {
@@ -8006,7 +8299,17 @@ index 00000000..e0123ade
 +}
 +
 +func (c *hopConn) interval() time.Duration {
-+	return time.Second * time.Duration(finalmask.RandBetween(c.config.IntervalMin, c.config.IntervalMax+1))
++	min, max := c.config.IntervalMin, c.config.IntervalMax
++	if min < 5 {
++		min = 5
++	}
++	if max < min {
++		max = min
++	}
++	if max > maxIntervalSeconds {
++		max = maxIntervalSeconds
++	}
++	return time.Second * time.Duration(finalmask.RandBetween(min, max+1))
 +}
 +
 +func (c *hopConn) run() {
@@ -8487,10 +8790,10 @@ index 00000000..25bf5215
 +}
 diff --git a/transport/finalmask/util.go b/transport/finalmask/util.go
 new file mode 100644
-index 00000000..f9328e59
+index 00000000..2b29250d
 --- /dev/null
 +++ b/transport/finalmask/util.go
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,93 @@
 +package finalmask
 +
 +import (
@@ -8507,11 +8810,18 @@ index 00000000..f9328e59
 +	if from > to {
 +		from, to = to, from
 +	}
-+	if d := to - from; d == 0 || d == 1 {
++	if from == to {
 +		return from
 +	}
-+	n, _ := rand.Int(rand.Reader, big.NewInt(to-from))
-+	return from + n.Int64()
++	span := new(big.Int).Sub(big.NewInt(to), big.NewInt(from))
++	if span.Sign() <= 0 {
++		return from
++	}
++	n, err := rand.Int(rand.Reader, span)
++	if err != nil {
++		return from
++	}
++	return new(big.Int).Add(big.NewInt(from), n).Int64()
 +}
 +
 +// RandBytesBetween fills b with random bytes in [from, to].
@@ -8576,6 +8886,32 @@ index 00000000..f9328e59
 +		}
 +	}
 +	return 0, 0, fmt.Errorf("invalid range %q", s)
++}
+diff --git a/transport/finalmask/util_test.go b/transport/finalmask/util_test.go
+new file mode 100644
+index 00000000..87d09022
+--- /dev/null
++++ b/transport/finalmask/util_test.go
+@@ -0,0 +1,20 @@
++package finalmask
++
++import "testing"
++
++func TestRandBetweenWideRangeDoesNotOverflow(t *testing.T) {
++	const min = int64(-1 << 63)
++	const max = int64(1<<63 - 1)
++	for range 64 {
++		got := RandBetween(min, max)
++		if got < min || got >= max {
++			t.Fatalf("RandBetween(%d, %d) = %d", min, max, got)
++		}
++	}
++	if got := RandBetween(5, 5); got != 5 {
++		t.Fatalf("RandBetween(5, 5) = %d", got)
++	}
++	if got := RandBetween(7, 6); got != 6 {
++		t.Fatalf("RandBetween(7, 6) = %d, want 6", got)
++	}
 +}
 diff --git a/transport/finalmask/xdns/client.go b/transport/finalmask/xdns/client.go
 new file mode 100644
@@ -10002,10 +10338,10 @@ index 00000000..37e06189
 +}
 diff --git a/transport/finalmask/xdns/legacy.go b/transport/finalmask/xdns/legacy.go
 new file mode 100644
-index 00000000..b1517a68
+index 00000000..876b09b8
 --- /dev/null
 +++ b/transport/finalmask/xdns/legacy.go
-@@ -0,0 +1,441 @@
+@@ -0,0 +1,483 @@
 +// ClashFest core patch 0042: the compact (first Xray-core) xdns spelling and wire.
 +// Ported from Prizrak-Core v1.19.34-r4.
 +
@@ -10087,10 +10423,11 @@ index 00000000..b1517a68
 +}
 +
 +type legacyClient struct {
-+	clientID  [8]byte
-+	resolvers []*legacyResolver
-+	zones     []string
-+	index     int // next resolver, used by the send loop only
++	clientID   [8]byte
++	resolvers  []*legacyResolver
++	zones      []string
++	maxPayload int
++	index      int // next resolver, used by the send loop only
 +
 +	readCh        chan packet
 +	writeCh       chan []byte
@@ -10108,11 +10445,23 @@ index 00000000..b1517a68
 +	if len(c.Resolvers) == 0 {
 +		return nil, errors.New("xdns: empty resolvers")
 +	}
++	maxPayload := legacyMaxPacket - 1
++	for _, entry := range c.Resolvers {
++		zone := strings.ToLower(strings.TrimSuffix(entry.Zone, "."))
++		limit := legacyMaxPayload(zone)
++		if limit <= 0 {
++			return nil, fmt.Errorf("xdns: zone %q leaves no room for a query name", zone)
++		}
++		if limit < maxPayload {
++			maxPayload = limit
++		}
++	}
 +	client := &legacyClient{
-+		readCh:  make(chan packet, legacyQueueSize),
-+		writeCh: make(chan []byte, legacyQueueSize),
-+		pollCh:  make(chan struct{}, pollLimit),
-+		closeCh: make(chan struct{}),
++		maxPayload: maxPayload,
++		readCh:     make(chan packet, legacyQueueSize),
++		writeCh:    make(chan []byte, legacyQueueSize),
++		pollCh:     make(chan struct{}, pollLimit),
++		closeCh:    make(chan struct{}),
 +	}
 +	mustRead(client.clientID[:])
 +	seen := map[string]bool{}
@@ -10258,10 +10607,10 @@ index 00000000..b1517a68
 +	if c.closed() {
 +		return 0, io.ErrClosedPipe
 +	}
-+	if len(p) == 0 || len(p) >= legacyMaxPacket {
++	if len(p) == 0 || len(p) > c.maxPayload {
 +		// The first client dropped these too; mKCP sizes its packets by
 +		// its MTU, which a DNS tunnel keeps small.
-+		return 0, fmt.Errorf("xdns: a %d-byte packet does not fit the first xdns framing (1 to %d bytes)", len(p), legacyMaxPacket-1)
++		return 0, fmt.Errorf("xdns: a %d-byte packet does not fit the first xdns framing (1 to %d bytes)", len(p), c.maxPayload)
 +	}
 +	select {
 +	case c.writeCh <- append([]byte(nil), p...):
@@ -10292,6 +10641,35 @@ index 00000000..b1517a68
 +func (c *legacyClient) SetReadDeadline(t time.Time) error { c.readDeadline.Set(t); return nil }
 +
 +func (c *legacyClient) SetWriteDeadline(t time.Time) error { c.writeDeadline.Set(t); return nil }
++
++func legacyQueryNameLength(rawLen int, zone string) int {
++	encodedLen := len(legacyBase32.EncodeToString(make([]byte, rawLen)))
++	labels := (encodedLen + 62) / 63
++	return encodedLen + labels + len(zone) + 1
++}
++
++func legacyQueryFits(rawLen int, zone string) bool {
++	return legacyQueryNameLength(rawLen, zone)+1 <= 255
++}
++
++// legacyMaxPayload is the largest packet whose query name fits the zone.
++func legacyMaxPayload(zone string) int {
++	if !legacyQueryFits(8+1+legacyPaddingPoll, zone) {
++		return 0
++	}
++	lo, hi := 1, legacyMaxPacket-1
++	best := 0
++	for lo <= hi {
++		mid := (lo + hi) / 2
++		if legacyQueryFits(8+1+legacyPaddingData+1+mid, zone) {
++			best = mid
++			lo = mid + 1
++		} else {
++			hi = mid - 1
++		}
++	}
++	return best
++}
 +
 +// legacyQuery builds the query of the first client for p, a poll when p is
 +// empty.
@@ -10446,6 +10824,42 @@ index 00000000..b1517a68
 +		}
 +	}
 +	return false
++}
+diff --git a/transport/finalmask/xdns/legacy_bounds_test.go b/transport/finalmask/xdns/legacy_bounds_test.go
+new file mode 100644
+index 00000000..8cedc163
+--- /dev/null
++++ b/transport/finalmask/xdns/legacy_bounds_test.go
+@@ -0,0 +1,30 @@
++package xdns
++
++import "testing"
++
++func TestLegacyMaxPayloadFitsQueryName(t *testing.T) {
++	zone := "t.example.com"
++	limit := legacyMaxPayload(zone)
++	if limit <= 0 || limit > legacyMaxPacket-1 {
++		t.Fatalf("limit = %d", limit)
++	}
++	rawLen := 8 + 1 + legacyPaddingData + 1 + limit
++	if !legacyQueryFits(rawLen, zone) {
++		t.Fatal("reported limit does not fit")
++	}
++	if limit < legacyMaxPacket-1 && legacyQueryFits(rawLen+1, zone) {
++		t.Fatal("reported limit is not the maximum")
++	}
++}
++
++func TestLegacyWriteRejectsOversizedPacket(t *testing.T) {
++	client := &legacyClient{
++		maxPayload: 100,
++		writeCh:    make(chan []byte, 1),
++		closeCh:    make(chan struct{}),
++	}
++	n, err := client.WriteTo(make([]byte, 101), nil)
++	if err == nil || n != 0 {
++		t.Fatalf("WriteTo = %d, %v; want an error", n, err)
++	}
 +}
 diff --git a/transport/finalmask/xdns/resolver.go b/transport/finalmask/xdns/resolver.go
 new file mode 100644
@@ -12566,6 +12980,47 @@ index 00000000..4eafbe61
 +	require.NoError(t, err)
 +	contract.Packet(t, conn)
 +}
+diff --git a/transport/finalmask/xmc/cache_test.go b/transport/finalmask/xmc/cache_test.go
+new file mode 100644
+index 00000000..64994f50
+--- /dev/null
++++ b/transport/finalmask/xmc/cache_test.go
+@@ -0,0 +1,35 @@
++package xmc
++
++import "testing"
++
++func TestDeriveRSAKeyIsCached(t *testing.T) {
++	first, err := DeriveRSAKey("cache-test-password")
++	if err != nil {
++		t.Fatal(err)
++	}
++	second, err := DeriveRSAKey("cache-test-password")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if first != second {
++		t.Fatal("derived key was not reused")
++	}
++}
++
++func TestNewIsLazy(t *testing.T) {
++	cfg, err := New(Option{
++		Password: "lazy-key-test",
++		Profiles: []ProfileOption{{
++			Username:          "Steve",
++			UUID:              "069a79f4-44e9-4726-a5be-fca90e38aaf5",
++			TexturesValue:     "v",
++			TexturesSignature: "s",
++		}},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if cfg.RSAPublicKey != nil || cfg.RSAPrivateKey != nil {
++		t.Fatal("New derived the RSA key eagerly")
++	}
++}
 diff --git a/transport/finalmask/xmc/cfb8.go b/transport/finalmask/xmc/cfb8.go
 new file mode 100644
 index 00000000..ed9cc1c5
@@ -13022,10 +13477,10 @@ index 00000000..93e935d0
 +func (c *clientConn) Splice() bool { return false }
 diff --git a/transport/finalmask/xmc/config.go b/transport/finalmask/xmc/config.go
 new file mode 100644
-index 00000000..f8fbdcf4
+index 00000000..871e1234
 --- /dev/null
 +++ b/transport/finalmask/xmc/config.go
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,157 @@
 +// Package xmc is the "xmc" finalmask of Xray-core: the TCP stream looks like
 +// a Minecraft client logging in to a server and then playing. The login is
 +// authenticated with a password-derived RSA key and a signed profile that
@@ -13034,11 +13489,13 @@ index 00000000..f8fbdcf4
 +
 +import (
 +	"context"
++	"crypto/rsa"
 +	"crypto/x509"
 +	"errors"
 +	"fmt"
 +	"net"
 +	"regexp"
++	"sync"
 +
 +	"github.com/metacubex/mihomo/transport/finalmask"
 +
@@ -13061,6 +13518,10 @@ index 00000000..f8fbdcf4
 +	RSAPublicKey  []byte // PKIX DER
 +	Hostname      string
 +	Profiles      []*Profile
++
++	keyOnce    sync.Once
++	privateKey *rsa.PrivateKey
++	keyErr     error
 +}
 +
 +// Option is the mask's settings as written in the config.
@@ -13102,21 +13563,13 @@ index 00000000..f8fbdcf4
 +	}, nil
 +}
 +
-+// New derives the RSA key from the password and checks the profiles.
++// New checks the profiles and prepares the lazy RSA key derivation.
 +func New(o Option) (*Config, error) {
 +	if len(o.Profiles) == 0 {
 +		return nil, errors.New("xmc: minecraft profiles are required")
 +	}
 +	if o.Password == "" {
 +		return nil, errors.New("xmc: empty password")
-+	}
-+	key, err := DeriveRSAKey(o.Password)
-+	if err != nil {
-+		return nil, fmt.Errorf("xmc: derive rsa key: %w", err)
-+	}
-+	publicKey, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
-+	if err != nil {
-+		return nil, fmt.Errorf("xmc: marshal rsa public key: %w", err)
 +	}
 +	profiles := make([]*Profile, 0, len(o.Profiles))
 +	for i, p := range o.Profiles {
@@ -13127,11 +13580,9 @@ index 00000000..f8fbdcf4
 +		profiles = append(profiles, profile)
 +	}
 +	c := &Config{
-+		Password:      o.Password,
-+		Hostname:      o.Hostname,
-+		RSAPrivateKey: x509.MarshalPKCS1PrivateKey(key),
-+		RSAPublicKey:  publicKey,
-+		Profiles:      profiles,
++		Password: o.Password,
++		Hostname: o.Hostname,
++		Profiles: profiles,
 +	}
 +	if _, err := profilesFromConfig(c.Profiles); err != nil {
 +		return nil, fmt.Errorf("xmc: %w", err)
@@ -13139,9 +13590,31 @@ index 00000000..f8fbdcf4
 +	return c, nil
 +}
 +
++func (c *Config) ensureKey() error {
++	c.keyOnce.Do(func() {
++		key, err := DeriveRSAKey(c.Password)
++		if err != nil {
++			c.keyErr = fmt.Errorf("derive rsa key: %w", err)
++			return
++		}
++		publicKey, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
++		if err != nil {
++			c.keyErr = fmt.Errorf("marshal rsa public key: %w", err)
++			return
++		}
++		c.privateKey = key
++		c.RSAPrivateKey = x509.MarshalPKCS1PrivateKey(key)
++		c.RSAPublicKey = publicKey
++	})
++	return c.keyErr
++}
++
 +func (c *Config) WrapConnClient(_ context.Context, conn net.Conn, _ *finalmask.Destination, _ *finalmask.Dialer) (net.Conn, error) {
 +	profiles, err := profilesFromConfig(c.Profiles)
 +	if err != nil {
++		return nil, fmt.Errorf("xmc: %w", err)
++	}
++	if err := c.ensureKey(); err != nil {
 +		return nil, fmt.Errorf("xmc: %w", err)
 +	}
 +	cc, err := newClientConn(conn, profiles, c.Password, c.RSAPublicKey, c.Hostname)
@@ -13156,7 +13629,10 @@ index 00000000..f8fbdcf4
 +	if err != nil {
 +		return nil, fmt.Errorf("xmc: %w", err)
 +	}
-+	cc, err := wrapConnServer(conn, profiles, c.Password, c.RSAPrivateKey, c.RSAPublicKey)
++	if err := c.ensureKey(); err != nil {
++		return nil, fmt.Errorf("xmc: %w", err)
++	}
++	cc, err := wrapConnServerWithKey(conn, profiles, c.Password, c.privateKey, c.RSAPublicKey)
 +	if err != nil {
 +		return nil, fmt.Errorf("xmc: %w", err)
 +	}
@@ -13257,10 +13733,10 @@ index 00000000..e26aaf4e
 +}
 diff --git a/transport/finalmask/xmc/derivation.go b/transport/finalmask/xmc/derivation.go
 new file mode 100644
-index 00000000..b4e712b1
+index 00000000..77708d1b
 --- /dev/null
 +++ b/transport/finalmask/xmc/derivation.go
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,141 @@
 +package xmc
 +
 +import (
@@ -13268,7 +13744,16 @@ index 00000000..b4e712b1
 +	"crypto/sha256"
 +	"fmt"
 +	"math/big"
++	"sync"
 +)
++
++const maxDerivedKeys = 16
++
++var derivedKeyCache = struct {
++	sync.Mutex
++	keys  map[string]*rsa.PrivateKey
++	order []string
++}{keys: make(map[string]*rsa.PrivateKey)}
 +
 +type sha256Stream struct {
 +	seed    []byte
@@ -13318,6 +13803,34 @@ index 00000000..b4e712b1
 +// DeriveRSAKey derives a 1024-bit RSA private key from a password, the same
 +// one on the client and the server.
 +func DeriveRSAKey(password string) (*rsa.PrivateKey, error) {
++	derivedKeyCache.Lock()
++	if key, ok := derivedKeyCache.keys[password]; ok {
++		derivedKeyCache.Unlock()
++		return key, nil
++	}
++	derivedKeyCache.Unlock()
++
++	key, err := deriveRSAKey(password)
++	if err != nil {
++		return nil, err
++	}
++	derivedKeyCache.Lock()
++	if existing, ok := derivedKeyCache.keys[password]; ok {
++		derivedKeyCache.Unlock()
++		return existing, nil
++	}
++	if len(derivedKeyCache.order) >= maxDerivedKeys {
++		oldest := derivedKeyCache.order[0]
++		derivedKeyCache.order = derivedKeyCache.order[1:]
++		delete(derivedKeyCache.keys, oldest)
++	}
++	derivedKeyCache.keys[password] = key
++	derivedKeyCache.order = append(derivedKeyCache.order, password)
++	derivedKeyCache.Unlock()
++	return key, nil
++}
++
++func deriveRSAKey(password string) (*rsa.PrivateKey, error) {
 +	seed := []byte(password)
 +
 +	pStream := newSHA256Stream(append(append([]byte(nil), seed...), []byte("-p-prime")...))
@@ -14830,10 +15343,10 @@ index 00000000..f8c8f64e
 +}
 diff --git a/transport/finalmask/xmc/server.go b/transport/finalmask/xmc/server.go
 new file mode 100644
-index 00000000..67be3a74
+index 00000000..26d271fc
 --- /dev/null
 +++ b/transport/finalmask/xmc/server.go
-@@ -0,0 +1,379 @@
+@@ -0,0 +1,386 @@
 +package xmc
 +
 +import (
@@ -15180,18 +15693,25 @@ index 00000000..67be3a74
 +func (c *serverConn) Splice() bool { return false }
 +
 +func wrapConnServer(c net.Conn, profiles []loginProfile, password string, rsaPrivateKeyDER []byte, rsaPublicKey []byte) (*serverConn, error) {
-+	if len(profiles) == 0 {
-+		return nil, fmt.Errorf("empty profiles")
-+	}
 +	if len(rsaPrivateKeyDER) == 0 {
 +		return nil, fmt.Errorf("empty rsa private key")
-+	}
-+	if len(rsaPublicKey) == 0 {
-+		return nil, fmt.Errorf("empty rsa public key")
 +	}
 +	rsaPrivateKey, err := x509.ParsePKCS1PrivateKey(rsaPrivateKeyDER)
 +	if err != nil {
 +		return nil, fmt.Errorf("parse rsa private key: %w", err)
++	}
++	return wrapConnServerWithKey(c, profiles, password, rsaPrivateKey, rsaPublicKey)
++}
++
++func wrapConnServerWithKey(c net.Conn, profiles []loginProfile, password string, rsaPrivateKey *rsa.PrivateKey, rsaPublicKey []byte) (*serverConn, error) {
++	if len(profiles) == 0 {
++		return nil, fmt.Errorf("empty profiles")
++	}
++	if rsaPrivateKey == nil {
++		return nil, fmt.Errorf("empty rsa private key")
++	}
++	if len(rsaPublicKey) == 0 {
++		return nil, fmt.Errorf("empty rsa public key")
 +	}
 +	paddingSchedule, err := newServerPaddingSchedule2612()
 +	if err != nil {

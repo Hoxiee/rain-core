@@ -133,7 +133,7 @@
     },
     {
       "target": "core/0020-reality-mlkem.patch",
-      "sha256": "35d2dc9e032117de6b8ac4e291c6df7c02ad7fd270ccd616d27740caf39354f8",
+      "sha256": "88603963f8f2934f9ffece37fa29e82954f160cd8830bdf5aa47ee21cd93ef05",
       "components": [
         {
           "path": "core/0020-reality-mlkem.patch",
@@ -1346,7 +1346,7 @@
     },
     {
       "target": "core/0080-finalmask.patch",
-      "sha256": "93207314ee90116c13e1ffe6e073858cca57b22e424bab11fe16834362b13c27",
+      "sha256": "8a46eca2cc4c483e172895b59500f480b467c249b102b91d59d15ff00a82a37b",
       "components": [
         {
           "path": "core/0080-finalmask.patch",
@@ -1639,7 +1639,7 @@
     },
     {
       "target": "core/0091-vision-serverhello.patch",
-      "sha256": "c781a74bb104b18d894eef08803538b45504e85b6939619b016020ca6c2f8fe2",
+      "sha256": "4c703376384e9743217b9e3af93766d44b9dad917f5f8d70d5bdb11b25722043",
       "components": [
         {
           "path": "core/0091-vision-serverhello.patch",
@@ -1764,7 +1764,7 @@
     },
     {
       "target": "core/0110-masque.patch",
-      "sha256": "30a37fdee5c7f9db143565221cb1931bb6fc22f7fc821edaf3440d6ba89343da",
+      "sha256": "dd770d126af98492a3ab3ce309a7fe62c59b605415b1810fbbffce4ee8dba245",
       "components": [
         {
           "path": "core/0110-masque.patch",
@@ -2322,7 +2322,7 @@
     },
     {
       "target": "core/0150-security-baseline.patch",
-      "sha256": "8e6ff4b6dd310eaf8231fa9ccdb1e29efd31c148384eab83cf0f817f2a08cebe",
+      "sha256": "18adba7dc3a675d5219b5e3b1e49af50c789b9fd96281b460dd3f4ab93a00ecb",
       "components": [
         {
           "path": "core/0150-security-baseline.patch",

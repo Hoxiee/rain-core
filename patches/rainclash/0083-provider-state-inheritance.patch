@@ -3,10 +3,10 @@ Provider refresh keeps node health by stable identity
 Source: own fix; a refresh rebuilds proxy objects, so the measured alive flag and delay histories must follow the same node instead of being lost.
 
 diff --git a/adapter/adapter.go b/adapter/adapter.go
-index 454d249..2ef5ce3 100644
+index 454d2490..c82ff206 100644
 --- a/adapter/adapter.go
 +++ b/adapter/adapter.go
-@@ -44,6 +44,62 @@ type Proxy struct {
+@@ -44,6 +44,60 @@ type Proxy struct {
  	extra   xsync.Map[string, *internalProxyState]
  }
  
@@ -45,15 +45,13 @@ index 454d249..2ef5ce3 100644
 +	p.alive.Store(source.alive.Load())
 +	p.history = cloneHistory(source.history)
 +
-+	extra := xsync.Map[string, *internalProxyState]{}
 +	source.extra.Range(func(url string, state *internalProxyState) bool {
-+		extra.Store(url, &internalProxyState{
++		p.extra.Store(url, &internalProxyState{
 +			alive:   atomic.NewBool(state.alive.Load()),
 +			history: cloneHistory(state.history),
 +		})
 +		return true
 +	})
-+	p.extra = extra
 +	return true
 +}
 +
@@ -70,7 +68,7 @@ index 454d249..2ef5ce3 100644
  func (p *Proxy) Annotations() (desc string, favorite bool) {
  	return p.desc, p.favorite
 diff --git a/adapter/outboundgroup/fallback.go b/adapter/outboundgroup/fallback.go
-index b3ea3a5..c34c3c5 100644
+index b3ea3a57..c34c3c54 100644
 --- a/adapter/outboundgroup/fallback.go
 +++ b/adapter/outboundgroup/fallback.go
 @@ -17,10 +17,11 @@ type FallbackOption struct{}
@@ -184,7 +182,7 @@ index b3ea3a5..c34c3c5 100644
  func (f *Fallback) Providers() []P.ProxyProvider {
 diff --git a/adapter/outboundgroup/fallback_pin_test.go b/adapter/outboundgroup/fallback_pin_test.go
 new file mode 100644
-index 0000000..94b20ae
+index 00000000..94b20aee
 --- /dev/null
 +++ b/adapter/outboundgroup/fallback_pin_test.go
 @@ -0,0 +1,175 @@
@@ -364,7 +362,7 @@ index 0000000..94b20ae
 +	require.Equal(t, "a", providerIdentity(f.findAliveProxy(false)))
 +}
 diff --git a/adapter/provider/provider.go b/adapter/provider/provider.go
-index 342b7a3..00fa4a3 100644
+index 342b7a3f..00fa4a3f 100644
 --- a/adapter/provider/provider.go
 +++ b/adapter/provider/provider.go
 @@ -108,6 +108,7 @@ func (bp *baseProvider) RegisterHealthCheckTask(url string, expectedStatus utils
@@ -425,7 +423,7 @@ index 342b7a3..00fa4a3 100644
  	return nil
 diff --git a/adapter/provider/provider_state_test.go b/adapter/provider/provider_state_test.go
 new file mode 100644
-index 0000000..33bbc73
+index 00000000..33bbc73b
 --- /dev/null
 +++ b/adapter/provider/provider_state_test.go
 @@ -0,0 +1,240 @@

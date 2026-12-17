@@ -40,20 +40,27 @@ index f242b823..3244fd0b 100644
  			if !vc.readFilterUUID {
  				need = PaddingHeaderLen - uuid.Size
 diff --git a/transport/vless/vision/filter.go b/transport/vless/vision/filter.go
-index f5262e2f..a118c508 100644
+index f5262e2f..1a47b45a 100644
 --- a/transport/vless/vision/filter.go
 +++ b/transport/vless/vision/filter.go
-@@ -8,9 +8,7 @@ import (
+@@ -1,16 +1,12 @@
+ package vision
+ 
+ import (
+-	"bytes"
+ 	"encoding/binary"
+ 
+ 	"github.com/metacubex/mihomo/log"
  )
  
  var (
 -	tls13SupportedVersions  = []byte{0x00, 0x2b, 0x00, 0x02, 0x03, 0x04}
- 	tlsClientHandshakeStart = []byte{0x16, 0x03}
+-	tlsClientHandshakeStart = []byte{0x16, 0x03}
 -	tlsServerHandshakeStart = []byte{0x16, 0x03, 0x03}
  	tlsApplicationDataStart = []byte{0x17, 0x03, 0x03}
  
  	tls13CipherSuiteMap = map[uint16]string{
-@@ -25,69 +23,186 @@ var (
+@@ -25,69 +21,197 @@ var (
  const (
  	tlsHandshakeTypeClientHello byte = 0x01
  	tlsHandshakeTypeServerHello byte = 0x02
@@ -66,10 +73,10 @@ index f5262e2f..a118c508 100644
  )
  
 -func (vc *Conn) FilterTLS(buffer []byte) (index int) {
-+// FilterTLS inspects a handshake fragment. outgoing marks the client
-+// direction; the server direction is reassembled across reads, so its
-+// classification does not depend on how TCP split the ServerHello.
-+func (vc *Conn) FilterTLS(buffer []byte, outgoing bool) (index int) {
++// FilterTLS inspects a handshake fragment. The handshake type decides whether
++// the record is a ClientHello or a ServerHello, so both client and inbound
++// server connections classify the same way in either direction.
++func (vc *Conn) FilterTLS(buffer []byte, _ bool) (index int) {
 +	vc.tlsMu.Lock()
 +	defer vc.tlsMu.Unlock()
  	if vc.packetsToFilter <= 0 {
@@ -80,10 +87,7 @@ index f5262e2f..a118c508 100644
 -	if index = bytes.Index(buffer, tlsServerHandshakeStart); index != -1 {
 -		if lenP > index+5 {
 -			if buffer[0] == 22 && buffer[1] == 3 && buffer[2] == 3 {
-+	if outgoing {
-+		if index = bytes.Index(buffer, tlsClientHandshakeStart); index != -1 {
-+			if len(buffer) > index+5 && buffer[index+5] == tlsHandshakeTypeClientHello {
- 				vc.isTLS = true
+-				vc.isTLS = true
 -				if buffer[5] == tlsHandshakeTypeServerHello {
 -					//log.Debugln("isTLS12orAbove")
 -					vc.remainingServerHello = binary.BigEndian.Uint16(buffer[index+3:]) + 5
@@ -96,33 +100,38 @@ index f5262e2f..a118c508 100644
 -						}
 -					}
 -				}
- 			}
+-			}
++	vc.filterHandshake(buffer)
++	if vc.packetsToFilter <= 0 {
++		log.Debugln("XTLS Vision stop filtering")
++	}
++	return 0
++}
++
++func (vc *Conn) filterHandshake(buffer []byte) {
++	// Reassemble the handshake from the record stream: record headers, the
++	// handshake header and its body can each span reads and records.
++	if len(buffer) == 0 {
++		return
++	}
++	if len(vc.serverHello) == 0 && len(vc.serverHandshake) == 0 {
++		if buffer[0] != 22 {
++			return
  		}
 -	} else if index = bytes.Index(buffer, tlsClientHandshakeStart); index != -1 {
 -		if lenP > index+5 && buffer[index+5] == tlsHandshakeTypeClientHello {
 -			vc.isTLS = true
--		}
-+	} else {
-+		vc.filterServerHello(buffer)
-+	}
-+	if vc.packetsToFilter <= 0 {
-+		log.Debugln("XTLS Vision stop filtering")
++		if len(buffer) >= 2 && buffer[1] != 3 {
++			vc.stopServerHello()
++			return
+ 		}
  	}
-+	return 0
-+}
- 
+-
 -	if vc.remainingServerHello > 0 {
 -		end := int(vc.remainingServerHello)
 -		i := index
 -		if i < 0 {
 -			i = 0
-+func (vc *Conn) filterServerHello(buffer []byte) {
-+	// Reassemble the handshake from the record stream: record headers, the
-+	// handshake header and its body can each span reads and records.
-+	if len(vc.serverHello) == 0 && len(vc.serverHandshake) == 0 && len(buffer) != 0 && buffer[0] != 22 {
-+		vc.packetsToFilter = 0 // not TLS; nothing to classify
-+		return
-+	}
 +	if free := 5 + maxServerHelloBytes - len(vc.serverHello); free > 0 {
 +		take := len(buffer)
 +		if take > free {
@@ -137,7 +146,7 @@ index f5262e2f..a118c508 100644
 +		vc.serverHello = append(vc.serverHello, buffer[:take]...)
 +	}
 +	for len(vc.serverHello) >= 5 {
-+		if vc.serverHello[0] != 22 || vc.serverHello[1] != 3 || vc.serverHello[2] != 3 {
++		if vc.serverHello[0] != 22 || vc.serverHello[1] != 3 || vc.serverHello[2] > 4 {
 +			vc.stopServerHello()
 +			return
  		}
@@ -180,46 +189,57 @@ index f5262e2f..a118c508 100644
 +	}
 +}
 +
-+// classifyHandshake consumes a complete ServerHello message when one has
-+// arrived. It reports true when filtering is finished, either way.
++// classifyHandshake consumes a handshake record. A ClientHello only marks TLS
++// and leaves the filter budget for the ServerHello that follows; a ServerHello
++// completes the classification. It reports true when the record was consumed.
 +func (vc *Conn) classifyHandshake(packetLen int) bool {
-+	if len(vc.serverHandshake) > 0 && vc.serverHandshake[0] == tlsHandshakeTypeServerHello {
-+		vc.isTLS12orAbove = true
-+	}
-+	if len(vc.serverHandshake) < 4 {
++	if len(vc.serverHandshake) == 0 {
 +		return false
-+	}
-+	if vc.serverHandshake[0] != tlsHandshakeTypeServerHello {
-+		vc.stopServerHello()
-+		return true
-+	}
-+	handshakeLen := int(vc.serverHandshake[1])<<16 | int(vc.serverHandshake[2])<<8 | int(vc.serverHandshake[3])
-+	if handshakeLen < 2+32+1 || handshakeLen > maxServerHelloBytes {
-+		vc.stopServerHello()
-+		return true
  	}
 -	return
-+	if len(vc.serverHandshake) < 4+handshakeLen {
-+		return false
-+	}
-+	cipher, tls13, ok := classifyServerHello(vc.serverHandshake[:4+handshakeLen])
-+	vc.serverHello = nil
-+	vc.serverHandshake = nil
-+	if !ok {
-+		vc.packetsToFilter = 0
++	switch vc.serverHandshake[0] {
++	case tlsHandshakeTypeClientHello:
++		vc.isTLS = true
++		vc.serverHello = nil
++		vc.serverHandshake = nil
 +		return true
-+	}
-+	vc.packetsToFilter = 0
-+	if tls13 {
-+		cs, known := tls13CipherSuiteMap[cipher]
-+		if known && cs != "TLS_AES_128_CCM_8_SHA256" {
-+			vc.enableXTLS = true
++	case tlsHandshakeTypeServerHello:
++		vc.isTLS = true
++		vc.isTLS12orAbove = true
++		if len(vc.serverHandshake) < 4 {
++			return false
 +		}
-+		log.Debugln("XTLS Vision found TLS 1.3, packetLength=%d, CipherSuite=%s", packetLen, cs)
++		handshakeLen := int(vc.serverHandshake[1])<<16 | int(vc.serverHandshake[2])<<8 | int(vc.serverHandshake[3])
++		if handshakeLen < 2+32+1 || handshakeLen > maxServerHelloBytes {
++			vc.stopServerHello()
++			return true
++		}
++		if len(vc.serverHandshake) < 4+handshakeLen {
++			return false
++		}
++		cipher, tls13, ok := classifyServerHello(vc.serverHandshake[:4+handshakeLen])
++		vc.serverHello = nil
++		vc.serverHandshake = nil
++		if !ok {
++			vc.packetsToFilter = 0
++			return true
++		}
++		vc.packetsToFilter = 0
++		if tls13 {
++			cs, known := tls13CipherSuiteMap[cipher]
++			if known && cs != "TLS_AES_128_CCM_8_SHA256" {
++				vc.enableXTLS = true
++			}
++			log.Debugln("XTLS Vision found TLS 1.3, packetLength=%d, CipherSuite=%s", packetLen, cs)
++			return true
++		}
++		log.Debugln("XTLS Vision found TLS 1.2, packetLength=%d", packetLen)
++		return true
++	default:
++		vc.isTLS = true
++		vc.stopServerHello()
 +		return true
 +	}
-+	log.Debugln("XTLS Vision found TLS 1.2, packetLength=%d", packetLen)
-+	return true
 +}
 +
 +func (vc *Conn) stopServerHello() {
@@ -288,10 +308,10 @@ index f5262e2f..a118c508 100644
  }
 diff --git a/transport/vless/vision/filter_test.go b/transport/vless/vision/filter_test.go
 new file mode 100644
-index 00000000..7055c6fc
+index 00000000..9f6b2c58
 --- /dev/null
 +++ b/transport/vless/vision/filter_test.go
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,120 @@
 +package vision
 +
 +import (
@@ -394,5 +414,21 @@ index 00000000..7055c6fc
 +	state := conn.tlsState()
 +	if state.enableXTLS || state.packetsToFilter != 0 {
 +		t.Fatalf("state %+v, want an unfinished classification at the budget", state)
++	}
++}
++
++func TestInboundDirectionClassifiesClientThenServerHello(t *testing.T) {
++	clientHello := append([]byte{22, 3, 1, 0, 4, tlsHandshakeTypeClientHello, 0, 0, 0}, make([]byte, 64)...)
++	conn := &Conn{packetsToFilter: 8}
++	conn.FilterTLS(clientHello, false)
++	state := conn.tlsState()
++	if !state.isTLS || state.enableXTLS || state.packetsToFilter == 0 {
++		t.Fatalf("client hello state %+v", state)
++	}
++	serverHello := frameRecord(buildServerHello(0x1301, true))
++	conn.FilterTLS(serverHello, true)
++	state = conn.tlsState()
++	if !state.isTLS || !state.isTLS12orAbove || !state.enableXTLS || state.packetsToFilter != 0 {
++		t.Fatalf("server hello state %+v", state)
 +	}
 +}

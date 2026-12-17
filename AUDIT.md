@@ -222,10 +222,11 @@ ASN.1 type.
 
 The dependency baseline fixed 13 symbol-reachable advisories (gobwas/ws 1.4.0,
 brotli 1.1.1, compress 1.17.9, x/net 0.35.0, x/text 0.22.0) to 1.5.0, 1.2.7,
-1.20.2, 0.60.0, and 0.42.0. Go 1.26 is the security baseline; application and
-CI use Go 1.27. Modern vet exposed dynamic formatting, fixed with constant `%s`
-wrappers rather than disabling vet. This reflects live advisory data, not a
-guarantee of no future vulnerability.
+1.20.2, 0.64.0, and 0.44.0; the x/net bump also carries x/crypto 0.60.0,
+x/sys 0.50.0, x/sync 0.25.0 and x/tools 0.52.0. Go 1.26 is the security
+baseline; application and CI use Go 1.27. Modern vet exposed dynamic formatting,
+fixed with constant `%s` wrappers rather than disabling vet. This reflects live
+advisory data, not a guarantee of no future vulnerability.
 
 Go applies `replace` only in the **main module**. The generated engine's
 `go.mod` selects `./third_party/smux` for standalone engine tests and builds.
@@ -328,3 +329,30 @@ changes the engine; the applied trees below are the same.
 |---|---|---|
 | RC-044 | `consolidation.json` listed `xray/0089` and `diagnostics/0004`, which never existed in the repository or in `series-152`; both records were removed. `tool/provenance.py --check` now verifies the historical inventory against the tag: the unique component count equals `historical_patches`, every component's SHA-256 and file list match `series-152:patches/...`, and a cross-group duplicate is allowed only where `split_components` declares it. `tool/equivalence.sh` and a CI step replay both series and compare `git write-tree` per profile. | The check passes on the 152 real patches; a tampered component hash, a wrong count and an undeclared duplicate each fail it. `tool/equivalence.sh`: core `547a9170…`, flclash `f7672ed3…`, rainclash `3126fee9…`. |
 | RC-045 | XDRIVE's three patches collapsed into `core/0050-xdrive.patch`: `0051` was tests only and `0052` held one implementation file, so a shutdown fix would have touched several patches that claimed separate ownership. The RainClash product bucket collapsed into `rainclash/0080-product-config.patch` for the same reason. | Trees unchanged; the same three hashes above. |
+
+## Fifth pass (RC-046..RC-056)
+
+A fresh static pass over the applied `rainclash` tree found configuration-driven
+allocation and panic paths in Finalmask, an inbound Vision direction regression,
+a dependency advisory and two vet failures:
+
+| ID | Fix | Evidence |
+|---|---|---|
+| RC-046 | Vision `FilterTLS` classifies ClientHello/ServerHello by handshake type on either direction instead of assuming Read=server and Write=client, restoring inbound server Vision classification. | `TestInboundDirectionClassifiesClientThenServerHello`, existing Vision filter tests; `go test ./transport/vless/vision`. |
+| RC-047 | `header-custom` bounds item, transform, delay and measured sizes (`maxCustomBytes`, checked U64 conversion) and rejects oversized `rand`/`packet`/`delay` configs before allocation or evaluation. | `TestMeasureRejectsOversizedTransform`, `TestMeasureItemRejectsOversizedRand`, `TestEvaluateExprRejectsAmplification`, `TestNewTCPRejectsOversizedRandAndDelay`. |
+| RC-048 | `udphop` caps interval seconds so `IntervalMax+1` and duration multiplication fit, rejects invalid direct `Config` values, and clamps the draw. | `TestNewConnRejectsOversizedInterval`, `TestIntervalAtUpperBoundIsPositive`. |
+| RC-049 | `RandBetween` uses checked `big.Int` spans, handles `crypto/rand` errors and never dereferences a nil result or overflows `to-from`. | `TestRandBetweenWideRangeDoesNotOverflow`. |
+| RC-050 | Sudoku custom table lists are capped and the process-global table cache is a bounded FIFO instead of an unbounded `sync.Map`. | `TestCustomTableListIsBounded`; `go test ./transport/finalmask/sudoku`. |
+| RC-051 | Custom UDP peer state is capped at 1024 entries (evicting the oldest expiry) and the unused standalone-server store is removed. | `TestStateStoreIsBounded`; `TestUDPStandaloneConcurrentHandshake`. |
+| RC-052 | XMC derives RSA keys lazily with a bounded cache and reuses the parsed server key instead of deriving during profile parse and parsing PKCS#1 per accepted connection. | `TestDeriveRSAKeyIsCached`, `TestNewIsLazy`; `go test ./transport/finalmask/xmc`. |
+| RC-053 | Bumped `golang.org/x/net` to 0.64.0 in the engine security-baseline patch and host module, closing GO-2026-7051; dependent x/ modules follow. | `govulncheck v1.10.0 -tags with_gvisor ./...`: no vulnerabilities found; `CGO_ENABLED=0 go test .` and `go vet .` in `core/`. |
+| RC-054 | `InheritHealth` populates `p.extra` directly instead of copying an initialized `xsync.Map`; REALITY initializes `atomic.Bool` without returning a copy. | `go vet -tags with_gvisor ./...` clean; `go test ./adapter/provider ./component/tls`. |
+| RC-055 | MASQUE H2/H3 parse connect URI templates with `uritemplate.New` and return an error instead of panicking through `MustNew`. | `TestInvalidURITemplateReturnsError`. |
+| RC-056 | Legacy xdns computes each zone's maximum payload and rejects too-large writes instead of silently dropping them; udphop dedupes and caps remote port ranges. | `TestLegacyMaxPayloadFitsQueryName`, `TestLegacyWriteRejectsOversizedPacket`, `TestNewDedupesRemotePorts`. |
+
+Checks run after the edits on a fresh `rainclash` tree: targeted `go test` and
+`go test -race` for the changed Finalmask, Vision, MASQUE, provider, TLS, DNS
+and resource packages; `go vet -tags with_gvisor ./...`; `govulncheck`;
+`provenance.py --check`; `gofmt.sh`; and the host module's `CGO_ENABLED=0 go
+test .` and `go vet .`. These are targeted checks, not a full profile matrix
+or release-candidate run.

@@ -3,7 +3,7 @@ Adaptive X25519MLKEM768 policy, per-server memo outcomes and first-hello choice
 Source: consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json.
 
 diff --git a/component/tls/reality.go b/component/tls/reality.go
-index 2e261f11..08f9f9e4 100644
+index 2e261f11..97a4f730 100644
 --- a/component/tls/reality.go
 +++ b/component/tls/reality.go
 @@ -1,26 +1,28 @@
@@ -94,12 +94,12 @@ index 2e261f11..08f9f9e4 100644
 +// to classic after one failure against an older server.
 +var (
 +	realityMLKEMPolicy atomic.Int32
-+	realityMLKEMFirst  = func() atomic.Bool {
-+		var first atomic.Bool
-+		first.Store(true)
-+		return first
-+	}()
++	realityMLKEMFirst  atomic.Bool
 +)
++
++func init() {
++	realityMLKEMFirst.Store(true)
++}
 +
 +func SetRealityMLKEMPolicy(policy RealityMLKEMPolicy) { realityMLKEMPolicy.Store(int32(policy)) }
 +func GetRealityMLKEMPolicy() RealityMLKEMPolicy       { return RealityMLKEMPolicy(realityMLKEMPolicy.Load()) }

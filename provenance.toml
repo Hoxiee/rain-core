@@ -45,7 +45,7 @@ consolidated_from = ["xray/0001-reality-configurable-client-version.patch", "xra
 
 [[patch]]
 path = "core/0020-reality-mlkem.patch"
-sha256 = "35d2dc9e032117de6b8ac4e291c6df7c02ad7fd270ccd616d27740caf39354f8"
+sha256 = "88603963f8f2934f9ffece37fa29e82954f160cd8830bdf5aa47ee21cd93ef05"
 source_claim = "consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json."
 files = ["component/tls/reality.go", "component/tls/reality_mlkem_memo_test.go", "component/tls/reality_mlkem_outcome_test.go"]
 imported_patch_revision = ""
@@ -145,9 +145,9 @@ consolidated_from = ["rainclash/0016-xhttp-h2-flow.patch", "rainclash/0019-xhttp
 
 [[patch]]
 path = "core/0080-finalmask.patch"
-sha256 = "93207314ee90116c13e1ffe6e073858cca57b22e424bab11fe16834362b13c27"
+sha256 = "8a46eca2cc4c483e172895b59500f480b467c249b102b91d59d15ff00a82a37b"
 source_claim = "consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json."
-files = ["adapter/finalmask_xray_test.go", "adapter/outbound/finalmask.go", "adapter/outbound/finalmask_test.go", "adapter/outbound/trojan.go", "adapter/outbound/vless.go", "adapter/parser_finalmask_test.go", "config/finalmask_test.go", "listener/config/trojan.go", "listener/config/vless.go", "listener/inbound/finalmask_test.go", "listener/inbound/trojan.go", "listener/inbound/vless.go", "listener/sing_vless/server.go", "listener/trojan/server.go", "transport/finalmask/custom/config.go", "transport/finalmask/custom/custom_test.go", "transport/finalmask/custom/evaluator.go", "transport/finalmask/custom/option.go", "transport/finalmask/custom/state.go", "transport/finalmask/custom/tcp.go", "transport/finalmask/custom/udp.go", "transport/finalmask/finalmask.go", "transport/finalmask/finalmask_test.go", "transport/finalmask/fragment/fragment.go", "transport/finalmask/noise/noise.go", "transport/finalmask/noise/noise_test.go", "transport/finalmask/noise/option.go", "transport/finalmask/option/option.go", "transport/finalmask/option/option_test.go", "transport/finalmask/sudoku/codec.go", "transport/finalmask/sudoku/config.go", "transport/finalmask/sudoku/conn_tcp.go", "transport/finalmask/sudoku/conn_tcp_packed.go", "transport/finalmask/sudoku/conn_udp.go", "transport/finalmask/sudoku/sudoku_test.go", "transport/finalmask/sudoku/table.go", "transport/finalmask/udphop/udphop.go", "transport/finalmask/udphop/udphop_test.go", "transport/finalmask/util.go", "transport/finalmask/xdns/client.go", "transport/finalmask/xdns/compact.go", "transport/finalmask/xdns/compact_test.go", "transport/finalmask/xdns/config.go", "transport/finalmask/xdns/domain.go", "transport/finalmask/xdns/frag.go", "transport/finalmask/xdns/legacy.go", "transport/finalmask/xdns/resolver.go", "transport/finalmask/xdns/resp.go", "transport/finalmask/xdns/server.go", "transport/finalmask/xdns/xdns_test.go", "transport/finalmask/xicmp/xicmp.go", "transport/finalmask/xicmp/xicmp_test.go", "transport/finalmask/xmc/cfb8.go", "transport/finalmask/xmc/client.go", "transport/finalmask/xmc/config.go", "transport/finalmask/xmc/deadline.go", "transport/finalmask/xmc/derivation.go", "transport/finalmask/xmc/packet_stream.go", "transport/finalmask/xmc/padding.go", "transport/finalmask/xmc/padding_preset.go", "transport/finalmask/xmc/profile.go", "transport/finalmask/xmc/protocol.go", "transport/finalmask/xmc/server.go", "transport/finalmask/xmc/stream.go", "transport/finalmask/xmc/xmc_test.go"]
+files = ["adapter/finalmask_xray_test.go", "adapter/outbound/finalmask.go", "adapter/outbound/finalmask_test.go", "adapter/outbound/trojan.go", "adapter/outbound/vless.go", "adapter/parser_finalmask_test.go", "config/finalmask_test.go", "listener/config/trojan.go", "listener/config/vless.go", "listener/inbound/finalmask_test.go", "listener/inbound/trojan.go", "listener/inbound/vless.go", "listener/sing_vless/server.go", "listener/trojan/server.go", "transport/finalmask/custom/bounds_test.go", "transport/finalmask/custom/config.go", "transport/finalmask/custom/custom_test.go", "transport/finalmask/custom/evaluator.go", "transport/finalmask/custom/option.go", "transport/finalmask/custom/state.go", "transport/finalmask/custom/tcp.go", "transport/finalmask/custom/udp.go", "transport/finalmask/finalmask.go", "transport/finalmask/finalmask_test.go", "transport/finalmask/fragment/fragment.go", "transport/finalmask/noise/noise.go", "transport/finalmask/noise/noise_test.go", "transport/finalmask/noise/option.go", "transport/finalmask/option/option.go", "transport/finalmask/option/option_test.go", "transport/finalmask/sudoku/bounds_test.go", "transport/finalmask/sudoku/codec.go", "transport/finalmask/sudoku/config.go", "transport/finalmask/sudoku/conn_tcp.go", "transport/finalmask/sudoku/conn_tcp_packed.go", "transport/finalmask/sudoku/conn_udp.go", "transport/finalmask/sudoku/sudoku_test.go", "transport/finalmask/sudoku/table.go", "transport/finalmask/udphop/bounds_test.go", "transport/finalmask/udphop/udphop.go", "transport/finalmask/udphop/udphop_test.go", "transport/finalmask/util.go", "transport/finalmask/util_test.go", "transport/finalmask/xdns/client.go", "transport/finalmask/xdns/compact.go", "transport/finalmask/xdns/compact_test.go", "transport/finalmask/xdns/config.go", "transport/finalmask/xdns/domain.go", "transport/finalmask/xdns/frag.go", "transport/finalmask/xdns/legacy.go", "transport/finalmask/xdns/legacy_bounds_test.go", "transport/finalmask/xdns/resolver.go", "transport/finalmask/xdns/resp.go", "transport/finalmask/xdns/server.go", "transport/finalmask/xdns/xdns_test.go", "transport/finalmask/xicmp/xicmp.go", "transport/finalmask/xicmp/xicmp_test.go", "transport/finalmask/xmc/cache_test.go", "transport/finalmask/xmc/cfb8.go", "transport/finalmask/xmc/client.go", "transport/finalmask/xmc/config.go", "transport/finalmask/xmc/deadline.go", "transport/finalmask/xmc/derivation.go", "transport/finalmask/xmc/packet_stream.go", "transport/finalmask/xmc/padding.go", "transport/finalmask/xmc/padding_preset.go", "transport/finalmask/xmc/profile.go", "transport/finalmask/xmc/protocol.go", "transport/finalmask/xmc/server.go", "transport/finalmask/xmc/stream.go", "transport/finalmask/xmc/xmc_test.go"]
 imported_patch_revision = ""
 imported_patch_sha256 = ""
 own_fixes = []
@@ -175,7 +175,7 @@ consolidated_from = ["xray/0080-vision-concurrent-classification.patch"]
 
 [[patch]]
 path = "core/0091-vision-serverhello.patch"
-sha256 = "c781a74bb104b18d894eef08803538b45504e85b6939619b016020ca6c2f8fe2"
+sha256 = "4c703376384e9743217b9e3af93766d44b9dad917f5f8d70d5bdb11b25722043"
 source_claim = "consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json."
 files = ["transport/vless/vision/conn.go", "transport/vless/vision/filter.go", "transport/vless/vision/filter_test.go"]
 imported_patch_revision = ""
@@ -195,7 +195,7 @@ consolidated_from = ["xray/0014-dns-serve-expired.patch", "xray/0076-dns-stale-c
 
 [[patch]]
 path = "core/0110-masque.patch"
-sha256 = "30a37fdee5c7f9db143565221cb1931bb6fc22f7fc821edaf3440d6ba89343da"
+sha256 = "dd770d126af98492a3ab3ce309a7fe62c59b605415b1810fbbffce4ee8dba245"
 source_claim = "consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json."
 files = ["adapter/outbound/masque.go", "adapter/outbound/masque_generic_test.go", "transport/masque/client_h2.go", "transport/masque/client_h2_generic.go", "transport/masque/client_h2_generic_test.go", "transport/masque/client_h3_generic.go", "transport/masque/masque.go", "transport/masque/masque_generic_test.go"]
 imported_patch_revision = ""
@@ -285,7 +285,7 @@ consolidated_from = ["xray/0011-quic-disable-mtu-discovery.patch", "xray/0012-tc
 
 [[patch]]
 path = "core/0150-security-baseline.patch"
-sha256 = "8e6ff4b6dd310eaf8231fa9ccdb1e29efd31c148384eab83cf0f817f2a08cebe"
+sha256 = "18adba7dc3a675d5219b5e3b1e49af50c789b9fd96281b460dd3f4ab93a00ecb"
 source_claim = "consolidated from the historical rain-core series (GPL-3.0); per-component source claims are recorded in consolidation.json."
 files = ["adapter/provider/override_expr.go", "common/structure/structure.go", "component/trie/ipcidr_trie.go", "go.mod", "go.sum", "log/sing.go", "main.go", "transport/vless/vision/conn.go"]
 imported_patch_revision = ""
@@ -535,7 +535,7 @@ consolidated_from = []
 
 [[patch]]
 path = "rainclash/0083-provider-state-inheritance.patch"
-sha256 = "fe4c3405f5f1584526a0e877a1308d2aefc797a9ac3e89c0c93877cf6591e93d"
+sha256 = "05f89ae73093b24a1de949418263eccddff29a059fc8fe9e0dd35b529bc3ef33"
 source_claim = "own fix; a refresh rebuilds proxy objects, so the measured alive flag and delay histories must follow the same node instead of being lost."
 files = ["adapter/adapter.go", "adapter/outboundgroup/fallback.go", "adapter/outboundgroup/fallback_pin_test.go", "adapter/provider/provider.go", "adapter/provider/provider_state_test.go"]
 imported_patch_revision = ""
