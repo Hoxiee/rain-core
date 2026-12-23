@@ -4,10 +4,10 @@ Source: ported from getmikan/Citrus 648e4eb7 common/net/relay_copy.go and relay_
 
 diff --git a/common/net/relay_copy.go b/common/net/relay_copy.go
 new file mode 100644
-index 00000000..4245ba7c
+index 00000000..4ee88854
 --- /dev/null
 +++ b/common/net/relay_copy.go
-@@ -0,0 +1,302 @@
+@@ -0,0 +1,320 @@
 +package net
 +
 +import (
@@ -54,10 +54,20 @@ index 00000000..4245ba7c
 +// read, so a connection whose client is silent keeps one for as long as it
 +// stays open.
 +//
-+// copyConn reads such a source into a small buffer while the connection looks
++// copyConn reads a plain stream into a small buffer while the connection looks
 +// idle and into full pool buffers while data keeps coming: a read that fills
 +// the small buffer switches to full buffers, and shortReadsToShrink reads in a
 +// row that return no more than the small buffer would have held switch back.
++//
++// A source that implements its own ReadBuffer keeps full pool buffers: a
++// framed reader can require a buffer that holds a whole frame and reject a
++// smaller one with io.ErrShortBuffer after consuming the frame header (VMess
++// is one). The adaptive path only covers the generic io.Reader fallback.
++func hasOwnReadBuffer(source io.Reader) bool {
++	_, ok := source.(network.ExtendedReader)
++	return ok
++}
++
 +func copyConn(destination io.Writer, source io.Reader) (n int64, err error) {
 +	if source == nil {
 +		return 0, errors.New("nil reader")
@@ -68,10 +78,12 @@ index 00000000..4245ba7c
 +	var readCounters, writeCounters []network.CountFunc
 +	var _n int64
 +	var sizing readSizing
++	var allowSmall bool
 +	possibly := bufio.MaxCopyExtendedOnceTimes
 +	for {
 +		source, readCounters = network.UnwrapCountReader(source, readCounters)
 +		destination, writeCounters = network.UnwrapCountWriter(destination, writeCounters)
++		allowSmall = !hasOwnReadBuffer(source)
 +		if cachedSrc, isCached := source.(network.CachedReader); isCached {
 +			cachedBuffer := cachedSrc.ReadCached()
 +			if cachedBuffer != nil {
@@ -115,20 +127,23 @@ index 00000000..4245ba7c
 +		n += _n
 +		return
 +	}
-+	_n, err = copyExtended(originSource, bufio.NewExtendedWriter(destination), bufio.NewExtendedReader(source), readCounters, writeCounters, &sizing, srcIsSyscall)
++	_n, err = copyExtended(originSource, bufio.NewExtendedWriter(destination), bufio.NewExtendedReader(source), readCounters, writeCounters, &sizing, srcIsSyscall, allowSmall)
 +	n += _n
 +	return
 +}
 +
 +// copyExtended is bufio.CopyExtended with copyAdaptive in place of
-+// bufio.CopyExtendedWithPool.
-+func copyExtended(originSource io.Reader, destination network.ExtendedWriter, source network.ExtendedReader, readCounters []network.CountFunc, writeCounters []network.CountFunc, sizing *readSizing, fromSocket bool) (n int64, err error) {
++// bufio.CopyExtendedWithPool for sources that can read into a small buffer.
++func copyExtended(originSource io.Reader, destination network.ExtendedWriter, source network.ExtendedReader, readCounters []network.CountFunc, writeCounters []network.CountFunc, sizing *readSizing, fromSocket, allowSmall bool) (n int64, err error) {
 +	options := network.NewReadWaitOptions(source, destination)
 +	if readWaiter, isReadWaiter := bufio.CreateReadWaiter(source); isReadWaiter {
 +		needCopy := readWaiter.InitializeReadWaiter(options)
 +		if !needCopy || common.LowMemory {
 +			return copyWait(originSource, destination, readWaiter, options, fromSocket, readCounters, writeCounters)
 +		}
++	}
++	if !allowSmall {
++		return bufio.CopyExtendedWithPool(originSource, destination, source, readCounters, writeCounters)
 +	}
 +	return copyAdaptive(originSource, destination, source, options, readCounters, writeCounters, sizing)
 +}
@@ -223,6 +238,9 @@ index 00000000..4245ba7c
 +		}
 +	}
 +	small := smallReadLen(options)
++	if hasOwnReadBuffer(source) {
++		small = 0
++	}
 +	if !calledWaitRead {
 +		buffer = sizing.newBuffer(options, small)
 +		err = bufio.NewExtendedReader(source).ReadBuffer(buffer)
@@ -312,10 +330,10 @@ index 00000000..4245ba7c
 +}
 diff --git a/common/net/relay_copy_test.go b/common/net/relay_copy_test.go
 new file mode 100644
-index 00000000..688ee2a0
+index 00000000..9874492d
 --- /dev/null
 +++ b/common/net/relay_copy_test.go
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,165 @@
 +package net
 +
 +import (
@@ -407,6 +425,7 @@ index 00000000..688ee2a0
 +}
 +
 +func (r *bufferSizingReader) Read(p []byte) (int, error) {
++	r.calls = append(r.calls, len(p))
 +	if len(r.payload) == 0 {
 +		return 0, io.EOF
 +	}
@@ -415,17 +434,27 @@ index 00000000..688ee2a0
 +	return n, nil
 +}
 +
-+func (r *bufferSizingReader) ReadBuffer(buffer *buf.Buffer) error {
-+	r.calls = append(r.calls, buffer.Cap())
-+	if len(r.payload) == 0 {
++// framedReader rejects a ReadBuffer smaller than its frame, as sing-vmess does
++// for a chunk that does not fit, after reading the frame header.
++type framedReader struct {
++	frame []byte
++	calls []int
++}
++
++func (r *framedReader) Read(p []byte) (int, error) {
++	return 0, io.ErrShortBuffer
++}
++
++func (r *framedReader) ReadBuffer(buffer *buf.Buffer) error {
++	r.calls = append(r.calls, buffer.FreeLen())
++	if len(r.frame) == 0 {
 +		return io.EOF
 +	}
-+	n := len(r.payload)
-+	if n > buffer.FreeLen() {
-+		n = buffer.FreeLen()
++	if buffer.FreeLen() < len(r.frame) {
++		return io.ErrShortBuffer
 +	}
-+	_, _ = buffer.Write(r.payload[:n])
-+	r.payload = r.payload[n:]
++	_, _ = buffer.Write(r.frame)
++	r.frame = nil
 +	return nil
 +}
 +
@@ -445,6 +474,30 @@ index 00000000..688ee2a0
 +	require.Len(t, source.calls, 2)
 +	assert.Equal(t, smallReadSize, source.calls[0])
 +	assert.Greater(t, source.calls[1], smallReadSize)
++}
++
++func TestCopyConnFramedReaderGetsFullBuffer(t *testing.T) {
++	frame := bytes.Repeat([]byte("x"), 4096)
++	source := &framedReader{frame: bytes.Clone(frame)}
++	var destination bytes.Buffer
++	n, err := copyConn(&destination, source)
++	require.NoError(t, err)
++	assert.Equal(t, int64(len(frame)), n)
++	assert.Equal(t, frame, destination.Bytes())
++	require.NotEmpty(t, source.calls)
++	assert.GreaterOrEqual(t, source.calls[0], len(frame))
++}
++
++func TestCopyOnceFramedReaderGetsFullBuffer(t *testing.T) {
++	frame := bytes.Repeat([]byte("y"), 4096)
++	source := &framedReader{frame: bytes.Clone(frame)}
++	var destination bytes.Buffer
++	n, err := copyOnce(&destination, source, nil, nil, new(readSizing))
++	require.NoError(t, err)
++	assert.Equal(t, int64(len(frame)), n)
++	assert.Equal(t, frame, destination.Bytes())
++	require.NotEmpty(t, source.calls)
++	assert.GreaterOrEqual(t, source.calls[0], len(frame))
 +}
 diff --git a/common/net/relay_yield.go b/common/net/relay_yield.go
 new file mode 100644

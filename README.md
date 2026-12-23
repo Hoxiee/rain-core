@@ -446,9 +446,10 @@ The former `feat: support ReClash` commit is grouped by product area:
   `noise`, `udphop`, `xdns`, `xicmp`), plus the compact xdns spelling.
 - **fragment** — `fragment-opts` on any proxy, including `dialer-proxy` hops.
 - **relay buffers** — the bidirectional relay reads into a small (2 KiB) buffer while a
-  connection is idle and grows to full pool buffers once data flows, so a TLS or REALITY
-  connection waiting for its peer holds kilobytes instead of a 32 KiB pool buffer; low-memory
-  builds keep the read-waiter path.
+  plain stream is idle and grows to full pool buffers once data flows, so a TLS or REALITY
+  connection waiting for its peer holds kilobytes instead of a 32 KiB pool buffer; a source
+  with its own `ReadBuffer` (VMess chunks, for example) keeps full buffers because a frame
+  can exceed the small one; low-memory builds keep the read-waiter path.
 - **GEO database updates** — replacing the MMDB or ASN database closes the memory-mapped
   reader under an exclusive lock, so rule lookups wait for the new file instead of reading an
   unmapped buffer; concurrent GEO updates are skipped with `CompareAndSwap`.
